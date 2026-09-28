@@ -52,6 +52,7 @@ def _build_test_runtime(
     sessions: InMemorySessionRepository | None = None,
     conversation: InMemoryConversationRepository | None = None,
     max_tool_iterations: int = 4,
+    tool_timeout_seconds: float = 10.0,
 ) -> tuple[
     AgentRuntime,
     InMemorySessionRepository,
@@ -100,6 +101,7 @@ def _build_test_runtime(
         session_repository=resolved_sessions,
         conversation_repository=resolved_conversation,
         tool_registry=tool_registry,
+        tool_timeout_seconds=tool_timeout_seconds,
     )
     return runtime, resolved_sessions, resolved_conversation, resolved_tts
 
@@ -641,3 +643,127 @@ async def test_defensive_missing_registry_tool_call_handling() -> None:
 
     assert len(tts.requests) == 1
     assert tts.requests[0].text == "I cannot run tools right now."
+
+
+@pytest.mark.asyncio
+async def test_runtime_tool_timeout_is_returned_to_llm_without_hanging_turn() -> None:
+    started = asyncio.Event()
+
+    async def blocked_tool() -> str:
+        started.set()
+        await asyncio.Event().wait()
+        return "unreachable"
+
+    registry = ToolRegistry()
+    registry.register(Tool(name="blocked", handler=blocked_tool))
+    llm = FakeLLMProvider(
+        responses=[
+            FakeLLMResponse(
+                chunks=[],
+                tool_calls=(LLMToolCall(id="tool-timeout", name="blocked", arguments="{}"),),
+            ),
+            FakeLLMResponse(chunks=["The tool timed out."]),
+        ]
+    )
+    runtime, _, _, _ = _build_test_runtime(
+        llm_provider=llm,
+        tool_registry=registry,
+        tool_timeout_seconds=0.02,
+    )
+    await runtime.start()
+
+    await runtime.handle_input(RuntimeInput.text_input("Call the tool"))
+
+    assert started.is_set()
+    assert runtime.turns[0].state == RuntimeTurnLifecycleState.COMPLETED
+    assert len(llm.requests) == 2
+    tool_message = llm.requests[1].messages[-1]
+    assert tool_message.role == LLMRole.TOOL
+    assert "exceeded" in tool_message.content.lower()
+    assert len([task for task in asyncio.all_tasks() if task.get_name().startswith("tool-")]) == 0
+    await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_runtime_cancel_during_tool_cancels_handler_and_stops_tool_loop() -> None:
+    started = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def blocked_tool() -> str:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaned.set()
+
+    registry = ToolRegistry()
+    registry.register(Tool(name="blocked", handler=blocked_tool))
+    llm = FakeLLMProvider(
+        responses=[
+            FakeLLMResponse(
+                chunks=[],
+                tool_calls=(LLMToolCall(id="tool-cancel", name="blocked", arguments="{}"),),
+            ),
+            FakeLLMResponse(chunks=["must not run"]),
+        ]
+    )
+    runtime, _, conversation, tts = _build_test_runtime(
+        llm_provider=llm,
+        tool_registry=registry,
+    )
+    await runtime.start()
+    turn_task = asyncio.create_task(
+        runtime.handle_input(RuntimeInput.text_input("Cancel the tool"))
+    )
+    await started.wait()
+    await runtime.handle_input(RuntimeInput.cancel_turn())
+    await turn_task
+
+    assert cleaned.is_set()
+    assert runtime.turns[0].state == RuntimeTurnLifecycleState.CANCELLED
+    assert len(llm.requests) == 1
+    assert not tts.requests
+    assert not any(
+        message.role == MessageRole.ASSISTANT
+        for message in conversation.list_messages(runtime.context.session_id)
+    )
+    assert not any(task.get_name().startswith("tool-") for task in asyncio.all_tasks())
+    await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_runtime_shutdown_during_tool_cleans_async_handler() -> None:
+    started = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def blocked_tool() -> str:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaned.set()
+
+    registry = ToolRegistry()
+    registry.register(Tool(name="blocked", handler=blocked_tool))
+    llm = FakeLLMProvider(
+        responses=[
+            FakeLLMResponse(
+                chunks=[],
+                tool_calls=(LLMToolCall(id="tool-shutdown", name="blocked", arguments="{}"),),
+            ),
+            FakeLLMResponse(chunks=["must not run"]),
+        ]
+    )
+    runtime, _, _, _ = _build_test_runtime(llm_provider=llm, tool_registry=registry)
+    await runtime.start()
+    turn_task = asyncio.create_task(
+        runtime.handle_input(RuntimeInput.text_input("Stop during tool"))
+    )
+    await started.wait()
+    await runtime.stop()
+    await turn_task
+
+    assert cleaned.is_set()
+    assert runtime.turns[0].state == RuntimeTurnLifecycleState.CANCELLED
+    assert len(llm.requests) == 1
+    assert not any(task.get_name().startswith("tool-") for task in asyncio.all_tasks())

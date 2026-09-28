@@ -15,3 +15,7 @@ class EventCancellationToken:
 
     def cancel(self) -> None:
         self._event.set()
+
+    async def wait(self) -> None:
+        """Wait until cancellation is requested."""
+        await self._event.wait()

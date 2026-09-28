@@ -18,6 +18,7 @@ class ToolErrorCode(StrEnum):
     VALIDATION_FAILED = "validation_failed"
     EXECUTION_FAILED = "execution_failed"
     CANCELLED = "cancelled"
+    TIMEOUT = "timeout"
 
 
 class ToolResult(BaseModel):

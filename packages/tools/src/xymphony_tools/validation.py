@@ -72,10 +72,8 @@ def validate_tool_arguments(schema: dict[str, Any], arguments: dict[str, Any]) -
                 # Enum validation
                 enum_values = prop_spec.get("enum")
                 if isinstance(enum_values, (list, tuple)) and val not in enum_values:
-                    allowed = list(enum_values)
                     raise ToolArgumentValidationError(
-                        f"Argument '{key}' with value {val!r} is not one of allowed enum "
-                        f"values: {allowed!r}."
+                        f"Argument '{key}' is not one of allowed enum values."
                     )
         else:
             if additional_allowed is False:

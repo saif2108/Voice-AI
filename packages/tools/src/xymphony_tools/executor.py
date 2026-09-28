@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
+import math
+from collections.abc import Callable
 from typing import Any
 
 from pydantic import JsonValue
@@ -20,11 +23,33 @@ __all__ = [
 ]
 
 
-class ToolExecutor:
-    """Executes tool calls deterministically against registered tools."""
+class _ToolCancelled(Exception):
+    pass
 
-    def __init__(self, registry: ToolRegistry) -> None:
+
+class _ToolTimedOut(Exception):
+    pass
+
+
+class ToolExecutor:
+    """Executes registered tools with bounded waits and normalized failures.
+
+    Synchronous handlers run in the event loop's worker pool. A timeout or
+    cancellation stops waiting for that worker but cannot forcibly stop Python
+    code that is already running in its thread.
+    """
+
+    def __init__(self, registry: ToolRegistry, *, timeout_seconds: float = 10.0) -> None:
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be a finite positive number")
         self._registry = registry
+        self._timeout_seconds = timeout_seconds
+        self._pending_handlers: set[asyncio.Task[Any]] = set()
+
+    @property
+    def timeout_seconds(self) -> float:
+        """Default maximum duration for one handler invocation."""
+        return self._timeout_seconds
 
     @property
     def registry(self) -> ToolRegistry:
@@ -69,11 +94,11 @@ class ToolExecutor:
         else:
             try:
                 parsed_val = json.loads(raw_args_str)
-            except json.JSONDecodeError as exc:
+            except json.JSONDecodeError:
                 return ToolResult.failure_result(
                     tool_call_id=tool_call.id,
                     tool_name=tool_call.name,
-                    error=f"Malformed JSON arguments: {exc}",
+                    error="Malformed JSON arguments.",
                     error_code=ToolErrorCode.INVALID_ARGUMENTS,
                 )
 
@@ -116,30 +141,57 @@ class ToolExecutor:
             )
 
             if context is not None and ("context" in param_names or has_var_keyword):
-                if "context" not in kwargs:
-                    kwargs["context"] = context
+                kwargs["context"] = context
 
             if cancel is not None and ("cancel" in param_names or has_var_keyword):
-                if "cancel" not in kwargs:
-                    kwargs["cancel"] = cancel
+                kwargs["cancel"] = cancel
         except (ValueError, TypeError):
             pass
 
-        # 7. Execution (sync or async)
+        # 7. Execute the handler with one deadline and cancellation watcher.
         try:
-            if inspect.iscoroutinefunction(tool.handler):
-                raw_output = await tool.handler(**kwargs)
-            else:
-                raw_output = tool.handler(**kwargs)
+            raw_output = await self._invoke_with_deadline(
+                tool.handler,
+                kwargs,
+                cancel=cancel,
+            )
+        except _ToolTimedOut:
+            return ToolResult.failure_result(
+                tool_call_id=tool_call.id,
+                tool_name=tool_call.name,
+                error=f"Tool execution exceeded {self._timeout_seconds:g} seconds.",
+                error_code=ToolErrorCode.TIMEOUT,
+            )
+        except _ToolCancelled:
+            return ToolResult.failure_result(
+                tool_call_id=tool_call.id,
+                tool_name=tool_call.name,
+                error="Tool execution was cancelled.",
+                error_code=ToolErrorCode.CANCELLED,
+            )
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+            return ToolResult.failure_result(
+                tool_call_id=tool_call.id,
+                tool_name=tool_call.name,
+                error="Tool execution was cancelled.",
+                error_code=ToolErrorCode.CANCELLED,
+            )
         except Exception as exc:
             return ToolResult.failure_result(
                 tool_call_id=tool_call.id,
                 tool_name=tool_call.name,
-                error=f"{type(exc).__name__}: {exc}",
+                error=(
+                    f"{type(exc).__name__}: {exc}"
+                    if tool.expose_error_details
+                    else f"Tool handler raised {type(exc).__name__}."
+                ),
                 error_code=ToolErrorCode.EXECUTION_FAILED,
             )
 
-        # 8. Post-invocation cancellation check
+        # Cancellation wins if it was requested at handler completion.
         if cancel is not None and cancel.cancelled:
             return ToolResult.failure_result(
                 tool_call_id=tool_call.id,
@@ -171,3 +223,79 @@ class ToolExecutor:
             output=output_str,
             result=structured_result,
         )
+
+    async def _invoke_with_deadline(
+        self,
+        handler: Callable[..., Any],
+        kwargs: dict[str, Any],
+        *,
+        cancel: CancellationToken | None,
+    ) -> Any:
+        async def invoke() -> Any:
+            if inspect.iscoroutinefunction(handler):
+                return await handler(**kwargs)
+            result = await asyncio.to_thread(handler, **kwargs)
+            if inspect.isawaitable(result):
+                return await result
+            return result
+
+        handler_task = asyncio.create_task(invoke(), name="tool-handler")
+        cancel_task: asyncio.Task[None] | None = None
+        if cancel is not None:
+            cancel_task = asyncio.create_task(
+                self._wait_for_cancellation(cancel), name="tool-cancellation-watch"
+            )
+
+        wait_set: set[asyncio.Task[Any]] = {handler_task}
+        if cancel_task is not None:
+            wait_set.add(cancel_task)
+
+        try:
+            done, _ = await asyncio.wait(
+                wait_set,
+                timeout=self._timeout_seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if cancel is not None and cancel.cancelled:
+                await self._stop_handler(handler_task)
+                raise _ToolCancelled
+            if handler_task in done:
+                return handler_task.result()
+            await self._stop_handler(handler_task)
+            raise _ToolTimedOut
+        except asyncio.CancelledError:
+            await self._stop_handler(handler_task)
+            raise
+        finally:
+            if cancel_task is not None:
+                cancel_task.cancel()
+                await asyncio.gather(cancel_task, return_exceptions=True)
+
+    @staticmethod
+    async def _wait_for_cancellation(cancel: CancellationToken) -> None:
+        wait = getattr(cancel, "wait", None)
+        if callable(wait):
+            result = wait()
+            if inspect.isawaitable(result):
+                await result
+                return
+        while not cancel.cancelled:
+            await asyncio.sleep(0.01)
+
+    async def _stop_handler(self, task: asyncio.Task[Any]) -> None:
+        if task.done():
+            return
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=0.1)
+        if done:
+            await asyncio.gather(task, return_exceptions=True)
+        else:
+            # Some coroutines suppress cancellation. Keep the task observed so
+            # its eventual exception is consumed; never block the caller on it.
+            self._pending_handlers.add(task)
+            task.add_done_callback(self._finish_background_handler)
+
+    def _finish_background_handler(self, task: asyncio.Task[Any]) -> None:
+        self._pending_handlers.discard(task)
+        if not task.cancelled():
+            task.exception()

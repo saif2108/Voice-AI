@@ -251,6 +251,7 @@ class TestCurrentTimeTool:
         assert res.success is False
         assert res.error_code == ToolErrorCode.EXECUTION_FAILED
         assert "Unknown or invalid timezone" in (res.error or "")
+        assert "Invalid/Nonexistent_TZ" not in (res.error or "")
 
     @pytest.mark.asyncio
     async def test_current_time_invalid_arg_type(self) -> None:

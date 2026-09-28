@@ -168,8 +168,11 @@ class TestSchemaValidation:
         }
         validate_tool_arguments(schema, {"unit": "celsius"})
 
-        with pytest.raises(ToolArgumentValidationError, match="not one of allowed enum values"):
-            validate_tool_arguments(schema, {"unit": "kelvin"})
+        with pytest.raises(
+            ToolArgumentValidationError, match="not one of allowed enum values"
+        ) as exc_info:
+            validate_tool_arguments(schema, {"unit": "sensitive-enum-value"})
+        assert "sensitive-enum-value" not in str(exc_info.value)
 
     def test_additional_properties_forbidden(self) -> None:
         schema = {

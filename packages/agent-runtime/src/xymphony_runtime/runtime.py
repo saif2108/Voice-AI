@@ -93,6 +93,7 @@ class AgentRuntime:
         conversation_repository: ConversationRepository | None = None,
         summary_repository: ConversationSummaryRepository | None = None,
         tool_registry: ToolRegistry | None = None,
+        tool_timeout_seconds: float = 10.0,
         retriever: Retriever | None = None,
         rag_config: RAGRuntimeConfig | None = None,
         memory_store: MemoryStore | None = None,
@@ -104,7 +105,11 @@ class AgentRuntime:
         self._conversation_repository = conversation_repository
         self._summary_repository = summary_repository
         self._tool_registry = tool_registry
-        self._tool_executor = ToolExecutor(tool_registry) if tool_registry is not None else None
+        self._tool_executor = (
+            ToolExecutor(tool_registry, timeout_seconds=tool_timeout_seconds)
+            if tool_registry is not None
+            else None
+        )
         self._retriever = retriever
         self._rag_config = rag_config or RAGRuntimeConfig()
         self._memory_store = memory_store

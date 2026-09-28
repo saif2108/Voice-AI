@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 
 import pytest
 
@@ -84,6 +85,313 @@ class TestToolExecutorSyncAndAsync:
         assert '"city": "Tokyo"' in result.output
         assert '"temp_c": 22' in result.output
 
+    @pytest.mark.asyncio
+    async def test_sync_handler_does_not_block_event_loop(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def blocking_handler() -> str:
+            started.set()
+            release.wait()
+            finished.set()
+            return "finished"
+
+        registry = ToolRegistry()
+        registry.register(Tool(name="blocking", handler=blocking_handler))
+        executor = ToolExecutor(registry, timeout_seconds=0.02)
+        call = LLMToolCall(id="sync-timeout", name="blocking", arguments="{}")
+
+        try:
+            task = asyncio.create_task(executor.execute(call))
+            while not started.is_set():
+                await asyncio.sleep(0)
+            result = await task
+            assert result.error_code == ToolErrorCode.TIMEOUT
+        finally:
+            release.set()
+            while not finished.is_set():
+                await asyncio.sleep(0)
+
+
+class TestToolExecutorDeadlines:
+    def test_default_timeout_is_ten_seconds(self) -> None:
+        assert ToolExecutor(ToolRegistry()).timeout_seconds == 10.0
+
+    @pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
+    def test_invalid_timeout_is_rejected(self, timeout: float) -> None:
+        with pytest.raises(ValueError, match="finite positive"):
+            ToolExecutor(ToolRegistry(), timeout_seconds=timeout)
+
+    @pytest.mark.asyncio
+    async def test_async_handler_timeout_cancels_and_cleans_handler(self) -> None:
+        started = asyncio.Event()
+        cleaned = asyncio.Event()
+
+        async def blocked_handler() -> str:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned.set()
+
+        registry = ToolRegistry()
+        registry.register(Tool(name="blocked", handler=blocked_handler))
+        executor = ToolExecutor(registry, timeout_seconds=0.02)
+        call = LLMToolCall(id="timeout", name="blocked", arguments="{}")
+
+        result = await executor.execute(call)
+
+        assert started.is_set()
+        assert cleaned.is_set()
+        assert result.error_code == ToolErrorCode.TIMEOUT
+        assert result.tool_call_id == call.id
+        assert result.model_dump(mode="json")["error_code"] == "timeout"
+        assert not any(task.get_name().startswith("tool-") for task in asyncio.all_tasks())
+
+    @pytest.mark.asyncio
+    async def test_async_handler_completing_before_deadline_succeeds(self) -> None:
+        completed = asyncio.Event()
+
+        async def fast_handler() -> dict[str, bool]:
+            completed.set()
+            return {"ok": True}
+
+        registry = ToolRegistry()
+        registry.register(Tool(name="fast", handler=fast_handler))
+        executor = ToolExecutor(registry, timeout_seconds=1)
+
+        result = await executor.execute(
+            LLMToolCall(id="fast", name="fast", arguments="{}")
+        )
+
+        assert completed.is_set()
+        assert result.success is True
+        assert result.result == {"ok": True}
+
+    @pytest.mark.asyncio
+    async def test_handler_timeout_error_is_execution_failure_not_deadline(self) -> None:
+        async def raises_timeout() -> None:
+            raise TimeoutError("private provider response")
+
+        registry = ToolRegistry()
+        registry.register(Tool(name="raises", handler=raises_timeout))
+        executor = ToolExecutor(registry, timeout_seconds=1)
+
+        result = await executor.execute(LLMToolCall(id="raised", name="raises", arguments="{}"))
+
+        assert result.error_code == ToolErrorCode.EXECUTION_FAILED
+        assert "private provider response" not in str(result.error)
+
+    @pytest.mark.asyncio
+    async def test_cancellation_resistant_handler_remains_tracked_until_exit(self) -> None:
+        started = asyncio.Event()
+        cancellation_seen = asyncio.Event()
+        release = asyncio.Event()
+
+        async def resistant_handler() -> str:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancellation_seen.set()
+                await release.wait()
+            return "late result"
+
+        registry = ToolRegistry()
+        registry.register(Tool(name="resistant", handler=resistant_handler))
+        executor = ToolExecutor(registry, timeout_seconds=0.02)
+        call = LLMToolCall(id="resistant-timeout", name="resistant", arguments="{}")
+
+        result = await executor.execute(call)
+
+        assert started.is_set()
+        assert cancellation_seen.is_set()
+        assert result.error_code == ToolErrorCode.TIMEOUT
+        assert len(executor._pending_handlers) == 1
+        release.set()
+        while executor._pending_handlers:
+            await asyncio.sleep(0)
+        assert not any(task.get_name().startswith("tool-") for task in asyncio.all_tasks())
+
+
+class TestToolExecutorCancellation:
+    @pytest.mark.asyncio
+    async def test_timeout_wins_if_cancellation_arrives_during_timeout_cleanup(self) -> None:
+        started = asyncio.Event()
+        cancel = EventCancellationToken()
+
+        async def blocked_until_stopped() -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                # The executor has already selected timeout before cancelling
+                # the handler for cleanup, so this late request cannot replace it.
+                cancel.cancel()
+
+        registry = ToolRegistry()
+        registry.register(Tool(name="race", handler=blocked_until_stopped))
+        result = await ToolExecutor(registry, timeout_seconds=0.02).execute(
+            LLMToolCall(id="timeout-cancel-race", name="race", arguments="{}"), cancel=cancel
+        )
+
+        assert started.is_set()
+        assert cancel.cancelled is True
+        assert result.error_code == ToolErrorCode.TIMEOUT
+
+    @pytest.mark.asyncio
+    async def test_cancellation_during_second_async_await_cleans_handler(self) -> None:
+        started_first = asyncio.Event()
+        continue_first = asyncio.Event()
+        started_second = asyncio.Event()
+        cleaned = asyncio.Event()
+
+        async def multi_await_handler() -> str:
+            try:
+                started_first.set()
+                await continue_first.wait()
+                started_second.set()
+                await asyncio.Event().wait()
+            finally:
+                cleaned.set()
+
+        registry = ToolRegistry()
+        registry.register(Tool(name="multi", handler=multi_await_handler))
+        cancel = EventCancellationToken()
+        task = asyncio.create_task(
+            ToolExecutor(registry, timeout_seconds=5).execute(
+                LLMToolCall(id="multi-cancel", name="multi", arguments="{}"), cancel=cancel
+            )
+        )
+        await started_first.wait()
+        continue_first.set()
+        await started_second.wait()
+        cancel.cancel()
+        result = await task
+
+        assert result.error_code == ToolErrorCode.CANCELLED
+        assert cleaned.is_set()
+        assert not any(child.get_name().startswith("tool-") for child in asyncio.all_tasks())
+
+    @pytest.mark.asyncio
+    async def test_cancellation_during_async_handler_cleans_handler(self) -> None:
+        started = asyncio.Event()
+        cleaned = asyncio.Event()
+
+        async def blocked_handler() -> str:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned.set()
+
+        registry = ToolRegistry()
+        registry.register(Tool(name="blocked", handler=blocked_handler))
+        executor = ToolExecutor(registry, timeout_seconds=5)
+        cancel = EventCancellationToken()
+        call = LLMToolCall(id="cancel", name="blocked", arguments="{}")
+        task = asyncio.create_task(executor.execute(call, cancel=cancel))
+
+        await started.wait()
+        cancel.cancel()
+        result = await task
+
+        assert result.error_code == ToolErrorCode.CANCELLED
+        assert cleaned.is_set()
+        assert not any(task.get_name().startswith("tool-") for task in asyncio.all_tasks())
+
+    @pytest.mark.asyncio
+    async def test_cancellation_wins_when_handler_cancels_at_completion(self) -> None:
+        cancel = EventCancellationToken()
+
+        async def cancel_and_return() -> str:
+            cancel.cancel()
+            return "must not be accepted"
+
+        registry = ToolRegistry()
+        registry.register(Tool(name="race", handler=cancel_and_return))
+        result = await ToolExecutor(registry).execute(
+            LLMToolCall(id="race", name="race", arguments="{}"), cancel=cancel
+        )
+
+        assert result.error_code == ToolErrorCode.CANCELLED
+
+    @pytest.mark.asyncio
+    async def test_cancelled_handler_exception_is_normalized_as_cancelled(self) -> None:
+        cancel = EventCancellationToken()
+
+        async def cancel_then_raise() -> None:
+            cancel.cancel()
+            raise RuntimeError("sensitive detail")
+
+        registry = ToolRegistry()
+        registry.register(Tool(name="race", handler=cancel_then_raise))
+        result = await ToolExecutor(registry).execute(
+            LLMToolCall(id="race", name="race", arguments="{}"), cancel=cancel
+        )
+
+        assert result.error_code == ToolErrorCode.CANCELLED
+
+    @pytest.mark.asyncio
+    async def test_external_task_cancellation_cleans_async_handler(self) -> None:
+        started = asyncio.Event()
+        cleaned = asyncio.Event()
+
+        async def blocked_handler() -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned.set()
+
+        registry = ToolRegistry()
+        registry.register(Tool(name="blocked", handler=blocked_handler))
+        task = asyncio.create_task(
+            ToolExecutor(registry).execute(
+                LLMToolCall(id="external-cancel", name="blocked", arguments="{}")
+            )
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert cleaned.is_set()
+        assert not any(task.get_name().startswith("tool-") for task in asyncio.all_tasks())
+
+    @pytest.mark.asyncio
+    async def test_sync_handler_cancellation_returns_without_claiming_thread_stopped(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def blocking_handler() -> str:
+            started.set()
+            release.wait()
+            finished.set()
+            return "late result"
+
+        registry = ToolRegistry()
+        registry.register(Tool(name="sync", handler=blocking_handler))
+        cancel = EventCancellationToken()
+        task = asyncio.create_task(
+            ToolExecutor(registry, timeout_seconds=5).execute(
+                LLMToolCall(id="sync-cancel", name="sync", arguments="{}"), cancel=cancel
+            )
+        )
+        try:
+            while not started.is_set():
+                await asyncio.sleep(0)
+            cancel.cancel()
+            result = await task
+            assert result.error_code == ToolErrorCode.CANCELLED
+            assert not finished.is_set()
+        finally:
+            release.set()
+            while not finished.is_set():
+                await asyncio.sleep(0)
+
 
 class TestToolExecutorArgumentHandling:
     @pytest.mark.asyncio
@@ -125,13 +433,18 @@ class TestToolExecutorArgumentHandling:
         )
         executor = ToolExecutor(registry)
 
-        tool_call = LLMToolCall(id="call_bad", name="test_tool", arguments='{not json}')
+        tool_call = LLMToolCall(
+            id="call_bad",
+            name="test_tool",
+            arguments='{"token":"sensitive-fragment"',
+        )
         result = await executor.execute(tool_call)
 
         assert called is False
         assert result.success is False
         assert result.error_code == ToolErrorCode.INVALID_ARGUMENTS
         assert "Malformed JSON" in str(result.error)
+        assert "sensitive-fragment" not in str(result.error)
 
     @pytest.mark.asyncio
     async def test_non_dict_json_fails_without_executing(self) -> None:
@@ -246,7 +559,7 @@ class TestToolExecutorErrorsAndContainment:
         assert result.success is False
         assert result.error_code == ToolErrorCode.EXECUTION_FAILED
         assert "ZeroDivisionError" in str(result.error)
-        assert "division by zero in tool" in str(result.error)
+        assert "division by zero in tool" not in str(result.error)
 
     @pytest.mark.asyncio
     async def test_async_handler_exception_contained(self) -> None:
@@ -264,10 +577,10 @@ class TestToolExecutorErrorsAndContainment:
         assert result.success is False
         assert result.error_code == ToolErrorCode.EXECUTION_FAILED
         assert "ConnectionResetError" in str(result.error)
-        assert "network connection reset" in str(result.error)
+        assert "network connection reset" not in str(result.error)
 
 
-class TestToolExecutorCancellation:
+class TestToolExecutorCancellationRaces:
     @pytest.mark.asyncio
     async def test_pre_execution_cancellation(self) -> None:
         called = False
@@ -349,6 +662,43 @@ class TestToolExecutorContextInjection:
         assert received_ctx is ctx
         assert received_ctx.tool_call_id == "call_ctx_99"
         assert result.output == "Hello Antigravity, call call_ctx_99"
+
+    @pytest.mark.asyncio
+    async def test_runtime_context_and_cancel_cannot_be_overridden_by_arguments(self) -> None:
+        expected_context = ToolExecutionContext(tool_call_id="reserved", session_id="session")
+        expected_cancel = EventCancellationToken()
+
+        def inspect_controls(context: object, cancel: object) -> dict[str, bool]:
+            return {
+                "context": context is expected_context,
+                "cancel": cancel is expected_cancel,
+            }
+
+        registry = ToolRegistry()
+        registry.register(
+            Tool(
+                name="controls",
+                parameters={
+                    "type": "object",
+                    "properties": {"context": {"type": "string"}, "cancel": {"type": "string"}},
+                    "required": ["context", "cancel"],
+                },
+                handler=inspect_controls,
+            )
+        )
+
+        result = await ToolExecutor(registry).execute(
+            LLMToolCall(
+                id="reserved",
+                name="controls",
+                arguments='{"context":"forged","cancel":"forged"}',
+            ),
+            context=expected_context,
+            cancel=expected_cancel,
+        )
+
+        assert result.success is True
+        assert result.result == {"context": True, "cancel": True}
 
 
 class TestToolSubsystemIsolation:

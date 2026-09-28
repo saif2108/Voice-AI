@@ -37,6 +37,7 @@ class Tool:
         description: str = "",
         parameters: dict[str, JsonValue] | None = None,
         handler: ToolHandler,
+        expose_error_details: bool = False,
     ) -> None:
         if not name or not name.strip():
             raise ValueError("Tool name must not be empty.")
@@ -51,6 +52,7 @@ class Tool:
             parameters if parameters is not None else {"type": "object", "properties": {}}
         )
         self._handler = handler
+        self._expose_error_details = expose_error_details
 
     @property
     def name(self) -> str:
@@ -67,6 +69,11 @@ class Tool:
     @property
     def handler(self) -> ToolHandler:
         return self._handler
+
+    @property
+    def expose_error_details(self) -> bool:
+        """Whether handler exception text is safe to include in the tool result."""
+        return self._expose_error_details
 
     def to_definition(self) -> LLMToolDefinition:
         """Expose as provider-neutral LLMToolDefinition."""

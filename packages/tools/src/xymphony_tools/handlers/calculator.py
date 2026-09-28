@@ -63,7 +63,7 @@ def calculate(expression: str) -> dict[str, Any]:
     try:
         tree = ast.parse(clean_expr, mode="eval")
     except SyntaxError as exc:
-        raise ValueError(f"Invalid arithmetic expression: {clean_expr}") from exc
+        raise ValueError("Invalid arithmetic expression.") from exc
 
     result = _safe_eval_node(tree)
     # Convert float like 4.0 to int 4 if integer
@@ -92,4 +92,5 @@ def create_calculator_tool() -> Tool:
             "additionalProperties": False,
         },
         handler=calculate,
+        expose_error_details=True,
     )

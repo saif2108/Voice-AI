@@ -106,8 +106,7 @@ def calculate_handler(expression: str) -> int | float:
     try:
         tree = ast.parse(cleaned, mode="eval")
     except SyntaxError as exc:
-        msg = f"Invalid mathematical syntax: {exc}"
-        raise ValueError(msg) from exc
+        raise ValueError("Invalid mathematical syntax.") from exc
 
     return _evaluate_ast_node(tree.body)
 
@@ -125,8 +124,7 @@ def current_time_handler(
     try:
         tz = zoneinfo.ZoneInfo(tz_str)
     except (zoneinfo.ZoneInfoNotFoundError, KeyError, ValueError) as exc:
-        msg = f"Unknown or invalid timezone: '{tz_str}'"
-        raise ValueError(msg) from exc
+        raise ValueError("Unknown or invalid timezone.") from exc
 
     if now_factory is not None:
         base_now = now_factory()
@@ -208,6 +206,7 @@ def create_calculator_tool() -> Tool:
         ),
         parameters=CALCULATOR_PARAMETERS,
         handler=calculate_handler,
+        expose_error_details=True,
     )
 
 
@@ -225,6 +224,7 @@ def create_current_time_tool(
         description="Get the current date and time. Optionally specify an IANA timezone name.",
         parameters=CURRENT_TIME_PARAMETERS,
         handler=_handler,
+        expose_error_details=True,
     )
 
 
@@ -235,6 +235,7 @@ def create_text_stats_tool() -> Tool:
         description="Compute text statistics including character count, word count, and lines.",
         parameters=TEXT_STATS_PARAMETERS,
         handler=text_stats_handler,
+        expose_error_details=True,
     )
 
 
