@@ -14,7 +14,7 @@ from xymphony_tools.builtins import (
     current_time_handler,
     text_stats_handler,
 )
-from xymphony_tools.domain import Tool, ToolExecutionContext, ToolHandler
+from xymphony_tools.domain import Tool, ToolExecutionContext, ToolHandler, ToolOutput
 from xymphony_tools.errors import (
     ToolAlreadyRegisteredError,
     ToolArgumentError,
@@ -33,6 +33,7 @@ from xymphony_tools.handlers import (
     lookup_weather,
     register_builtin_tools,
 )
+from xymphony_tools.http_tool import create_http_tool
 from xymphony_tools.registry import (
     ToolRegistry,
     build_agent_tool_registry,
@@ -50,6 +51,7 @@ __all__ = [
     "ToolErrorCode",
     "ToolError",
     "ToolExecutionContext",
+    "ToolOutput",
     "ToolExecutionError",
     "ToolExecutor",
     "ToolHandler",
@@ -64,6 +66,7 @@ __all__ = [
     "create_calculator_tool",
     "create_current_time_tool",
     "create_default_tool_registry",
+    "create_http_tool",
     "create_text_stats_tool",
     "current_time_handler",
     "text_stats_handler",

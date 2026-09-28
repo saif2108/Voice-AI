@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
+from urllib.parse import urlsplit
 
+import aiohttp
 import pytest
 from tests.helpers import make_session
 
@@ -28,7 +30,7 @@ from xymphony_runtime import (
 )
 from xymphony_runtime.conversation import message_text
 from xymphony_runtime.turn import RuntimeTurnLifecycleState
-from xymphony_tools import Tool, ToolRegistry
+from xymphony_tools import Tool, ToolExecutionContext, ToolRegistry, create_http_tool
 
 
 def _make_runtime_context() -> RuntimeContext:
@@ -695,6 +697,7 @@ async def test_runtime_cancel_during_tool_cancels_handler_and_stops_tool_loop() 
             await asyncio.Event().wait()
         finally:
             cleaned.set()
+        raise AssertionError("tool should be cancelled")
 
     registry = ToolRegistry()
     registry.register(Tool(name="blocked", handler=blocked_tool))
@@ -742,6 +745,7 @@ async def test_runtime_shutdown_during_tool_cleans_async_handler() -> None:
             await asyncio.Event().wait()
         finally:
             cleaned.set()
+        raise AssertionError("tool should be cancelled")
 
     registry = ToolRegistry()
     registry.register(Tool(name="blocked", handler=blocked_tool))
@@ -767,3 +771,185 @@ async def test_runtime_shutdown_during_tool_cleans_async_handler() -> None:
     assert runtime.turns[0].state == RuntimeTurnLifecycleState.CANCELLED
     assert len(llm.requests) == 1
     assert not any(task.get_name().startswith("tool-") for task in asyncio.all_tasks())
+
+
+@pytest.mark.asyncio
+async def test_runtime_http_tool_cancellation_closes_inflight_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = asyncio.Event()
+    cleaned = asyncio.Event()
+    connector_instances: list[Any] = []
+
+    class Connector:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+            self.closed = False
+            connector_instances.append(self)
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class Session:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+        async def __aenter__(self) -> Session:
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def request(self, method: str, url: str, **kwargs: Any) -> Any:
+            del method, kwargs
+            assert urlsplit(url).hostname == "93.184.216.34"
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned.set()
+            raise AssertionError("request should be cancelled")
+
+    monkeypatch.setattr(aiohttp, "TCPConnector", Connector)
+    monkeypatch.setattr(aiohttp, "ClientSession", Session)
+    registry = ToolRegistry()
+    registry.register(
+        create_http_tool(allowed_hosts=("93.184.216.34",))
+    )
+    llm = FakeLLMProvider(
+        responses=[
+            FakeLLMResponse(
+                chunks=[],
+                tool_calls=(
+                    LLMToolCall(
+                        id="http-runtime-cancel",
+                        name="http_request",
+                        arguments='{"url":"https://93.184.216.34/"}',
+                    ),
+                ),
+            ),
+            FakeLLMResponse(chunks=["must not run"]),
+        ]
+    )
+    runtime, _, _, tts = _build_test_runtime(llm_provider=llm, tool_registry=registry)
+    await runtime.start()
+    turn_task = asyncio.create_task(
+        runtime.handle_input(RuntimeInput.text_input("Make an HTTP request"))
+    )
+    await started.wait()
+    await runtime.handle_input(RuntimeInput.cancel_turn())
+    await turn_task
+
+    assert cleaned.is_set()
+    assert connector_instances[0].closed
+    assert runtime.turns[0].state == RuntimeTurnLifecycleState.CANCELLED
+    assert len(llm.requests) == 1
+    assert not tts.requests
+    assert not any(task.get_name().startswith("tool-") for task in asyncio.all_tasks())
+    await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_runtime_http_timeout_returns_one_normalized_tool_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = asyncio.Event()
+    cleaned = asyncio.Event()
+    connectors: list[Any] = []
+
+    class Connector:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+            self.closed = False
+            connectors.append(self)
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class Session:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+        async def __aenter__(self) -> Session:
+            return self
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+        async def request(self, method: str, url: str, **kwargs: Any) -> Any:
+            del method, url, kwargs
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned.set()
+            raise AssertionError("HTTP request should time out")
+
+    monkeypatch.setattr(aiohttp, "TCPConnector", Connector)
+    monkeypatch.setattr(aiohttp, "ClientSession", Session)
+    registry = ToolRegistry()
+    registry.register(create_http_tool(allowed_hosts=("93.184.216.34",)))
+    llm = FakeLLMProvider(
+        responses=[
+            FakeLLMResponse(
+                chunks=[],
+                tool_calls=(
+                    LLMToolCall(
+                        id="http-runtime-timeout",
+                        name="http_request",
+                        arguments='{"url":"https://93.184.216.34/"}',
+                    ),
+                ),
+            ),
+            FakeLLMResponse(chunks=["Timeout handled."]),
+        ]
+    )
+    runtime, _, _, _ = _build_test_runtime(
+        llm_provider=llm,
+        tool_registry=registry,
+        tool_timeout_seconds=0.02,
+    )
+    await runtime.start()
+    await runtime.handle_input(RuntimeInput.text_input("Make an HTTP request"))
+
+    assert started.is_set()
+    assert cleaned.is_set()
+    assert connectors[0].closed
+    assert runtime.turns[0].state == RuntimeTurnLifecycleState.COMPLETED
+    assert len(llm.requests) == 2
+    tool_message = llm.requests[1].messages[-1]
+    assert tool_message.role == LLMRole.TOOL
+    assert "exceeded 0.02 seconds" in tool_message.content
+    assert not any(task.get_name().startswith("tool-") for task in asyncio.all_tasks())
+    await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_runtime_passes_organization_and_project_to_tool_context() -> None:
+    observed: list[ToolExecutionContext] = []
+
+    def inspect_context(context: ToolExecutionContext) -> str:
+        observed.append(context)
+        return "context received"
+
+    registry = ToolRegistry()
+    registry.register(Tool(name="inspect_context", handler=inspect_context))
+    llm = FakeLLMProvider(
+        responses=[
+            FakeLLMResponse(
+                chunks=[],
+                tool_calls=(
+                    LLMToolCall(id="scope-context", name="inspect_context", arguments="{}"),
+                ),
+            ),
+            FakeLLMResponse(chunks=["Done."]),
+        ]
+    )
+    runtime, _, _, _ = _build_test_runtime(llm_provider=llm, tool_registry=registry)
+    await runtime.start()
+    await runtime.handle_input(RuntimeInput.text_input("Call context tool"))
+
+    assert observed
+    assert observed[0].organization_id == str(runtime.context.organization_id)
+    assert observed[0].project_id == str(runtime.context.project_id)
+    await runtime.stop()

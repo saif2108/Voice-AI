@@ -818,6 +818,8 @@ class AgentRuntime:
                     exec_context = ToolExecutionContext(
                         tool_call_id=tool_call.id,
                         session_id=str(self._context.session_id),
+                        organization_id=str(self._context.organization_id),
+                        project_id=str(self._context.project_id),
                     )
                     res = await self._tool_executor.execute(
                         tool_call,

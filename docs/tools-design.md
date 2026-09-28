@@ -1,6 +1,6 @@
 # Tools Design
 
-**Status:** Phase 0. **Not in Prototype 1.** Horizon: **NEAR** (P2).  
+**Status:** Design reference. The executor and bounded HTTPS tool are implemented; control-plane policy wiring and secret-backed authentication are not.
 **LLM is not the system of record.** Tools are.
 
 ---
@@ -94,6 +94,67 @@ Handler exception text is redacted by default (exception type only) because adap
 may include credentials or response data in exception messages. Only trusted tools
 whose messages are known safe should opt in to exposing exception details.
 
+### Secure outbound HTTP tool
+
+`create_http_tool` creates a normal `Tool`, so requests pass through the same
+registry, schema validation, timeout, cancellation, and result normalization as
+other handlers. Each tool requires an explicit host allowlist; ports default to
+443 and may be narrowed or explicitly extended at construction. The model supplies
+an HTTPS URL, method (`GET`, `HEAD`, `OPTIONS`, `POST`, `PUT`, `PATCH`, or
+`DELETE`), string headers, string query parameters, and an optional JSON body.
+GET and HEAD bodies, URL credentials/fragments, unsafe transport headers, and
+credential-like headers are rejected. No secret reference or authentication
+integration exists in the current runtime, so HTTP tools do not accept credentials.
+
+The HTTP tool accepts HTTPS only, verifies TLS certificates, disables environment
+proxy settings, and does not use cookies. Allowlist matching uses normalized exact
+hostnames and allowed ports. Optional organization/project bindings are checked
+against the runtime's existing tool context. A global unscoped tool has a
+deployment-wide host policy; tenant-specific policies must use appropriately
+scoped tool instances/registries. The runtime does not resolve policy from the
+control plane, and user-level policy is not available in the current context.
+
+Before connecting, literal IPs and all DNS answers are checked; any non-public,
+reserved, multicast, loopback, private, unspecified, or link-local address rejects
+the destination. Known cloud metadata IPs and hostnames are blocked explicitly.
+IPv4-mapped IPv6 is classified as IPv4. The validated DNS answers
+are returned directly by an aiohttp resolver to its connector, with DNS caching
+disabled, so the connection does not perform a second independent lookup. TLS
+still validates the requested hostname. Redirects are not followed automatically:
+each of up to five hops is parsed, allowlist-checked, resolved, and address-checked
+again. Redirects must remain same-origin to avoid forwarding request data to a
+different host; HTTPS downgrade, disallowed destinations, and loops fail. 301/302
+POST and 303 requests switch to GET without a request body.
+
+Responses are streamed and capped at 1 MB (configurable downward per tool).
+Oversized declared or streamed bodies fail without returning partial success.
+Text/JSON/XML content is decoded strictly as UTF-8; other or invalid UTF-8 bodies
+are returned as base64. The result preserves HTTP status and only content type and
+length response headers. Non-2xx status codes are still HTTP responses and are
+returned as successful tool executions with the status intact. HTTP errors do not
+include request URLs, headers, bodies, or transport exception text. Logs contain
+the allowlisted host, method, status or normalized exception category, and duration;
+they exclude URL paths/queries and payloads. The 1 MB cap means output can still
+be large, but is finite and bounded by the tool result contract.
+
+URL, header, query, and destination-policy rejections use
+`ToolErrorCode.VALIDATION_FAILED`; network and oversized-response failures use
+`EXECUTION_FAILED`; the existing executor normalizes its deadline and cancellation
+as `TIMEOUT` and `CANCELLED`. HTTP 4xx/5xx responses remain successful transport
+results and carry their status code in the structured result and output text.
+Request headers are capped at 64 entries/32 KB, query parameters at 100 entries/8
+KB encoded, and JSON request bodies at 1 MB.
+
+Each invocation creates a short-lived client session (reused across its same-origin
+redirects), disables cookies and ambient proxy configuration, and closes its
+response and connector on completion, timeout, cancellation, or size failure.
+
+The executor deadline also bounds DNS, connection, response-header, and body waits.
+Cancellation closes the active response/session. The operating-system DNS lookup
+behind Python's event-loop resolver may continue in its worker thread after its
+awaiting task is cancelled; Python cannot forcibly terminate that lookup, but its
+discarded result cannot initiate an HTTP connection.
+
 
 ---
 
@@ -103,6 +164,7 @@ Schema reject; SSRF suite; timeout; cancel; idempotent double-call.
 
 ---
 
-## 8. Not in P1
+## 8. Deferred capabilities
 
-No executor. Do not “quickly” add a hardcoded refund function in the runtime loop.
+MCP, workflows, database tools, arbitrary file persistence, authentication secrets,
+and control-plane tool policy management are outside the current HTTP tool boundary.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -12,10 +13,19 @@ from xymphony_contracts.llm import LLMToolDefinition
 __all__ = [
     "Tool",
     "ToolExecutionContext",
+    "ToolOutput",
     "ToolHandler",
 ]
 
 ToolHandler = Callable[..., Any] | Callable[..., Awaitable[Any]]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolOutput:
+    """A handler result with separate model-facing text and structured data."""
+
+    output: str
+    result: JsonValue
 
 
 class ToolExecutionContext(BaseModel):
@@ -25,6 +35,8 @@ class ToolExecutionContext(BaseModel):
 
     tool_call_id: str = Field(default="", max_length=128)
     session_id: str | None = Field(default=None, max_length=128)
+    organization_id: str | None = Field(default=None, max_length=128)
+    project_id: str | None = Field(default=None, max_length=128)
 
 
 class Tool:

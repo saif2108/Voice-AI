@@ -27,7 +27,9 @@ class ToolResult(BaseModel):
     tool_call_id: str = Field(min_length=1, max_length=128)
     tool_name: str = Field(min_length=1, max_length=128)
     success: bool
-    output: str = Field(default="", max_length=32_000)
+    # Bounded HTTP tool results may include a response body up to 1 MB (base64
+    # expands the largest binary payload to about 1.34 MB).
+    output: str = Field(default="", max_length=1_500_000)
     result: JsonValue | None = None
     error: str | None = Field(default=None, max_length=4000)
     error_code: ToolErrorCode | None = None

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from xymphony_contracts.tools import ToolErrorCode
+
 __all__ = [
     "ToolAlreadyRegisteredError",
     "ToolArgumentError",
     "ToolArgumentValidationError",
     "ToolError",
     "ToolExecutionError",
+    "ToolExecutionFailure",
     "ToolNotFoundError",
 ]
 
@@ -48,3 +51,12 @@ class ToolExecutionError(ToolError):
         super().__init__(f"Tool '{name}' execution failed: {err_type}: {original_error}")
         self.name = name
         self.original_error = original_error
+
+
+class ToolExecutionFailure(ToolError):
+    """A handler failure with a deliberately safe, normalized public result."""
+
+    def __init__(self, error_code: ToolErrorCode, message: str) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.message = message

@@ -69,7 +69,9 @@ Generate 32+ bytes; store hash; show once. Scopes: `agents:read`, `sessions:crea
 
 - Host allowlist, scheme https only by default  
 - Block 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, metadata IPs  
-- Max response size **proposed 1MB**  
+- Outbound HTTP tool response cap is 1 MB by default and configurable downward.
+- Runtime HTTP tools use HTTPS only, explicit exact-host/port allowlists, validated DNS answers pinned into the aiohttp connector, and redirect revalidation. Any non-public or special-use resolved address is rejected.
+- Current HTTP tools have no secret-provider/authentication binding. Credential-like input headers are rejected; optional organization/project scope is checked using runtime context.
 - Timeouts  
 - Signed webhooks inbound: HMAC + timestamp (skew **300s**) + nonce replay cache in Redis  
 - MCP: pin identity; do not auto-trust new tools from a server without bind step  

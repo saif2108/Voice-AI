@@ -3141,12 +3141,14 @@ name = "xymphony-tools"
 version = "0.1.0"
 source = { editable = "packages/tools" }
 dependencies = [
+    { name = "aiohttp" },
     { name = "pydantic" },
     { name = "xymphony-contracts" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp", specifier = ">=3.10" },
     { name = "pydantic", specifier = ">=2.9" },
     { name = "xymphony-contracts", editable = "packages/contracts" },
 ]

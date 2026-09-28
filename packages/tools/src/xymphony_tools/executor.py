@@ -13,8 +13,8 @@ from pydantic import JsonValue
 
 from xymphony_contracts.llm import CancellationToken, LLMToolCall
 from xymphony_contracts.tools import ToolErrorCode, ToolResult
-from xymphony_tools.domain import ToolExecutionContext
-from xymphony_tools.errors import ToolArgumentValidationError
+from xymphony_tools.domain import ToolExecutionContext, ToolOutput
+from xymphony_tools.errors import ToolArgumentValidationError, ToolExecutionFailure
 from xymphony_tools.registry import ToolRegistry
 from xymphony_tools.validation import validate_tool_arguments
 
@@ -179,6 +179,13 @@ class ToolExecutor:
                 error="Tool execution was cancelled.",
                 error_code=ToolErrorCode.CANCELLED,
             )
+        except ToolExecutionFailure as exc:
+            return ToolResult.failure_result(
+                tool_call_id=tool_call.id,
+                tool_name=tool_call.name,
+                error=exc.message,
+                error_code=exc.error_code,
+            )
         except Exception as exc:
             return ToolResult.failure_result(
                 tool_call_id=tool_call.id,
@@ -204,7 +211,10 @@ class ToolExecutor:
         output_str: str
         structured_result: JsonValue | None = None
 
-        if raw_output is None:
+        if isinstance(raw_output, ToolOutput):
+            output_str = raw_output.output
+            structured_result = raw_output.result
+        elif raw_output is None:
             output_str = ""
         elif isinstance(raw_output, str):
             output_str = raw_output
