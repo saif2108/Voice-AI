@@ -1,4 +1,6 @@
-from __future__ import annotations
+import logging
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "BAAI/bge-small-en-v1.5"
 
@@ -9,8 +11,19 @@ class LocalEmbeddingProvider:
             from sentence_transformers import SentenceTransformer
 
             self._model = SentenceTransformer(model_name)
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "SentenceTransformer('%s') could not be initialized (%s); "
+                "using deterministic fallback embeddings.",
+                model_name,
+                exc,
+            )
             self._model = None
+
+    @property
+    def is_fallback(self) -> bool:
+        """Indicates whether the provider is operating in fallback mode."""
+        return self._model is None
 
     def embed(self, text: str) -> list[float]:
         """Create an embedding for one piece of text."""
