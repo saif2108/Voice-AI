@@ -106,7 +106,7 @@ export default function DashboardShell({
 
             <div className="space-y-0.5">
               <Link
-                href="#"
+                href="/members"
                 className="flex h-8 items-center gap-2.5 rounded-md px-2.5 text-[12px] text-neutral-500 transition-colors hover:bg-neutral-50 hover:text-neutral-900"
               >
                 <Code2 className="h-3.5 w-3.5" strokeWidth={1.8} />

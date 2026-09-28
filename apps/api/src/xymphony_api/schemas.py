@@ -92,6 +92,45 @@ class HealthResponse(BaseModel):
     database: str
 
 
+class RegisterRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=12, max_length=256)
+    organization_name: str = Field(min_length=1, max_length=200)
+    project_name: str = Field(min_length=1, max_length=200)
+
+
+class LoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: str
+    password: str
+
+
+class AuthResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user_id: UUID
+    project_id: UUID
+    role: str
+
+
+class MembershipCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: str
+    role: str = Field(pattern="^(admin|developer|viewer)$")
+
+
+class MembershipUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: str = Field(pattern="^(admin|developer|viewer)$")
+
+
+class MembershipResponse(BaseModel):
+    user_id: UUID
+    email: str
+    role: str
+
+
 class LiveKitTokenResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
