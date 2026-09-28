@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     livekit_url: str | None = None
     livekit_api_key: str | None = None
     livekit_api_secret: str | None = None
+    auth_jwt_secret: str = ""
 
     @property
     def livekit_configured(self) -> bool:

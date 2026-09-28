@@ -2,6 +2,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, status
 
+from xymphony_api.auth import require_knowledge_base_access
 from xymphony_api.deps import get_document_service
 from xymphony_api.schemas import (
     DocumentCreateRequest,
@@ -13,6 +14,7 @@ from xymphony_api.services import DocumentService
 router = APIRouter(
     prefix="/v1/knowledge-bases/{knowledge_base_id}",
     tags=["documents"],
+    dependencies=[Depends(require_knowledge_base_access)],
 )
 
 

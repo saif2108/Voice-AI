@@ -2,6 +2,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Response, status
 
+from xymphony_api.auth import require_project_access
 from xymphony_api.deps import get_agent_service, optional_cursor, pagination_limit
 from xymphony_api.schemas import (
     AgentCreateRequest,
@@ -14,7 +15,7 @@ from xymphony_api.schemas import (
 from xymphony_api.services import AgentService
 from xymphony_contracts import Agent, AgentVersion
 
-router = APIRouter(prefix="/v1/projects/{project_id}", tags=["agents"])
+router = APIRouter(prefix="/v1/projects/{project_id}", tags=["agents"], dependencies=[Depends(require_project_access)])
 
 
 @router.post("/agents", response_model=Agent, status_code=status.HTTP_201_CREATED)
