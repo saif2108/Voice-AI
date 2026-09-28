@@ -44,8 +44,12 @@ def test_create_and_get_session(client: TestClient, project_id: str) -> None:
     assert fetched.json()["agent_version_id"] == version_id
 
 
-def test_session_pins_explicit_agent_version(client: TestClient, project_id: str) -> None:
-    agent_id, published_version_id = _create_agent_with_published_version(client, project_id)
+def test_session_rejects_unpublished_explicit_version(client: TestClient, project_id: str) -> None:
+    agent_response = client.post(
+        f"/v1/projects/{project_id}/agents",
+        json={"name": "Draft Version Agent"},
+    )
+    agent_id = agent_response.json()["id"]
     draft = client.post(
         f"/v1/projects/{project_id}/agents/{agent_id}/versions",
         json={"instructions": "Draft version.", **BINDING},
@@ -55,9 +59,8 @@ def test_session_pins_explicit_agent_version(client: TestClient, project_id: str
         f"/v1/projects/{project_id}/sessions",
         json={"agent_id": agent_id, "agent_version_id": draft_version_id},
     )
-    assert created.status_code == 201
-    assert created.json()["agent_version_id"] == draft_version_id
-    assert created.json()["agent_version_id"] != published_version_id
+    assert created.status_code == 409
+    assert created.json()["code"] == "version_not_published"
 
 
 def test_create_session_requires_published_version(client: TestClient, project_id: str) -> None:

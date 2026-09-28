@@ -188,9 +188,7 @@ class ToolCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     description: str = Field(default="", max_length=4000)
     tool_type: ToolType = ToolType.FUNCTION
-    parameters: dict[str, object] = Field(
-        default_factory=_default_tool_parameters
-    )
+    parameters: dict[str, object] = Field(default_factory=_default_tool_parameters)
     config: dict[str, object] = Field(default_factory=dict)
     enabled: bool = True
 
@@ -245,3 +243,30 @@ class KnowledgeBaseResponse(BaseModel):
 
 class KnowledgeBaseListResponse(BaseModel):
     items: list[KnowledgeBaseResponse]
+
+
+class AgentVersionKnowledgeBaseAttachRequest(BaseModel):
+    knowledge_base_id: UUID
+
+
+class AgentVersionKnowledgeBaseListResponse(BaseModel):
+    items: list[KnowledgeBaseResponse]
+
+
+class TextMessageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = Field(min_length=1, max_length=16_000)
+
+    @field_validator("content")
+    @classmethod
+    def content_must_contain_text(cls, value: str) -> str:
+        content = value.strip()
+        if not content:
+            raise ValueError("content must contain non-whitespace text")
+        return content
+
+
+class TextMessageResponse(BaseModel):
+    role: str = "assistant"
+    content: str

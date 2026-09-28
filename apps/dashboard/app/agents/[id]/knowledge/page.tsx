@@ -1,199 +1,159 @@
 "use client";
 
-import { useState } from "react";
-import { BookOpen, Plus, FileText, Database, CheckCircle2, Trash2 } from "lucide-react";
+import { useParams } from "next/navigation";
+import { FormEvent, useCallback, useEffect, useState } from "react";
+import { API_BASE_URL, getProjectId, responseError } from "../../../lib/api";
 
-interface KnowledgeDoc {
-  id: string;
-  title: string;
-  type: "document" | "faq" | "snippet";
-  charCount: number;
-  updatedAt: string;
-}
-
-const INITIAL_DOCS: KnowledgeDoc[] = [
-  {
-    id: "doc-1",
-    title: "Company Return & Refund Policy 2026.pdf",
-    type: "document",
-    charCount: 4250,
-    updatedAt: "Sep 8, 2026",
-  },
-  {
-    id: "doc-2",
-    title: "Product Warranty & Coverage Tiers",
-    type: "faq",
-    charCount: 1840,
-    updatedAt: "Sep 9, 2026",
-  },
-];
+type KnowledgeBase = { id: string; name: string; description: string; project_id: string };
+type Document = { id: string; name: string; created_at: string };
+type Version = { id: string; version_n: number; status: string };
 
 export default function KnowledgePage() {
-  const [docs, setDocs] = useState<KnowledgeDoc[]>(INITIAL_DOCS);
-  const [isAdding, setIsAdding] = useState(false);
-  const [docTitle, setDocTitle] = useState("");
-  const [docContent, setDocContent] = useState("");
+  const { id: agentId } = useParams<{ id: string }>();
+  const projectPath = `/v1/projects/${getProjectId()}`;
+  const [bases, setBases] = useState<KnowledgeBase[]>([]);
+  const [selectedBase, setSelectedBase] = useState("");
+  const [documents, setDocuments] = useState<Document[]>([]);
+  const [versions, setVersions] = useState<Version[]>([]);
+  const [draftVersionId, setDraftVersionId] = useState("");
+  const [attached, setAttached] = useState<string[]>([]);
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [documentName, setDocumentName] = useState("");
+  const [content, setContent] = useState("");
   const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
 
-  function handleAdd(e: React.FormEvent) {
-    e.preventDefault();
-    if (!docTitle.trim() || !docContent.trim()) {
-      setError("Document title and content are required.");
-      return;
-    }
-
-    const newDoc: KnowledgeDoc = {
-      id: `doc-${Date.now()}`,
-      title: docTitle.trim(),
-      type: "document",
-      charCount: docContent.trim().length,
-      updatedAt: "Just now",
-    };
-
-    setDocs((prev) => [newDoc, ...prev]);
-    setIsAdding(false);
-    setDocTitle("");
-    setDocContent("");
+  const load = useCallback(async () => {
+    if (!getProjectId()) return;
+    setLoading(true);
     setError("");
+    try {
+      const [baseResponse, versionResponse] = await Promise.all([
+        fetch(`${API_BASE_URL}${projectPath}/knowledge-bases`),
+        fetch(`${API_BASE_URL}${projectPath}/agents/${agentId}/versions`),
+      ]);
+      if (!baseResponse.ok) throw await responseError(baseResponse);
+      if (!versionResponse.ok) throw await responseError(versionResponse);
+      const baseData: { items: KnowledgeBase[] } = await baseResponse.json();
+      const versionData: { items: Version[] } = await versionResponse.json();
+      setBases(baseData.items);
+      setVersions(versionData.items);
+      const selected = baseData.items.find((item) => item.id === selectedBase)?.id ?? baseData.items[0]?.id ?? "";
+      setSelectedBase(selected);
+      const draft = versionData.items.find((item) => item.status === "draft");
+      setDraftVersionId(draft?.id ?? "");
+      if (draft) {
+        const attachedResponse = await fetch(`${API_BASE_URL}${projectPath}/agents/${agentId}/versions/${draft.id}/knowledge-bases`);
+        if (!attachedResponse.ok) throw await responseError(attachedResponse);
+        const attachedData: { items: KnowledgeBase[] } = await attachedResponse.json();
+        setAttached(attachedData.items.map((item) => item.id));
+      } else setAttached([]);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to load knowledge bases.");
+    } finally {
+      setLoading(false);
+    }
+  }, [agentId, projectPath, selectedBase]);
+
+  useEffect(() => { void load(); }, [load]);
+
+  useEffect(() => {
+    async function loadDocuments() {
+      if (!selectedBase) { setDocuments([]); return; }
+      try {
+        const response = await fetch(`${API_BASE_URL}/v1/knowledge-bases/${selectedBase}/documents`);
+        if (!response.ok) throw await responseError(response);
+        const data: { items: Document[] } = await response.json();
+        setDocuments(data.items);
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : "Unable to load documents.");
+      }
+    }
+    void loadDocuments();
+  }, [selectedBase]);
+
+  async function createBase(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError("");
+    try {
+      const response = await fetch(`${API_BASE_URL}${projectPath}/knowledge-bases`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, description }),
+      });
+      if (!response.ok) throw await responseError(response);
+      const base: KnowledgeBase = await response.json();
+      setName(""); setDescription("");
+      await load(); setSelectedBase(base.id);
+    } catch (caught) { setError(caught instanceof Error ? caught.message : "Unable to create knowledge base."); }
   }
 
-  function handleDelete(id: string) {
-    setDocs((prev) => prev.filter((d) => d.id !== id));
+  async function ingestDocument(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!selectedBase) return;
+    setError("");
+    try {
+      const response = await fetch(`${API_BASE_URL}/v1/knowledge-bases/${selectedBase}/documents`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: documentName, content }),
+      });
+      if (!response.ok) throw await responseError(response);
+      setDocumentName(""); setContent("");
+      const listResponse = await fetch(`${API_BASE_URL}/v1/knowledge-bases/${selectedBase}/documents`);
+      if (!listResponse.ok) throw await responseError(listResponse);
+      const data: { items: Document[] } = await listResponse.json();
+      setDocuments(data.items);
+    } catch (caught) { setError(caught instanceof Error ? caught.message : "Document ingestion failed."); }
   }
 
-  return (
-    <div className="mx-auto max-w-[1100px] px-8 py-10">
-      <div className="mb-6 flex items-center justify-between">
-        <div>
-          <p className="text-[11px] font-medium uppercase tracking-[0.12em] text-neutral-400">
-            Agent context
-          </p>
-          <h2 className="mt-2 text-[22px] font-semibold tracking-[-0.03em]">
-            Knowledge Base
-          </h2>
-          <p className="mt-1 text-[13px] text-neutral-500">
-            Add internal knowledge, company policies, or product specs to ground your agent in real-time answers.
-          </p>
-        </div>
+  async function toggleAttachment() {
+    if (!selectedBase || !draftVersionId) return;
+    setError("");
+    try {
+      const isAttached = attached.includes(selectedBase);
+      const response = await fetch(`${API_BASE_URL}${projectPath}/agents/${agentId}/versions/${draftVersionId}/knowledge-bases${isAttached ? `/${selectedBase}` : ""}`, {
+        method: isAttached ? "DELETE" : "POST",
+        ...(isAttached ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ knowledge_base_id: selectedBase }) }),
+      });
+      if (!response.ok) throw await responseError(response);
+      await load();
+    } catch (caught) { setError(caught instanceof Error ? caught.message : "Unable to update the version association."); }
+  }
 
-        <button
-          onClick={() => setIsAdding(!isAdding)}
-          className="flex h-9 items-center gap-1.5 rounded-lg bg-neutral-950 px-3.5 text-[12px] font-medium text-white transition-colors hover:bg-neutral-800"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          Add knowledge
-        </button>
-      </div>
-
-      {isAdding && (
-        <form
-          onSubmit={handleAdd}
-          className="mb-6 rounded-xl border border-neutral-300 bg-white p-6 shadow-sm"
-        >
-          <h3 className="text-[14px] font-semibold text-neutral-900">
-            Add Knowledge Document
-          </h3>
-          <p className="mt-1 text-[12px] text-neutral-500">
-            Content will be chunked and indexed in PostgreSQL pgvector.
-          </p>
-
-          {error && (
-            <div className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700">
-              {error}
-            </div>
-          )}
-
-          <div className="mt-4">
-            <label className="mb-1.5 block text-[12px] font-medium text-neutral-700">
-              Title / Name
-            </label>
-            <input
-              type="text"
-              placeholder="e.g. Return Policy FAQ"
-              value={docTitle}
-              onChange={(e) => setDocTitle(e.target.value)}
-              className="h-10 w-full rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
-            />
-          </div>
-
-          <div className="mt-4">
-            <label className="mb-1.5 block text-[12px] font-medium text-neutral-700">
-              Text Content
-            </label>
-            <textarea
-              rows={6}
-              placeholder="Paste article, guideline, or FAQ content..."
-              value={docContent}
-              onChange={(e) => setDocContent(e.target.value)}
-              className="w-full rounded-lg border border-neutral-300 bg-white p-3 text-[13px] leading-relaxed outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
-            />
-          </div>
-
-          <div className="mt-4 flex items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setIsAdding(false)}
-              className="h-8 rounded-lg px-3 text-[12px] text-neutral-500 hover:bg-neutral-100"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              className="flex h-8 items-center gap-1.5 rounded-lg bg-neutral-950 px-3 text-[12px] font-medium text-white hover:bg-neutral-800"
-            >
-              Index Document
-            </button>
-          </div>
-        </form>
-      )}
-
-      {/* Docs List */}
-      <div className="space-y-3">
-        {docs.map((doc) => (
-          <div
-            key={doc.id}
-            className="flex items-center justify-between rounded-xl border border-neutral-200 bg-white p-5 transition-shadow hover:shadow-sm"
-          >
-            <div className="flex items-center gap-3.5">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-neutral-200 bg-neutral-50 text-neutral-600">
-                <FileText className="h-4 w-4" />
-              </div>
-              <div>
-                <span className="text-[13px] font-medium text-neutral-900">
-                  {doc.title}
-                </span>
-                <p className="mt-0.5 text-[11px] text-neutral-400">
-                  {doc.charCount.toLocaleString()} chars · Updated {doc.updatedAt}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-3">
-              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600">
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                Indexed
-              </span>
-              <button
-                type="button"
-                onClick={() => handleDelete(doc.id)}
-                className="flex h-8 w-8 items-center justify-center rounded-lg text-neutral-400 hover:bg-neutral-50 hover:text-red-600 transition-colors"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
-        ))}
-      </div>
-
-      <div className="mt-8 rounded-xl border border-neutral-200 bg-neutral-50/60 p-5">
-        <div className="flex items-center gap-2 text-[12px] font-semibold text-neutral-800">
-          <Database className="h-4 w-4 text-neutral-600" />
-          pgvector Semantic Retrieval
-        </div>
-        <p className="mt-1 text-[12px] text-neutral-500 leading-relaxed">
-          Knowledge chunks are stored and queried using cosine similarity in PostgreSQL pgvector. Relevant excerpts are injected into the agent&apos;s turn context window dynamically.
-        </p>
+  return <section className="mx-auto max-w-[1000px] px-8 py-8">
+    <h2 className="text-2xl font-semibold">Knowledge bases</h2>
+    <p className="mt-1 text-sm text-neutral-500">Documents and version associations are stored by the API. Ingestion chunks and embeds content for runtime retrieval.</p>
+    {error && <p role="alert" className="mt-4 rounded border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</p>}
+    <div className="mt-6 grid gap-6 lg:grid-cols-2">
+      <form onSubmit={createBase} className="space-y-3 rounded-xl border p-5">
+        <h3 className="font-semibold">Create a knowledge base</h3>
+        <input required value={name} onChange={(event) => setName(event.target.value)} placeholder="Name" className="h-10 w-full rounded border px-3 text-sm" />
+        <input value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Description" className="h-10 w-full rounded border px-3 text-sm" />
+        <button className="rounded bg-neutral-950 px-3 py-2 text-sm text-white">Create</button>
+      </form>
+      <div className="space-y-3 rounded-xl border p-5">
+        <h3 className="font-semibold">Attach to a draft version</h3>
+        <select value={selectedBase} onChange={(event) => setSelectedBase(event.target.value)} className="h-10 w-full rounded border px-3 text-sm">
+          <option value="">Select a knowledge base</option>{bases.map((base) => <option key={base.id} value={base.id}>{base.name}</option>)}
+        </select>
+        <select aria-label="Draft version" value={draftVersionId} onChange={(event) => setDraftVersionId(event.target.value)} className="h-10 w-full rounded border px-3 text-sm">
+          <option value="">{versions.some((version) => version.status === "draft") ? "Select draft" : "Create a draft version first"}</option>{versions.filter((version) => version.status === "draft").map((version) => <option key={version.id} value={version.id}>Version {version.version_n}</option>)}
+        </select>
+        <button type="button" onClick={() => void toggleAttachment()} disabled={!draftVersionId || !selectedBase} className="rounded border px-3 py-2 text-sm disabled:opacity-40">{attached.includes(selectedBase) ? "Detach from version" : "Attach to version"}</button>
       </div>
     </div>
-  );
+    <div className="mt-6 rounded-xl border p-5">
+      <label className="block text-sm font-semibold" htmlFor="kb-select">Selected knowledge base</label>
+      <select id="kb-select" value={selectedBase} onChange={(event) => setSelectedBase(event.target.value)} className="mt-2 h-10 w-full rounded border px-3 text-sm">
+        <option value="">No knowledge base</option>{bases.map((base) => <option key={base.id} value={base.id}>{base.name}</option>)}
+      </select>
+      <form onSubmit={ingestDocument} className="mt-4 space-y-3">
+        <input required disabled={!selectedBase} value={documentName} onChange={(event) => setDocumentName(event.target.value)} placeholder="Document name" className="h-10 w-full rounded border px-3 text-sm disabled:bg-neutral-100" />
+        <textarea required disabled={!selectedBase} value={content} onChange={(event) => setContent(event.target.value)} placeholder="Paste document text to ingest" rows={5} className="w-full rounded border p-3 text-sm disabled:bg-neutral-100" />
+        <button disabled={!selectedBase} className="rounded bg-neutral-950 px-3 py-2 text-sm text-white disabled:opacity-40">Ingest document</button>
+      </form>
+      <h3 className="mt-6 font-semibold">Persisted documents</h3>
+      {loading ? <p className="mt-2 text-sm text-neutral-500">Loading…</p> : documents.length ? <ul className="mt-2 divide-y">{documents.map((document) => <li key={document.id} className="py-3 text-sm">{document.name}<span className="ml-2 text-neutral-400">{new Date(document.created_at).toLocaleString()}</span></li>)}</ul> : <p className="mt-2 text-sm text-neutral-500">No documents in this knowledge base.</p>}
+    </div>
+  </section>;
 }

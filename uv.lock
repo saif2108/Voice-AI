@@ -3189,10 +3189,15 @@ dependencies = [
     { name = "psycopg", extra = ["binary"] },
     { name = "pydantic-settings" },
     { name = "pyjwt" },
+    { name = "python-dotenv" },
     { name = "sqlalchemy" },
     { name = "uvicorn", extra = ["standard"] },
+    { name = "xymphony-agent-runtime" },
     { name = "xymphony-contracts" },
+    { name = "xymphony-providers" },
+    { name = "xymphony-rag" },
     { name = "xymphony-realtime" },
+    { name = "xymphony-tools" },
 ]
 
 [package.metadata]
@@ -3204,10 +3209,15 @@ requires-dist = [
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
     { name = "pydantic-settings", specifier = ">=2.6" },
     { name = "pyjwt", specifier = ">=2.10.1" },
+    { name = "python-dotenv", specifier = ">=1.0" },
     { name = "sqlalchemy", specifier = ">=2.0.36" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32" },
+    { name = "xymphony-agent-runtime", editable = "packages/agent-runtime" },
     { name = "xymphony-contracts", editable = "packages/contracts" },
+    { name = "xymphony-providers", editable = "packages/providers" },
+    { name = "xymphony-rag", editable = "packages/rag" },
     { name = "xymphony-realtime", editable = "packages/realtime" },
+    { name = "xymphony-tools", editable = "packages/tools" },
 ]
 
 [[package]]
@@ -3314,6 +3324,7 @@ dependencies = [
     { name = "xymphony-agent-runtime" },
     { name = "xymphony-api" },
     { name = "xymphony-contracts" },
+    { name = "xymphony-rag" },
     { name = "xymphony-realtime" },
     { name = "xymphony-runtime-worker" },
     { name = "xymphony-tools" },
@@ -3333,6 +3344,7 @@ requires-dist = [
     { name = "xymphony-agent-runtime", editable = "packages/agent-runtime" },
     { name = "xymphony-api", editable = "apps/api" },
     { name = "xymphony-contracts", editable = "packages/contracts" },
+    { name = "xymphony-rag", editable = "packages/rag" },
     { name = "xymphony-realtime", editable = "packages/realtime" },
     { name = "xymphony-runtime-worker", editable = "apps/runtime-worker" },
     { name = "xymphony-tools", editable = "packages/tools" },

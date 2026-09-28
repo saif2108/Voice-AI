@@ -496,6 +496,7 @@ class DocumentChunkRepository:
             .order_by(DocumentChunkRow.chunk_index.asc())
         )
         return list(self._session.scalars(stmt).all())
+
     def search_hybrid(
         self,
         *,
@@ -522,9 +523,7 @@ class DocumentChunkRepository:
         query_embedding: list[float],
         limit: int = 5,
     ) -> list[tuple[DocumentChunkRow, float]]:
-        semantic_distance = DocumentChunkRow.embedding.cosine_distance(
-            query_embedding
-        )
+        semantic_distance = DocumentChunkRow.embedding.cosine_distance(query_embedding)
         lexical_query = func.websearch_to_tsquery("english", query)
 
         semantic_score = 1 - semantic_distance
@@ -536,10 +535,7 @@ class DocumentChunkRepository:
             0,
         )
 
-        combined_score = (
-            (0.7 * semantic_score) +
-            (0.3 * lexical_score)
-        )
+        combined_score = (0.7 * semantic_score) + (0.3 * lexical_score)
 
         stmt = (
             select(DocumentChunkRow, combined_score.label("score"))
@@ -549,25 +545,27 @@ class DocumentChunkRepository:
             )
             .join(
                 AgentVersionKnowledgeBaseRow,
-                AgentVersionKnowledgeBaseRow.knowledge_base_id
-                == DocumentRow.knowledge_base_id,
+                AgentVersionKnowledgeBaseRow.knowledge_base_id == DocumentRow.knowledge_base_id,
+            )
+            .join(
+                KnowledgeBaseRow,
+                KnowledgeBaseRow.id == AgentVersionKnowledgeBaseRow.knowledge_base_id,
+            )
+            .join(
+                AgentVersionRow,
+                AgentVersionRow.id == AgentVersionKnowledgeBaseRow.agent_version_id,
             )
             .where(
-                AgentVersionKnowledgeBaseRow.agent_version_id
-                == agent_version_id,
+                AgentVersionKnowledgeBaseRow.agent_version_id == agent_version_id,
+                KnowledgeBaseRow.project_id == AgentVersionRow.project_id,
+                KnowledgeBaseRow.organization_id == AgentVersionRow.organization_id,
                 DocumentChunkRow.embedding.is_not(None),
             )
             .order_by(combined_score.desc())
             .limit(limit)
         )
 
-        return [
-            (row, float(score))
-            for row, score in self._session.execute(stmt).all()
-        ]
-
-
-
+        return [(row, float(score)) for row, score in self._session.execute(stmt).all()]
 
     def delete_for_document(self, *, document_id: UUID) -> None:
         stmt = select(DocumentChunkRow).where(DocumentChunkRow.document_id == document_id)

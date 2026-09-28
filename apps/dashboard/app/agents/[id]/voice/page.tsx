@@ -1,11 +1,12 @@
 "use client";
 
+import { getProjectId } from "../../../lib/api";
+
 import { useParams } from "next/navigation";
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import { CheckCircle2, Loader2, Volume2, Mic, Sliders } from "lucide-react";
 
-const API_BASE_URL = "http://localhost:8000";
-const PROJECT_ID = "00000000-0000-4000-8000-000000000002";
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 const ELEVENLABS_PRESET_VOICES = [
   { id: "voice_default", name: "Default Voice", gender: "Neutral", style: "Conversational" },
@@ -66,7 +67,7 @@ export default function VoicePage() {
       setError("");
 
       const response = await fetch(
-        `${API_BASE_URL}/v1/projects/${PROJECT_ID}/agents/${agentId}/versions`
+        `${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}/versions`
       );
 
       if (!response.ok) {
@@ -127,7 +128,7 @@ export default function VoicePage() {
       if (currentVersion?.id && currentVersion.status === "draft") {
         // Patch draft version
         const response = await fetch(
-          `${API_BASE_URL}/v1/projects/${PROJECT_ID}/agents/${agentId}/versions/${currentVersion.id}`,
+          `${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}/versions/${currentVersion.id}`,
           {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
@@ -152,7 +153,7 @@ export default function VoicePage() {
       } else {
         // Create new draft version
         const response = await fetch(
-          `${API_BASE_URL}/v1/projects/${PROJECT_ID}/agents/${agentId}/versions`,
+          `${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}/versions`,
           {
             method: "POST",
             headers: { "Content-Type": "application/json" },

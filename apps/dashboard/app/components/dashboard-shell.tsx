@@ -11,8 +11,9 @@ import {
   Settings,
   Sparkles,
   Users,
+  LogOut,
 } from "lucide-react";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 
 const navigation = [
   { label: "Overview", href: "/", icon: LayoutDashboard },
@@ -33,6 +34,7 @@ export default function DashboardShell({
   showCreateAgent = true,
 }: DashboardShellProps) {
   const pathname = usePathname();
+  const router = useRouter();
 
   const currentPage =
     breadcrumb ??
@@ -66,6 +68,20 @@ export default function DashboardShell({
                   Development
                 </p>
               </div>
+            </button>
+          </div>
+
+          <div className="px-3 pb-3">
+            <button
+              type="button"
+              onClick={() => {
+                localStorage.removeItem("xymphony_access_token");
+                localStorage.removeItem("xymphony_project_id");
+                router.replace("/login");
+              }}
+              className="flex h-8 w-full items-center gap-2 rounded px-2.5 text-left text-xs text-neutral-600 hover:bg-neutral-100"
+            >
+              <LogOut className="h-3.5 w-3.5" /> Sign out
             </button>
           </div>
 

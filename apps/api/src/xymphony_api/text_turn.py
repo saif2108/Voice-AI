@@ -1,0 +1,268 @@
+"""HTTP application adapter for the existing AgentRuntime text-turn pipeline."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable
+from functools import lru_cache
+from typing import cast
+from uuid import UUID
+
+from sqlalchemy.orm import Session as SqlSession
+
+from xymphony_api.config import get_settings
+from xymphony_api.db import get_session_factory
+from xymphony_api.errors import AppError, NotFoundError
+from xymphony_api.mapping import session_to_contract, version_to_contract
+from xymphony_api.models import AgentVersionRow
+from xymphony_api.persistence.postgres import PostgresConversationRepository
+from xymphony_api.repositories import (
+    AgentVersionRepository,
+    AgentVersionToolRepository,
+    DocumentChunkRepository,
+    SessionRepository,
+)
+from xymphony_api.repositories import (
+    ConversationRepository as SqlConversationRepository,
+)
+from xymphony_api.retrieval import DatabaseRetriever, ScoredChunkRepository
+from xymphony_contracts import AgentToolBinding
+from xymphony_contracts.enums import AgentVersionStatus, EventType, SessionStatus
+from xymphony_contracts.provider import ProviderError
+from xymphony_providers.registry import create_llm_provider, normalize_llm_provider_key
+from xymphony_rag.embeddings import LocalEmbeddingProvider
+from xymphony_rag.retrieval import RetrievalResult
+from xymphony_runtime import AgentRuntime, LLMRuntimeConfig, RuntimeContext, RuntimeInput
+from xymphony_runtime.rag_config import Retriever
+from xymphony_tools import ToolRegistry, build_agent_tool_registry
+from xymphony_tools.builtins import create_default_tool_registry
+from xymphony_tools.errors import ToolError
+from xymphony_tools.handlers.catalog import register_builtin_tools
+
+logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=1)
+def _embedding_provider() -> LocalEmbeddingProvider:
+    return LocalEmbeddingProvider()
+
+
+class _SessionIsolatedRetriever:
+    """Give the runtime's worker-thread retrieval its own SQLAlchemy session."""
+
+    def __init__(
+        self,
+        *,
+        session_factory: Callable[[], SqlSession],
+        agent_version_id: UUID,
+    ) -> None:
+        self._session_factory = session_factory
+        self._agent_version_id = agent_version_id
+
+    def retrieve(self, *, query: str, limit: int = 5) -> list[RetrievalResult]:
+        with self._session_factory() as retrieval_session:
+            retriever = DatabaseRetriever(
+                repository=cast(ScoredChunkRepository, DocumentChunkRepository(retrieval_session)),
+                embedding_provider=_embedding_provider(),
+                agent_version_id=self._agent_version_id,
+            )
+            return retriever.retrieve(query=query, limit=limit)
+
+
+def _runtime_llm_config(version: AgentVersionRow) -> LLMRuntimeConfig:
+    binding = version_to_contract(version).llm
+    params = binding.params
+
+    def integer_param(name: str) -> int | None:
+        value = params.get(name)
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"{name} must be an integer >= 1")
+        return value
+
+    def float_param(name: str, *, maximum: float) -> float | None:
+        value = params.get(name)
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ValueError(f"{name} must be numeric")
+        result = float(value)
+        if result < 0 or result > maximum:
+            raise ValueError(f"{name} is outside its supported range")
+        return result
+
+    output_keys = ("max_output_tokens", "max_completion_tokens", "max_tokens")
+    output_values = [integer_param(key) for key in output_keys if key in params]
+    if len(set(output_values)) > 1:
+        raise ValueError("conflicting output token limits")
+    output_tokens = output_values[0] if output_values else None
+    return LLMRuntimeConfig(
+        provider_key=normalize_llm_provider_key(binding.provider_key),
+        model=binding.model,
+        system_instructions=version_to_contract(version).compiled_system_prompt(),
+        params=params,
+        max_input_tokens=integer_param("max_input_tokens"),
+        temperature=float_param("temperature", maximum=2.0),
+        max_output_tokens=output_tokens,
+        top_p=float_param("top_p", maximum=1.0),
+    )
+
+
+def _tool_registry(sql: SqlSession, version: AgentVersionRow) -> ToolRegistry | None:
+    bindings_by_name = {
+        binding.tool_name: binding for binding in version_to_contract(version).tools
+    }
+    associations = AgentVersionToolRepository(sql).list_for_version(agent_version_id=version.id)
+    for association in associations:
+        definition = association.tool_definition
+        if (
+            definition.project_id != version.project_id
+            or definition.organization_id != version.organization_id
+        ):
+            raise ToolError("The published version references a tool outside its project")
+        if association.enabled and definition.enabled and definition.name not in bindings_by_name:
+            bindings_by_name[definition.name] = AgentToolBinding(
+                tool_name=definition.name, enabled=True
+            )
+    bindings = list(bindings_by_name.values())
+    if not bindings:
+        return None
+    catalog = create_default_tool_registry()
+    # Also include the existing customer/weather built-ins. Both catalogs are
+    # explicit allow-lists; arbitrary dashboard-defined functions are never executed.
+    register_builtin_tools(catalog)
+    return build_agent_tool_registry(catalog, bindings, strict=True)
+
+
+async def run_text_turn(
+    sql: SqlSession,
+    *,
+    project_id: UUID,
+    session_id: UUID,
+    content: str,
+) -> str:
+    session_repo = SessionRepository(sql)
+    session_row = session_repo.get(session_id, project_id=project_id)
+    if session_row is None:
+        raise NotFoundError("Session not found")
+
+    version_row = AgentVersionRepository(sql).get_for_agent(
+        agent_id=session_row.agent_id,
+        organization_id=session_row.organization_id,
+        project_id=project_id,
+        version_id=session_row.agent_version_id,
+    )
+    if version_row is None:
+        raise NotFoundError("Agent version not found")
+    if version_row.status != AgentVersionStatus.PUBLISHED.value:
+        raise AppError(
+            code="agent_version_unavailable",
+            message="The session is not bound to a published agent version",
+            status_code=409,
+        )
+    if session_row.config_hash != version_row.config_hash:
+        raise AppError(
+            code="agent_version_mismatch",
+            message="The session configuration does not match its agent version",
+            status_code=409,
+        )
+
+    version = version_to_contract(version_row)
+    llm_config = _runtime_llm_config(version_row)
+    try:
+        llm_provider = create_llm_provider(llm_config.provider_key, model=llm_config.model)
+        tools = _tool_registry(sql, version_row)
+    except (ProviderError, ToolError, LookupError, ValueError) as exc:
+        logger.warning(
+            "text_turn_configuration_failed",
+            extra={"project_id": str(project_id), "session_id": str(session_id)},
+            exc_info=True,
+        )
+        raise AppError(
+            code="runtime_configuration_error",
+            message="The published agent configuration cannot run",
+            status_code=409,
+        ) from exc
+
+    conversation = PostgresConversationRepository(SqlConversationRepository(sql))
+    retriever = _SessionIsolatedRetriever(
+        session_factory=get_session_factory(get_settings()),
+        agent_version_id=version.id,
+    )
+    context = RuntimeContext(
+        session_id=session_row.id,
+        organization_id=session_row.organization_id,
+        project_id=session_row.project_id,
+        agent_id=session_row.agent_id,
+        agent_version_id=session_row.agent_version_id,
+        config_hash=session_row.config_hash,
+        channel=session_to_contract(session_row).channel,
+        session_status=SessionStatus.ACTIVE,
+    )
+    runtime = AgentRuntime(
+        context,
+        llm_provider=llm_provider,
+        llm_config=llm_config,
+        conversation_repository=conversation,
+        retriever=cast(Retriever, retriever),
+        tool_registry=tools,
+    )
+    await runtime.start()
+    try:
+        await asyncio.wait_for(runtime.handle_input(RuntimeInput.text_input(content)), timeout=90)
+    except TimeoutError as exc:
+        await runtime.stop(reason="worker_draining")
+        sql.rollback()
+        raise AppError(
+            code="runtime_timeout", message="The agent did not respond in time", status_code=504
+        ) from exc
+    except ProviderError as exc:
+        logger.warning(
+            "text_turn_provider_failed",
+            extra={"project_id": str(project_id), "session_id": str(session_id)},
+            exc_info=True,
+        )
+        sql.rollback()
+        raise AppError(
+            code="provider_unavailable",
+            message="The configured language model is unavailable",
+            status_code=502,
+        ) from exc
+
+    response = next(
+        (
+            event.payload.text
+            for event in reversed(runtime.admitted_events)
+            if event.type == EventType.LLM_RESPONSE and hasattr(event.payload, "text")
+        ),
+        None,
+    )
+    turn = runtime.current_turn
+    if not response or (
+        turn is not None and turn.state.is_terminal and turn.state.value != "completed"
+    ):
+        logger.warning(
+            "text_turn_failed",
+            extra={"project_id": str(project_id), "session_id": str(session_id)},
+        )
+        sql.rollback()
+        raise AppError(
+            code="agent_turn_failed",
+            message="The agent could not complete this turn",
+            status_code=502,
+        )
+
+    session_row.status = SessionStatus.ACTIVE.value
+    sql.commit()
+    logger.info(
+        "text_turn_completed",
+        extra={
+            "project_id": str(project_id),
+            "session_id": str(session_id),
+            "agent_version_id": str(version.id),
+            "retrieval_enabled": runtime.rag_enabled,
+        },
+    )
+    return response

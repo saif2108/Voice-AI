@@ -1,13 +1,14 @@
 
 "use client";
 
+import { getProjectId } from "../lib/api";
+
 import Link from "next/link";
 import { Plus, Search, Sparkles } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import DashboardShell from "../components/dashboard-shell";
 
-const API_URL = "http://127.0.0.1:8000";
-const PROJECT_ID = "00000000-0000-4000-8000-000000000002";
+const API_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 type Agent = {
   id: string;
@@ -53,7 +54,7 @@ export default function AgentsPage() {
         setError(null);
 
         const response = await fetch(
-          `${API_URL}/v1/projects/${PROJECT_ID}/agents`
+          `${API_URL}/v1/projects/${getProjectId()}/agents`
         );
 
         if (!response.ok) {

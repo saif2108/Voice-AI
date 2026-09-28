@@ -1,5 +1,6 @@
 from uuid import uuid4
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
@@ -30,6 +31,7 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
 
 
 def create_app() -> FastAPI:
+    load_dotenv()
     settings = get_settings()
     configure_logging(settings.log_level)
     app = FastAPI(title="Xymphony Voice API", version="0.1.0")

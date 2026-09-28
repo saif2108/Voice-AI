@@ -1,12 +1,13 @@
 "use client";
 
+import { getProjectId } from "../lib/api";
+
 import { useState } from "react";
 import Link from "next/link";
 import { MessageSquare, Search, Play } from "lucide-react";
 import DashboardShell from "../components/dashboard-shell";
 
-const API_BASE_URL = "http://localhost:8000";
-const PROJECT_ID = "00000000-0000-4000-8000-000000000002";
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 interface SessionInfo {
   id: string;
@@ -14,7 +15,20 @@ interface SessionInfo {
   agent_version_id?: string;
   channel: string;
   status: string;
-  created_at: string;
+  started_at: string;
+}
+
+interface PersistedMessage {
+  id: string;
+  role: string;
+  parts: { type: string; payload: Record<string, unknown> }[];
+}
+
+function textFromMessage(message: PersistedMessage): string {
+  return message.parts
+    .filter((part) => part.type === "text")
+    .map((part) => typeof part.payload.text === "string" ? part.payload.text : "")
+    .join("");
 }
 
 export default function SessionsPage() {
@@ -35,8 +49,8 @@ export default function SessionsPage() {
 
     try {
       const [sessRes, msgRes] = await Promise.all([
-        fetch(`${API_BASE_URL}/v1/projects/${PROJECT_ID}/sessions/${targetId}`),
-        fetch(`${API_BASE_URL}/v1/projects/${PROJECT_ID}/sessions/${targetId}/messages`),
+        fetch(`${API_BASE_URL}/v1/projects/${getProjectId()}/sessions/${targetId}`),
+        fetch(`${API_BASE_URL}/v1/projects/${getProjectId()}/sessions/${targetId}/messages`),
       ]);
 
       if (!sessRes.ok) {
@@ -47,8 +61,14 @@ export default function SessionsPage() {
       setSelectedSession(sessData);
 
       if (msgRes.ok) {
-        const msgData = await msgRes.json();
-        setMessages(msgData.items ?? []);
+        const msgData: { items: PersistedMessage[] } = await msgRes.json();
+        setMessages(msgData.items.map((message) => ({
+          id: message.id,
+          role: message.role,
+          content: textFromMessage(message),
+        })));
+      } else {
+        throw new Error(`Unable to load session history (${msgRes.status})`);
       }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Unable to load session");
@@ -143,7 +163,7 @@ export default function SessionsPage() {
                 <div>
                   <span className="text-neutral-400">Created At</span>
                   <p className="font-medium text-neutral-800">
-                    {new Date(selectedSession.created_at).toLocaleString()}
+                    {new Date(selectedSession.started_at).toLocaleString()}
                   </p>
                 </div>
               </div>

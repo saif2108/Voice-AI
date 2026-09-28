@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from xymphony_api.errors import ConflictError, NotFoundError
@@ -17,6 +17,7 @@ from xymphony_api.mapping import (
 )
 from xymphony_api.models import (
     AgentRow,
+    AgentVersionKnowledgeBaseRow,
     AgentVersionRow,
     DocumentRow,
     KnowledgeBaseRow,
@@ -26,6 +27,7 @@ from xymphony_api.models import (
 )
 from xymphony_api.repositories import (
     AgentRepository,
+    AgentVersionKnowledgeBaseRepository,
     AgentVersionRepository,
     AgentVersionToolRepository,
     ConversationRepository,
@@ -328,6 +330,11 @@ class SessionService:
             )
             if version_row is None:
                 raise NotFoundError("Agent version not found")
+            if version_row.status != AgentVersionStatus.PUBLISHED.value:
+                raise ConflictError(
+                    "version_not_published",
+                    "Sessions can only use a published AgentVersion",
+                )
         else:
             version_row = self._versions.get_latest_published_for_agent(
                 agent_id=agent.id,
@@ -650,6 +657,9 @@ class KnowledgeBaseService:
         self._session = session
         self._tenants = TenantRepository(session)
         self._knowledge_bases = KnowledgeBaseRepository(session)
+        self._agents = AgentRepository(session)
+        self._versions = AgentVersionRepository(session)
+        self._associations = AgentVersionKnowledgeBaseRepository(session)
 
     def require_project(self, project_id: UUID) -> ProjectRow:
         project = self._tenants.get_project(project_id)
@@ -690,6 +700,96 @@ class KnowledgeBaseService:
             project_id=project.id,
             organization_id=project.organization_id,
         )
+
+    def attach_to_version(
+        self, project_id: UUID, agent_id: UUID, version_id: UUID, knowledge_base_id: UUID
+    ) -> KnowledgeBaseRow:
+        project = self.require_project(project_id)
+        agent = self._agents.get_in_project(
+            project_id=project.id, organization_id=project.organization_id, agent_id=agent_id
+        )
+        if agent is None:
+            raise NotFoundError("Agent not found")
+        version = self._versions.get_for_agent(
+            agent_id=agent.id,
+            organization_id=project.organization_id,
+            project_id=project.id,
+            version_id=version_id,
+        )
+        if version is None:
+            raise NotFoundError("Agent version not found")
+        if version.status != AgentVersionStatus.DRAFT.value:
+            raise ConflictError(
+                "conflict_published_immutable", "Published AgentVersion is immutable"
+            )
+        knowledge_base = self._knowledge_bases.get(knowledge_base_id)
+        if (
+            knowledge_base is None
+            or knowledge_base.project_id != project.id
+            or knowledge_base.organization_id != project.organization_id
+        ):
+            raise NotFoundError("Knowledge base not found")
+        self._associations.attach(
+            agent_version_id=version.id,
+            knowledge_base_id=knowledge_base.id,
+        )
+        return knowledge_base
+
+    def list_version_knowledge_bases(
+        self, project_id: UUID, agent_id: UUID, version_id: UUID
+    ) -> list[KnowledgeBaseRow]:
+        project = self.require_project(project_id)
+        agent = self._agents.get_in_project(
+            project_id=project.id, organization_id=project.organization_id, agent_id=agent_id
+        )
+        if agent is None:
+            raise NotFoundError("Agent not found")
+        version = self._versions.get_for_agent(
+            agent_id=agent.id,
+            organization_id=project.organization_id,
+            project_id=project.id,
+            version_id=version_id,
+        )
+        if version is None:
+            raise NotFoundError("Agent version not found")
+        associations = self._session.scalars(
+            select(AgentVersionKnowledgeBaseRow)
+            .where(AgentVersionKnowledgeBaseRow.agent_version_id == version.id)
+            .order_by(AgentVersionKnowledgeBaseRow.created_at.asc())
+        ).all()
+        return [
+            association.knowledge_base
+            for association in associations
+            if association.knowledge_base.project_id == project.id
+            and association.knowledge_base.organization_id == project.organization_id
+        ]
+
+    def detach_from_version(
+        self, project_id: UUID, agent_id: UUID, version_id: UUID, knowledge_base_id: UUID
+    ) -> None:
+        project = self.require_project(project_id)
+        agent = self._agents.get_in_project(
+            project_id=project.id, organization_id=project.organization_id, agent_id=agent_id
+        )
+        if agent is None:
+            raise NotFoundError("Agent not found")
+        version = self._versions.get_for_agent(
+            agent_id=agent.id,
+            organization_id=project.organization_id,
+            project_id=project.id,
+            version_id=version_id,
+        )
+        if version is None:
+            raise NotFoundError("Agent version not found")
+        if version.status != AgentVersionStatus.DRAFT.value:
+            raise ConflictError(
+                "conflict_published_immutable", "Published AgentVersion is immutable"
+            )
+        if not self._associations.detach(
+            agent_version_id=version.id,
+            knowledge_base_id=knowledge_base_id,
+        ):
+            raise NotFoundError("Knowledge base is not attached to this version")
 
 
 class DocumentService:

@@ -1,12 +1,13 @@
 "use client";
 
+import { getProjectId } from "../../lib/api";
+
 import { useEffect, useState } from "react";
 import { useParams, usePathname } from "next/navigation";
 import Link from "next/link";
 import DashboardShell from "../../components/dashboard-shell";
 
-const API_BASE_URL = "http://localhost:8000";
-const PROJECT_ID = "00000000-0000-4000-8000-000000000002";
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 const TABS = [
   { label: "Overview", href: "overview" },
@@ -30,7 +31,7 @@ export default function AgentLayout({
 
   useEffect(() => {
     if (!agentId) return;
-    fetch(`${API_BASE_URL}/v1/projects/${PROJECT_ID}/agents/${agentId}`)
+    fetch(`${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}`)
       .then((res) => {
         if (!res.ok) throw new Error("Failed");
         return res.json();

@@ -1,12 +1,13 @@
 "use client";
 
+import { getProjectId } from "../../lib/api";
+
 import { FormEvent, useState } from "react";
 import { ArrowLeft, Plus, X } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 
-const PROJECT_ID = "00000000-0000-4000-8000-000000000002";
-const API_BASE_URL = "http://localhost:8000";
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 export default function NewAgentPage() {
   const router = useRouter();
@@ -61,7 +62,7 @@ export default function NewAgentPage() {
 
     try {
       const response = await fetch(
-        `${API_BASE_URL}/v1/projects/${PROJECT_ID}/agents`,
+        `${API_BASE_URL}/v1/projects/${getProjectId()}/agents`,
         {
           method: "POST",
           headers: {

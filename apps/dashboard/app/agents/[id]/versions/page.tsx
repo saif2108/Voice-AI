@@ -1,6 +1,8 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 "use client";
 
+import { getProjectId } from "../../../lib/api";
+
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import {
@@ -12,8 +14,7 @@ import {
   Shield,
 } from "lucide-react";
 
-const API_BASE_URL = "http://localhost:8000";
-const PROJECT_ID = "00000000-0000-4000-8000-000000000002";
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 type AgentVersion = {
   id: string;
@@ -83,7 +84,7 @@ export default function VersionsPage() {
       setError("");
 
       const response = await fetch(
-        `${API_BASE_URL}/v1/projects/${PROJECT_ID}/agents/${agentId}/versions`
+        `${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}/versions`
       );
 
       if (!response.ok) {
@@ -116,7 +117,7 @@ export default function VersionsPage() {
 
     try {
       const response = await fetch(
-        `${API_BASE_URL}/v1/projects/${PROJECT_ID}/agents/${agentId}/versions/${versionId}/publish`,
+        `${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}/versions/${versionId}/publish`,
         { method: "POST" }
       );
 

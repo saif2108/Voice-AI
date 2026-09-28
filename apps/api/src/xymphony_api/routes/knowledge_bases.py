@@ -1,10 +1,13 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Response, status
 
 from xymphony_api.auth import require_project_access
 from xymphony_api.deps import get_knowledge_base_service
+from xymphony_api.models import KnowledgeBaseRow
 from xymphony_api.schemas import (
+    AgentVersionKnowledgeBaseAttachRequest,
+    AgentVersionKnowledgeBaseListResponse,
     KnowledgeBaseCreateRequest,
     KnowledgeBaseListResponse,
     KnowledgeBaseResponse,
@@ -18,46 +21,75 @@ router = APIRouter(
 )
 
 
-@router.post(
-    "/knowledge-bases",
-    response_model=KnowledgeBaseResponse,
-    status_code=status.HTTP_201_CREATED,
-)
+def _response(row: KnowledgeBaseRow) -> KnowledgeBaseResponse:
+    return KnowledgeBaseResponse(
+        id=row.id,
+        project_id=row.project_id,
+        name=row.name,
+        description=row.description,
+        created_at=row.created_at,
+    )
+
+
+@router.post("/knowledge-bases", response_model=KnowledgeBaseResponse, status_code=201)
 def create_knowledge_base(
     project_id: UUID,
     body: KnowledgeBaseCreateRequest,
     service: KnowledgeBaseService = Depends(get_knowledge_base_service),
 ) -> KnowledgeBaseResponse:
-    knowledge_base = service.create_knowledge_base(project_id, body)
-
-    return KnowledgeBaseResponse(
-        id=knowledge_base.id,
-        project_id=knowledge_base.project_id,
-        name=knowledge_base.name,
-        description=knowledge_base.description,
-        created_at=knowledge_base.created_at,
-    )
+    return _response(service.create_knowledge_base(project_id, body))
 
 
-@router.get(
-    "/knowledge-bases",
-    response_model=KnowledgeBaseListResponse
-)
+@router.get("/knowledge-bases", response_model=KnowledgeBaseListResponse)
 def list_knowledge_bases(
     project_id: UUID,
     service: KnowledgeBaseService = Depends(get_knowledge_base_service),
 ) -> KnowledgeBaseListResponse:
-    knowledge_bases = service.list_knowledge_bases(project_id)
-
     return KnowledgeBaseListResponse(
-    items=[
-        KnowledgeBaseResponse(
-            id=knowledge_base.id,
-            project_id=knowledge_base.project_id,
-            name=knowledge_base.name,
-            description=knowledge_base.description,
-            created_at=knowledge_base.created_at,
-        )
-        for knowledge_base in knowledge_bases
-    ]
+        items=[_response(row) for row in service.list_knowledge_bases(project_id)]
+    )
+
+
+@router.get(
+    "/agents/{agent_id}/versions/{version_id}/knowledge-bases",
+    response_model=AgentVersionKnowledgeBaseListResponse,
 )
+def list_version_knowledge_bases(
+    project_id: UUID,
+    agent_id: UUID,
+    version_id: UUID,
+    service: KnowledgeBaseService = Depends(get_knowledge_base_service),
+) -> AgentVersionKnowledgeBaseListResponse:
+    rows = service.list_version_knowledge_bases(project_id, agent_id, version_id)
+    return AgentVersionKnowledgeBaseListResponse(items=[_response(row) for row in rows])
+
+
+@router.post(
+    "/agents/{agent_id}/versions/{version_id}/knowledge-bases",
+    response_model=KnowledgeBaseResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def attach_version_knowledge_base(
+    project_id: UUID,
+    agent_id: UUID,
+    version_id: UUID,
+    body: AgentVersionKnowledgeBaseAttachRequest,
+    service: KnowledgeBaseService = Depends(get_knowledge_base_service),
+) -> KnowledgeBaseResponse:
+    row = service.attach_to_version(project_id, agent_id, version_id, body.knowledge_base_id)
+    return _response(row)
+
+
+@router.delete(
+    "/agents/{agent_id}/versions/{version_id}/knowledge-bases/{knowledge_base_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def detach_version_knowledge_base(
+    project_id: UUID,
+    agent_id: UUID,
+    version_id: UUID,
+    knowledge_base_id: UUID,
+    service: KnowledgeBaseService = Depends(get_knowledge_base_service),
+) -> Response:
+    service.detach_from_version(project_id, agent_id, version_id, knowledge_base_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

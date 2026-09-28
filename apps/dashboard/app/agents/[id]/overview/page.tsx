@@ -1,13 +1,14 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 "use client";
 
+import { getProjectId } from "../../../lib/api";
+
 import Link from "next/link";
 import { ArrowLeft, CheckCircle2, Loader2, Play, Rocket, Sparkles } from "lucide-react";
 import { useParams } from "next/navigation";
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 
-const API_BASE_URL = "http://localhost:8000";
-const PROJECT_ID = "00000000-0000-4000-8000-000000000002";
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 const DEFAULT_FORM = {
   name: "",
@@ -104,8 +105,8 @@ export default function AgentOverviewPage() {
       setError("");
 
       const [agentResponse, versionsResponse] = await Promise.all([
-        fetch(`${API_BASE_URL}/v1/projects/${PROJECT_ID}/agents/${agentId}`),
-        fetch(`${API_BASE_URL}/v1/projects/${PROJECT_ID}/agents/${agentId}/versions`),
+        fetch(`${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}`),
+        fetch(`${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}/versions`),
       ]);
 
       if (!agentResponse.ok) {
@@ -200,7 +201,7 @@ export default function AgentOverviewPage() {
 
     try {
       const patchedAgentResponse = await fetch(
-        `${API_BASE_URL}/v1/projects/${PROJECT_ID}/agents/${agentId}`,
+        `${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}`,
         {
           method: "PATCH",
           headers: {
@@ -241,7 +242,7 @@ export default function AgentOverviewPage() {
 
       if (draftVersion?.id) {
         const patchedVersionResponse = await fetch(
-          `${API_BASE_URL}/v1/projects/${PROJECT_ID}/agents/${agentId}/versions/${draftVersion.id}`,
+          `${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}/versions/${draftVersion.id}`,
           {
             method: "PATCH",
             headers: {
@@ -258,7 +259,7 @@ export default function AgentOverviewPage() {
         }
       } else {
         const createdVersionResponse = await fetch(
-          `${API_BASE_URL}/v1/projects/${PROJECT_ID}/agents/${agentId}/versions`,
+          `${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}/versions`,
           {
             method: "POST",
             headers: {
@@ -295,7 +296,7 @@ export default function AgentOverviewPage() {
 
     try {
       const response = await fetch(
-        `${API_BASE_URL}/v1/projects/${PROJECT_ID}/agents/${agentId}/versions/${draftVersion.id}/publish`,
+        `${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}/versions/${draftVersion.id}/publish`,
         { method: "POST" }
       );
 
