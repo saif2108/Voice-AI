@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import ast
 import operator
-from typing import Any
+from typing import Any, cast
 
 from xymphony_tools.domain import Tool
 
-_OPERATORS = {
+_OPERATORS: dict[type[ast.AST], Any] = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
     ast.Mult: operator.mul,
@@ -35,7 +35,7 @@ def _safe_eval_node(node: ast.AST) -> float | int:
         if op_func is None:
             raise ValueError(f"Unsupported unary operator: {type(node.op).__name__}")
         operand = _safe_eval_node(node.operand)
-        return op_func(operand)  # type: ignore[operator]
+        return cast(float | int, op_func(operand))
     if isinstance(node, ast.BinOp):
         op_func = _OPERATORS.get(type(node.op))
         if op_func is None:
@@ -50,7 +50,7 @@ def _safe_eval_node(node: ast.AST) -> float | int:
             if isinstance(right, (int, float)) and right > _MAX_EXPONENT:
                 raise ValueError(f"Exponent exceeds maximum allowed limit ({_MAX_EXPONENT})")
 
-        return op_func(left, right)  # type: ignore[operator]
+        return cast(float | int, op_func(left, right))
 
     raise ValueError(f"Unsupported expression element: {type(node).__name__}")
 

@@ -15,6 +15,10 @@ __all__ = [
 ]
 
 
+def _default_parameters() -> dict[str, JsonValue]:
+    return {"type": "object", "properties": {}}
+
+
 class ToolDefinition(BaseModel):
     """API-facing representation of a tool definition managed via the control plane."""
 
@@ -27,7 +31,7 @@ class ToolDefinition(BaseModel):
     description: str = Field(default="", max_length=4000)
     tool_type: ToolType = ToolType.FUNCTION
     parameters: dict[str, JsonValue] = Field(
-        default_factory=lambda: {"type": "object", "properties": {}}
+        default_factory=_default_parameters
     )
     config: dict[str, Any] = Field(default_factory=dict)
     enabled: bool = True

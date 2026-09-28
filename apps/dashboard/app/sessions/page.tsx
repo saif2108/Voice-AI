@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import Link from "next/link";
-import { MessageSquare, PhoneCall, Clock, Sparkles, ArrowRight, Search, Play } from "lucide-react";
+import { MessageSquare, Search, Play } from "lucide-react";
 import DashboardShell from "../components/dashboard-shell";
 
 const API_BASE_URL = "http://localhost:8000";

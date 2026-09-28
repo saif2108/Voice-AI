@@ -2,6 +2,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, status
 
+from xymphony_api.auth import require_project_access
 from xymphony_api.deps import get_knowledge_base_service
 from xymphony_api.schemas import (
     KnowledgeBaseCreateRequest,
@@ -13,6 +14,7 @@ from xymphony_api.services import KnowledgeBaseService
 router = APIRouter(
     prefix="/v1/projects/{project_id}",
     tags=["knowledge-bases"],
+    dependencies=[Depends(require_project_access)],
 )
 
 
@@ -44,7 +46,7 @@ def create_knowledge_base(
 def list_knowledge_bases(
     project_id: UUID,
     service: KnowledgeBaseService = Depends(get_knowledge_base_service),
-) -> list[KnowledgeBaseResponse]:
+) -> KnowledgeBaseListResponse:
     knowledge_bases = service.list_knowledge_bases(project_id)
 
     return KnowledgeBaseListResponse(

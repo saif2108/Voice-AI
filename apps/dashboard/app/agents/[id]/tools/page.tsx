@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Wrench, Plus, Check, Code, ExternalLink, ShieldCheck } from "lucide-react";
+import { Wrench, Plus, Check, Code, ShieldCheck } from "lucide-react";
 
 interface ToolItem {
   id: string;

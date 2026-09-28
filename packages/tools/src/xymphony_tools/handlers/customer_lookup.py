@@ -51,20 +51,25 @@ def lookup_customer(
     clean_query = query.strip().lower()
 
     for customer in search_list:
-        if lookup_by == "id" and customer["id"].lower() == clean_query:
+        cid = str(customer.get("id", "")).lower()
+        cemail = str(customer.get("email", "")).lower()
+        cphone = str(customer.get("phone", "")).replace(" ", "").replace("-", "")
+        qphone = clean_query.replace(" ", "").replace("-", "")
+
+        if lookup_by == "id" and cid == clean_query:
             return {"found": True, "customer": customer}
-        if lookup_by == "email" and customer["email"].lower() == clean_query:
+        if lookup_by == "email" and cemail == clean_query:
             return {"found": True, "customer": customer}
-        if lookup_by == "phone" and customer["phone"].replace(" ", "").replace("-", "") == clean_query.replace(" ", "").replace("-", ""):
+        if lookup_by == "phone" and cphone == qphone:
             return {"found": True, "customer": customer}
 
         # Auto-match across any identifier if lookup_by is not specified
         if lookup_by is None:
-            if customer["id"].lower() == clean_query:
+            if cid == clean_query:
                 return {"found": True, "customer": customer}
-            if customer["email"].lower() == clean_query:
+            if cemail == clean_query:
                 return {"found": True, "customer": customer}
-            if customer["phone"].replace(" ", "").replace("-", "") == clean_query.replace(" ", "").replace("-", ""):
+            if cphone == qphone:
                 return {"found": True, "customer": customer}
 
     return {

@@ -13,6 +13,7 @@ from xymphony_contracts import (
     Channel,
     LLMBinding,
     Message,
+    Session,
     STTBinding,
     ToolDefinition,
     ToolType,
@@ -111,9 +112,52 @@ class MessageListResponse(BaseModel):
     items: list[Message]
 
 
+class SessionListResponse(BaseModel):
+    items: list[Session]
+
+
 class HealthResponse(BaseModel):
     status: str
     database: str
+
+
+class RegisterRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=12, max_length=256)
+    organization_name: str = Field(min_length=1, max_length=200)
+    project_name: str = Field(min_length=1, max_length=200)
+
+
+class LoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: str
+    password: str
+
+
+class AuthResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user_id: UUID
+    project_id: UUID
+    role: str
+
+
+class MembershipCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    email: str
+    role: str = Field(pattern="^(admin|developer|viewer)$")
+
+
+class MembershipUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: str = Field(pattern="^(admin|developer|viewer)$")
+
+
+class MembershipResponse(BaseModel):
+    user_id: UUID
+    email: str
+    role: str
 
 
 class LiveKitTokenResponse(BaseModel):
@@ -134,6 +178,10 @@ VersionId = UUID
 # --- Tool Management schemas ---
 
 
+def _default_tool_parameters() -> dict[str, object]:
+    return {"type": "object", "properties": {}}
+
+
 class ToolCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -141,7 +189,7 @@ class ToolCreateRequest(BaseModel):
     description: str = Field(default="", max_length=4000)
     tool_type: ToolType = ToolType.FUNCTION
     parameters: dict[str, object] = Field(
-        default_factory=lambda: {"type": "object", "properties": {}}
+        default_factory=_default_tool_parameters
     )
     config: dict[str, object] = Field(default_factory=dict)
     enabled: bool = True

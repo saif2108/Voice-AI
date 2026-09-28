@@ -7,7 +7,7 @@ import operator
 import zoneinfo
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 from pydantic import JsonValue
 
@@ -58,7 +58,7 @@ def _evaluate_ast_node(node: ast.AST) -> int | float:
             msg = f"Unsupported unary operator: {op_type.__name__}"
             raise ValueError(msg)
         operand = _evaluate_ast_node(node.operand)
-        return _SAFE_OPERATORS[op_type](operand)
+        return cast(int | float, _SAFE_OPERATORS[op_type](operand))
 
     if isinstance(node, ast.BinOp):
         bin_op_type = type(node.op)
@@ -84,7 +84,7 @@ def _evaluate_ast_node(node: ast.AST) -> int | float:
         if isinstance(res, complex) or abs(res) > _MAX_ABS_VALUE:
             msg = "Calculation result exceeds maximum allowed magnitude"
             raise ValueError(msg)
-        return res
+        return cast(int | float, res)
 
     msg = f"Unsupported expression syntax: {type(node).__name__}"
     raise ValueError(msg)

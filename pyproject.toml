@@ -11,6 +11,7 @@ dependencies = [
     "xymphony-realtime",
     "xymphony-agent-runtime",
     "xymphony-runtime-worker",
+    "xymphony-rag",
 ]
 
 [tool.uv]
@@ -36,6 +37,7 @@ xymphony-realtime = { workspace = true }
 xymphony-agent-runtime = { workspace = true }
 xymphony-providers = { workspace = true }
 xymphony-runtime-worker = { workspace = true }
+xymphony-rag = { workspace = true }
 
 [dependency-groups]
 dev = [
@@ -87,6 +89,7 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.per-file-ignores]
 "apps/api/src/xymphony_api/deps.py" = ["B008"]
+"apps/api/src/xymphony_api/auth.py" = ["B008"]
 "apps/api/src/xymphony_api/routes/*.py" = ["B008"]
 "apps/api/alembic/**/*.py" = ["E501"]
 
