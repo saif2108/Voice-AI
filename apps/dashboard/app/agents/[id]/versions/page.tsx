@@ -211,52 +211,59 @@ export default function VersionsPage() {
                 key={version.id}
                 className="rounded-xl border border-neutral-200 bg-white transition-shadow hover:shadow-sm"
               >
-                <button
-                  type="button"
-                  onClick={() =>
-                    setExpandedId(isExpanded ? null : version.id)
-                  }
-                  className="flex w-full items-center justify-between gap-4 px-6 py-5 text-left"
-                >
-                  <div className="flex items-center gap-4">
-                    <div
-                      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${
-                        isPublished
-                          ? "bg-emerald-50 text-emerald-600"
-                          : "bg-neutral-100 text-neutral-500"
-                      }`}
-                    >
-                      {isPublished ? (
-                        <CheckCircle2 className="h-4 w-4" />
-                      ) : (
-                        <Circle className="h-4 w-4" />
-                      )}
-                    </div>
-
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <p className="text-[13px] font-semibold">
-                          Version {version.version_n}
-                        </p>
-
-                        <span
-                          className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
-                            isPublished
-                              ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-                              : "border-neutral-200 bg-neutral-50 text-neutral-600"
-                          }`}
-                        >
-                          {version.status}
-                        </span>
+                <div className="flex items-center justify-between gap-4 px-6 py-5">
+                  <button
+                    id={`version-toggle-${version.id}`}
+                    type="button"
+                    onClick={() =>
+                      setExpandedId(isExpanded ? null : version.id)
+                    }
+                    aria-expanded={isExpanded}
+                    aria-controls={
+                      isExpanded ? `version-details-${version.id}` : undefined
+                    }
+                    className="flex min-w-0 flex-1 items-center gap-4 text-left"
+                  >
+                    <div className="flex items-center gap-4">
+                      <div
+                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${
+                          isPublished
+                            ? "bg-emerald-50 text-emerald-600"
+                            : "bg-neutral-100 text-neutral-500"
+                        }`}
+                      >
+                        {isPublished ? (
+                          <CheckCircle2 className="h-4 w-4" />
+                        ) : (
+                          <Circle className="h-4 w-4" />
+                        )}
                       </div>
 
-                      <p className="mt-1 text-[11px] text-neutral-400">
-                        Created {formatDateTime(version.created_at)}
-                        {version.published_at &&
-                          ` · Published ${formatDateTime(version.published_at)}`}
-                      </p>
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <p className="text-[13px] font-semibold">
+                            Version {version.version_n}
+                          </p>
+
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                              isPublished
+                                ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                                : "border-neutral-200 bg-neutral-50 text-neutral-600"
+                            }`}
+                          >
+                            {version.status}
+                          </span>
+                        </div>
+
+                        <p className="mt-1 text-[11px] text-neutral-400">
+                          Created {formatDateTime(version.created_at)}
+                          {version.published_at &&
+                            ` · Published ${formatDateTime(version.published_at)}`}
+                        </p>
+                      </div>
                     </div>
-                  </div>
+                  </button>
 
                   <div className="flex items-center gap-3">
                     {isDraft && (
@@ -290,14 +297,30 @@ export default function VersionsPage() {
                       </div>
                     )}
 
-                    <span className="text-[14px] text-neutral-300 transition-transform">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedId(isExpanded ? null : version.id)
+                      }
+                      aria-label={`${isExpanded ? "Collapse" : "Expand"} version ${version.version_n}`}
+                      aria-expanded={isExpanded}
+                      aria-controls={
+                        isExpanded ? `version-details-${version.id}` : undefined
+                      }
+                      className="text-[14px] text-neutral-300 transition-transform"
+                    >
                       {isExpanded ? "−" : "+"}
-                    </span>
+                    </button>
                   </div>
-                </button>
+                </div>
 
                 {isExpanded && (
-                  <div className="border-t border-neutral-100 px-6 py-5">
+                  <div
+                    id={`version-details-${version.id}`}
+                    role="region"
+                    aria-labelledby={`version-toggle-${version.id}`}
+                    className="border-t border-neutral-100 px-6 py-5"
+                  >
                     <div className="grid gap-5 lg:grid-cols-2">
                       <div>
                         <p className="mb-1.5 text-[11px] font-medium uppercase tracking-[0.1em] text-neutral-400">
