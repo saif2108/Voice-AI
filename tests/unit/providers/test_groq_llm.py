@@ -229,6 +229,49 @@ def test_groq_message_translation() -> None:
     assert messages[2] == {"role": "assistant", "content": "Hi there"}
 
 
+def test_groq_message_translation_preserves_tool_call_cycle() -> None:
+    request = _simple_request(
+        messages=(
+            LLMMessage(
+                role=LLMRole.ASSISTANT,
+                content="",
+                tool_calls=(
+                    LLMToolCall(
+                        id="call_calculate_1",
+                        name="calculate",
+                        arguments='{"expression":"2 + 3"}',
+                    ),
+                ),
+            ),
+            LLMMessage(
+                role=LLMRole.TOOL,
+                content="5",
+                tool_call_id="call_calculate_1",
+            ),
+        )
+    )
+
+    messages = _to_groq_messages(request)
+
+    assert messages == [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_calculate_1",
+                    "type": "function",
+                    "function": {
+                        "name": "calculate",
+                        "arguments": '{"expression":"2 + 3"}',
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "content": "5", "tool_call_id": "call_calculate_1"},
+    ]
+
+
 def test_groq_tool_definition_translation() -> None:
     tool_def = LLMToolDefinition(
         name="get_weather",

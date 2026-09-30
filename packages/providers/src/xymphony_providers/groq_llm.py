@@ -132,11 +132,7 @@ class GroqLLMProvider:
                 or request.params.get("max_completion_tokens")
                 or request.params.get("max_tokens")
             )
-            if (
-                isinstance(raw_tokens, int)
-                and not isinstance(raw_tokens, bool)
-                and raw_tokens >= 1
-            ):
+            if isinstance(raw_tokens, int) and not isinstance(raw_tokens, bool) and raw_tokens >= 1:
                 max_output_tokens = raw_tokens
         if max_output_tokens is not None:
             kwargs["max_completion_tokens"] = max_output_tokens
@@ -166,11 +162,7 @@ class GroqLLMProvider:
 
                 if delta or finish_reason:
                     # Attach accumulated tool calls on the final chunk
-                    completed_tools = (
-                        tool_collector.to_tool_calls()
-                        if finish_reason
-                        else ()
-                    )
+                    completed_tools = tool_collector.to_tool_calls() if finish_reason else ()
                     yield LLMStreamChunk(
                         delta=delta,
                         finish_reason=finish_reason,
@@ -183,12 +175,30 @@ class GroqLLMProvider:
             raise _normalize_groq_error(exc) from exc
 
 
-def _to_groq_messages(request: LLMRequest) -> list[dict[str, str]]:
-    messages: list[dict[str, str]] = []
+def _to_groq_messages(request: LLMRequest) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
     if request.system:
         messages.append({"role": "system", "content": request.system})
     for message in request.messages:
-        messages.append({"role": message.role.value, "content": message.content})
+        translated: dict[str, Any] = {
+            "role": message.role.value,
+            "content": message.content,
+        }
+        if message.tool_call_id is not None:
+            translated["tool_call_id"] = message.tool_call_id
+        if message.tool_calls:
+            translated["tool_calls"] = [
+                {
+                    "id": tool_call.id,
+                    "type": "function",
+                    "function": {
+                        "name": tool_call.name,
+                        "arguments": tool_call.arguments,
+                    },
+                }
+                for tool_call in message.tool_calls
+            ]
+        messages.append(translated)
     return messages
 
 
@@ -196,14 +206,16 @@ def _to_groq_tools(request: LLMRequest) -> list[dict[str, Any]]:
     """Translate provider-neutral LLMToolDefinition to OpenAI-compatible tool format."""
     tools: list[dict[str, Any]] = []
     for tool_def in request.tools:
-        tools.append({
-            "type": "function",
-            "function": {
-                "name": tool_def.name,
-                "description": tool_def.description,
-                "parameters": tool_def.parameters,
-            },
-        })
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": tool_def.name,
+                    "description": tool_def.description,
+                    "parameters": tool_def.parameters,
+                },
+            }
+        )
     return tools
 
 

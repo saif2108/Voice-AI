@@ -525,6 +525,7 @@ export default function AgentOverviewPage() {
                   className="h-10 w-full rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
                 >
                   <option value="openai">OpenAI</option>
+                  <option value="groq">Groq</option>
                 </select>
               </div>
 
