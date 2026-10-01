@@ -1,3 +1,4 @@
+import pytest
 from fastapi.testclient import TestClient
 
 from tests.integration.conftest import BINDING
@@ -92,6 +93,31 @@ def test_published_version_cannot_be_patched(client: TestClient, project_id: str
     assert fetched.json()["instructions"] == "Live"
 
 
+def test_groq_version_cannot_publish_unavailable_model(
+    client: TestClient, project_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.setattr("xymphony_api.services.groq_model_available", lambda **_: False)
+    agent_id = _create_agent(client, project_id)
+    created = client.post(
+        f"/v1/projects/{project_id}/agents/{agent_id}/versions",
+        json={
+            "instructions": "Be helpful.",
+            **{**BINDING, "llm": {"provider_key": "groq", "model": "unavailable-model"}},
+        },
+    )
+    assert created.status_code == 201
+    version_id = created.json()["id"]
+    rejected = client.post(
+        f"/v1/projects/{project_id}/agents/{agent_id}/versions/{version_id}/publish"
+    )
+    assert rejected.status_code == 409
+    assert rejected.json()["code"] == "groq_model_unavailable"
+    assert client.get(
+        f"/v1/projects/{project_id}/agents/{agent_id}/versions/{version_id}"
+    ).json()["status"] == "draft"
+
+
 def test_second_version_increments(client: TestClient, project_id: str) -> None:
     agent_id = _create_agent(client, project_id)
     first = client.post(
@@ -104,6 +130,53 @@ def test_second_version_increments(client: TestClient, project_id: str) -> None:
     )
     assert first.json()["version_n"] == 1
     assert second.json()["version_n"] == 2
+
+
+def test_new_draft_inherits_published_knowledge_and_tools(
+    client: TestClient, project_id: str
+) -> None:
+    agent_id = _create_agent(client, project_id)
+    first = client.post(
+        f"/v1/projects/{project_id}/agents/{agent_id}/versions",
+        json={"instructions": "v1", **BINDING},
+    )
+    assert first.status_code == 201
+    first_id = first.json()["id"]
+    knowledge = client.post(
+        f"/v1/projects/{project_id}/knowledge-bases", json={"name": "Inherited facts"}
+    )
+    assert knowledge.status_code == 201
+    tool = client.post(
+        f"/v1/projects/{project_id}/tools",
+        json={"name": "calculate", "parameters": {"type": "object", "properties": {}}},
+    )
+    assert tool.status_code == 201
+    assert client.post(
+        f"/v1/projects/{project_id}/agents/{agent_id}/versions/{first_id}/knowledge-bases",
+        json={"knowledge_base_id": knowledge.json()["id"]},
+    ).status_code == 201
+    assert client.post(
+        f"/v1/projects/{project_id}/agents/{agent_id}/versions/{first_id}"
+        f"/tools/{tool.json()['id']}"
+    ).status_code == 201
+    assert client.post(
+        f"/v1/projects/{project_id}/agents/{agent_id}/versions/{first_id}/publish"
+    ).status_code == 200
+
+    second = client.post(
+        f"/v1/projects/{project_id}/agents/{agent_id}/versions",
+        json={"instructions": "v2", **BINDING},
+    )
+    assert second.status_code == 201
+    second_id = second.json()["id"]
+    knowledge_list = client.get(
+        f"/v1/projects/{project_id}/agents/{agent_id}/versions/{second_id}/knowledge-bases"
+    )
+    tool_list = client.get(
+        f"/v1/projects/{project_id}/agents/{agent_id}/versions/{second_id}/tools"
+    )
+    assert [item["id"] for item in knowledge_list.json()["items"]] == [knowledge.json()["id"]]
+    assert [item["id"] for item in tool_list.json()["items"]] == [tool.json()["id"]]
 
 
 def test_create_and_patch_version_with_tools(client: TestClient, project_id: str) -> None:

@@ -11,17 +11,24 @@ from uuid import UUID
 from pydantic import JsonValue
 from sqlalchemy.orm import Session as SqlSession
 
+from xymphony_api.config import get_settings
+from xymphony_api.db import get_session_factory
 from xymphony_api.mapping import version_to_contract
 from xymphony_api.persistence.postgres import (
     PostgresConversationRepository,
     PostgresConversationSummaryRepository,
     PostgresSessionRepository,
 )
-from xymphony_api.repositories import AgentVersionRepository
+from xymphony_api.repositories import (
+    AgentVersionKnowledgeBaseRepository,
+    AgentVersionRepository,
+    AgentVersionToolRepository,
+)
 from xymphony_api.repositories import ConversationRepository as SqlConversationRepository
 from xymphony_api.repositories import ConversationSummaryRepository as SqlSummaryRepository
 from xymphony_api.repositories import SessionRepository as SqlSessionRepository
-from xymphony_contracts import AgentVersion
+from xymphony_api.text_turn import _embedding_provider, _SessionIsolatedRetriever
+from xymphony_contracts import AgentToolBinding, AgentVersion
 from xymphony_contracts.llm import LLMProvider
 from xymphony_contracts.media_transport import MediaTransport
 from xymphony_contracts.persistence import (
@@ -50,6 +57,7 @@ from xymphony_runtime import (
     STTRuntimeConfig,
     TTSRuntimeConfig,
 )
+from xymphony_runtime.rag_config import Retriever
 from xymphony_tools import (
     ToolRegistry,
     build_agent_tool_registry,
@@ -162,6 +170,21 @@ def load_session_bundle(
         raise LookupError(msg)
 
     agent_version = version_to_contract(version_row)
+    tool_bindings = {binding.tool_name: binding for binding in agent_version.tools}
+    for association in AgentVersionToolRepository(sql).list_for_version(
+        agent_version_id=version_row.id
+    ):
+        definition = association.tool_definition
+        if (
+            definition.organization_id != version_row.organization_id
+            or definition.project_id != version_row.project_id
+        ):
+            raise ValueError("Agent version references a tool outside its project")
+        if association.enabled and definition.enabled:
+            tool_bindings[definition.name] = AgentToolBinding(
+                tool_name=definition.name, enabled=True
+            )
+    agent_version = agent_version.model_copy(update={"tools": tuple(tool_bindings.values())})
     logger.info(
         "session_loaded",
         extra={
@@ -336,6 +359,7 @@ def build_voice_worker(
     stt_provider: STTProvider | None = None,
     tts_provider: TTSProvider | None = None,
     tool_registry: ToolRegistry | None = None,
+    retriever: Retriever | None = None,
 ) -> VoiceWorkerComponents:
     if session.agent_version_id != agent_version.id:
         msg = "session is not pinned to the supplied agent version"
@@ -378,6 +402,7 @@ def build_voice_worker(
         conversation_repository=conversation_repository,
         summary_repository=summary_repository,
         tool_registry=resolved_tool_registry,
+        retriever=retriever,
     )
 
     resolved_transport = transport or LiveKitMediaTransport()
@@ -442,6 +467,19 @@ def build_voice_worker_from_db(
     if catalog is None and any(b.enabled for b in agent_version.tools):
         catalog = create_default_tool_registry()
 
+    retriever: Retriever | None = None
+    if AgentVersionKnowledgeBaseRepository(sql).list_for_version(
+        agent_version_id=agent_version.id
+    ):
+        _embedding_provider()
+        retriever = cast(
+            Retriever,
+            _SessionIsolatedRetriever(
+                session_factory=get_session_factory(get_settings()),
+                agent_version_id=agent_version.id,
+            ),
+        )
+
     return build_voice_worker(
         session=session,
         agent_version=agent_version,
@@ -453,4 +491,5 @@ def build_voice_worker_from_db(
         stt_provider=stt_provider,
         tts_provider=tts_provider,
         tool_registry=catalog,
+        retriever=retriever,
     )

@@ -86,7 +86,16 @@ export default function PlaygroundPage() {
 
   async function openSession(id: string) {
     setError("");
+    if (!id) {
+      setSessionId("");
+      setVersionId(versions[0]?.id ?? "");
+      setMessages([]);
+      localStorage.removeItem(`xymphony_session_${agentId}`);
+      router.replace(`/agents/${agentId}/playground`);
+      return;
+    }
     setSessionId(id);
+    setMessages([]);
     localStorage.setItem(`xymphony_session_${agentId}`, id);
     const session = sessions.find((item) => item.id === id);
     if (session) setVersionId(session.agent_version_id);

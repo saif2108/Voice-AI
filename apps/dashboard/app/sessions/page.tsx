@@ -2,7 +2,7 @@
 
 import { getProjectId } from "../lib/api";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { MessageSquare, Search, Play } from "lucide-react";
 import DashboardShell from "../components/dashboard-shell";
@@ -21,7 +21,18 @@ interface SessionInfo {
 interface PersistedMessage {
   id: string;
   role: string;
-  parts: { type: string; payload: Record<string, unknown> }[];
+  parts: { type: string; payload: Record<string, unknown>; metadata?: Record<string, unknown> }[];
+}
+
+type ToolExchange = { name: string; arguments: string; result: { output: string; success: boolean } };
+
+function toolsFromMessage(message: PersistedMessage): ToolExchange[] {
+  const raw = message.parts[0]?.metadata?.tool_exchanges;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is ToolExchange =>
+    typeof item === "object" && item !== null &&
+    typeof item.name === "string" && typeof item.arguments === "string" &&
+    typeof item.result?.output === "string" && typeof item.result?.success === "boolean");
 }
 
 function textFromMessage(message: PersistedMessage): string {
@@ -34,9 +45,27 @@ function textFromMessage(message: PersistedMessage): string {
 export default function SessionsPage() {
   const [sessionInput, setSessionInput] = useState("");
   const [selectedSession, setSelectedSession] = useState<SessionInfo | null>(null);
-  const [messages, setMessages] = useState<Array<{ id: string; role: string; content: string }>>([]);
+  const [messages, setMessages] = useState<Array<{ id: string; role: string; content: string; tools: ToolExchange[] }>>([]);
+  const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [listLoading, setListLoading] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    async function loadSessions() {
+      try {
+        const response = await fetch(`${API_BASE_URL}/v1/projects/${getProjectId()}/sessions`);
+        if (!response.ok) throw new Error(`Unable to load sessions (${response.status})`);
+        const data: { items: SessionInfo[] } = await response.json();
+        setSessions(data.items);
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : "Unable to load sessions");
+      } finally {
+        setListLoading(false);
+      }
+    }
+    void loadSessions();
+  }, []);
 
   async function handleLookup(idToLookup?: string) {
     const targetId = (idToLookup || sessionInput).trim();
@@ -66,6 +95,7 @@ export default function SessionsPage() {
           id: message.id,
           role: message.role,
           content: textFromMessage(message),
+          tools: toolsFromMessage(message),
         })));
       } else {
         throw new Error(`Unable to load session history (${msgRes.status})`);
@@ -98,6 +128,20 @@ export default function SessionsPage() {
             Launch Playground
           </Link>
         </div>
+
+        <section className="mb-6 rounded-xl border border-neutral-200 bg-white p-5">
+          <h2 className="mb-3 text-[13px] font-semibold">Recent sessions</h2>
+          {listLoading ? <p className="text-[12px] text-neutral-500">Loading sessions…</p> :
+            sessions.length === 0 ? <p className="text-[12px] text-neutral-500">No sessions yet.</p> :
+            <div className="divide-y divide-neutral-100">
+              {sessions.map((session) => (
+                <button key={session.id} type="button" onClick={() => { setSessionInput(session.id); void handleLookup(session.id); }} className="flex w-full items-center justify-between gap-3 py-3 text-left text-[12px] hover:bg-neutral-50">
+                  <span className="font-mono text-neutral-800">{session.id.slice(0, 8)} · {session.channel}</span>
+                  <span className="capitalize text-neutral-500">{session.status}</span>
+                </button>
+              ))}
+            </div>}
+        </section>
 
         {/* Lookup session bar */}
         <div className="mb-6 rounded-xl border border-neutral-200 bg-white p-5">
@@ -192,6 +236,13 @@ export default function SessionsPage() {
                       <p className="leading-relaxed text-neutral-800 whitespace-pre-wrap">
                         {m.content}
                       </p>
+                      {m.tools.map((tool, index) => (
+                        <div key={`${tool.name}-${index}`} className="mt-2 rounded border border-neutral-200 bg-white p-2 font-mono text-[11px]">
+                          <p>Tool: {tool.name} · {tool.result.success ? "succeeded" : "failed"}</p>
+                          <p>Arguments: {tool.arguments}</p>
+                          <p>Result: {tool.result.output.slice(0, 2000)}{tool.result.output.length > 2000 ? "…" : ""}</p>
+                        </div>
+                      ))}
                     </div>
                   ))}
                 </div>

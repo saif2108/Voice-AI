@@ -10,6 +10,8 @@ from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import UUID, uuid4
 
+from pydantic import JsonValue
+
 from xymphony_contracts import Event
 from xymphony_contracts.enums import EventType, MessageRole, SessionEndReason, SessionStatus
 from xymphony_contracts.events import TextRange, TranscriptFramePayload
@@ -133,6 +135,7 @@ class AgentRuntime:
         self._tts_cancel_tokens: dict[UUID, EventCancellationToken] = {}
         self._finalizing_turns: set[UUID] = set()
         self._speech_ended_turn_ids: set[UUID] = set()
+        self._tool_exchanges: dict[UUID, list[dict[str, JsonValue]]] = {}
         self._llm_context_assembler = LLMContextAssembler()
         self._summarizer: ConversationSummarizer | None = None
         if llm_provider is not None and llm_config is not None and summary_repository is not None:
@@ -294,6 +297,7 @@ class AgentRuntime:
         finally:
             self._llm_cancel_tokens.pop(turn.id, None)
             self._tts_cancel_tokens.pop(turn.id, None)
+            self._tool_exchanges.pop(turn.id, None)
 
     async def _handle_user_speech_started(self) -> None:
         turn = self._begin_turn()
@@ -837,6 +841,14 @@ class AgentRuntime:
                         error_code=ToolErrorCode.TOOL_NOT_FOUND,
                     )
                 tool_results.append(res)
+                self._tool_exchanges.setdefault(turn.id, []).append(
+                    {
+                        "id": tool_call.id,
+                        "name": tool_call.name,
+                        "arguments": tool_call.arguments,
+                        "result": res.model_dump(mode="json"),
+                    }
+                )
 
             if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
                 return None
@@ -1070,12 +1082,17 @@ class AgentRuntime:
             role=MessageRole.USER,
             text=user_text,
         )
+        tool_exchanges = self._tool_exchanges.get(turn.id)
+        part_metadata: dict[str, JsonValue] | None = (
+            {"tool_exchanges": cast(JsonValue, tool_exchanges)} if tool_exchanges else None
+        )
         assistant_message = build_text_message(
             session_id=self._context.session_id,
             turn_id=turn.id,
             organization_id=self._context.organization_id,
             role=MessageRole.ASSISTANT,
             text=assistant_text,
+            part_metadata=part_metadata,
         )
         self._conversation_repository.append_message(user_message)
         self._conversation_repository.append_message(assistant_message)

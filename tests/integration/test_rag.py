@@ -6,7 +6,12 @@ from sqlalchemy import select
 from tests.integration.conftest import BINDING
 from xymphony_api.models import AgentVersionKnowledgeBaseRow, DocumentChunkRow
 from xymphony_api.repositories import DocumentChunkRepository
+from xymphony_providers.fake_llm import FakeLLMProvider
+from xymphony_providers.fake_stt import FakeSTTProvider
+from xymphony_providers.fake_tts import FakeTTSProvider
 from xymphony_rag.embeddings import LocalEmbeddingProvider
+from xymphony_realtime import FakeMediaTransport
+from xymphony_runtime_worker.bootstrap import build_voice_worker_from_db
 
 
 def _create_knowledge_base(client: TestClient, project_id: str) -> dict:
@@ -149,3 +154,54 @@ def test_hybrid_retrieval_returns_relevant_chunk(
 
     assert results
     assert "realtime AI voice agents" in results[0].content
+
+
+def test_voice_worker_loads_published_knowledge_and_tools(
+    client: TestClient, project_id: str, db_session
+) -> None:
+    knowledge_base = _create_knowledge_base(client, project_id)
+    agent = client.post(f"/v1/projects/{project_id}/agents", json={"name": "Voice RAG Agent"})
+    assert agent.status_code == 201
+    agent_id = agent.json()["id"]
+    version = client.post(
+        f"/v1/projects/{project_id}/agents/{agent_id}/versions",
+        json={"instructions": "Use knowledge and tools.", **BINDING},
+    )
+    assert version.status_code == 201
+    version_id = version.json()["id"]
+    attached_kb = client.post(
+        f"/v1/projects/{project_id}/agents/{agent_id}/versions/{version_id}"
+        "/knowledge-bases",
+        json={"knowledge_base_id": knowledge_base["id"]},
+    )
+    assert attached_kb.status_code == 201
+    tool = client.post(
+        f"/v1/projects/{project_id}/tools",
+        json={"name": "calculate", "parameters": {"type": "object", "properties": {}}},
+    )
+    assert tool.status_code == 201
+    attached_tool = client.post(
+        f"/v1/projects/{project_id}/agents/{agent_id}/versions/{version_id}"
+        f"/tools/{tool.json()['id']}"
+    )
+    assert attached_tool.status_code == 201
+    published = client.post(
+        f"/v1/projects/{project_id}/agents/{agent_id}/versions/{version_id}/publish"
+    )
+    assert published.status_code == 200
+    session = client.post(
+        f"/v1/projects/{project_id}/sessions",
+        json={"agent_id": agent_id, "agent_version_id": version_id, "channel": "playground"},
+    )
+    assert session.status_code == 201
+
+    worker = build_voice_worker_from_db(
+        db_session,
+        UUID(session.json()["id"]),
+        transport=FakeMediaTransport(),
+        llm_provider=FakeLLMProvider(),
+        stt_provider=FakeSTTProvider(),
+        tts_provider=FakeTTSProvider(),
+    )
+    assert worker.runtime.rag_enabled
+    assert [binding.tool_name for binding in worker.agent_version.tools] == ["calculate"]

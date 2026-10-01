@@ -147,6 +147,10 @@ def test_text_turn_executes_only_persisted_version_tool_associations(
     assert any(
         item.role == LLMRole.TOOL and "5" in item.content for item in llm.requests[1].messages
     )
+    history = client.get(f"/v1/projects/{project_id}/sessions/{session_id}/messages")
+    exchanges = history.json()["items"][1]["parts"][0]["metadata"]["tool_exchanges"]
+    assert exchanges[0]["name"] == "calculate"
+    assert exchanges[0]["result"]["output"] == "5"
 
 
 def test_text_turn_rejects_cross_project_session(

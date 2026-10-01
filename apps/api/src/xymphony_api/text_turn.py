@@ -34,7 +34,7 @@ from xymphony_providers.registry import create_llm_provider, normalize_llm_provi
 from xymphony_rag.embeddings import LocalEmbeddingProvider
 from xymphony_rag.retrieval import RetrievalResult
 from xymphony_runtime import AgentRuntime, LLMRuntimeConfig, RuntimeContext, RuntimeInput
-from xymphony_runtime.rag_config import Retriever
+from xymphony_runtime.rag_config import RAGRuntimeConfig, Retriever
 from xymphony_tools import ToolRegistry, build_agent_tool_registry
 from xymphony_tools.builtins import create_default_tool_registry
 from xymphony_tools.errors import ToolError
@@ -207,6 +207,7 @@ async def run_text_turn(
         llm_config=llm_config,
         conversation_repository=conversation,
         retriever=cast(Retriever, retriever),
+        rag_config=RAGRuntimeConfig(timeout_seconds=15.0),
         tool_registry=tools,
     )
     await runtime.start()

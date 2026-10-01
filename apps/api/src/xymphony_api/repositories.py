@@ -578,6 +578,12 @@ class AgentVersionKnowledgeBaseRepository:
     def __init__(self, session: Session) -> None:
         self._session = session
 
+    def list_for_version(self, *, agent_version_id: UUID) -> list[AgentVersionKnowledgeBaseRow]:
+        stmt = select(AgentVersionKnowledgeBaseRow).where(
+            AgentVersionKnowledgeBaseRow.agent_version_id == agent_version_id
+        )
+        return list(self._session.scalars(stmt).all())
+
     def attach(
         self,
         *,

@@ -11,6 +11,7 @@ from openai import (
     APIStatusError,
     AsyncOpenAI,
     AuthenticationError,
+    OpenAI,
     RateLimitError,
 )
 
@@ -27,6 +28,17 @@ from xymphony_contracts.usage import Usage
 
 _GROQ_PROVIDER_KEY = "groq"
 _GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+
+
+def groq_model_available(*, model: str, api_key: str) -> bool:
+    """Check the models accessible to this Groq account before publishing."""
+    if not api_key:
+        return False
+    client = OpenAI(api_key=api_key, base_url=_GROQ_BASE_URL, timeout=8.0)
+    try:
+        return any(item.id == model for item in client.models.list().data)
+    finally:
+        client.close()
 
 
 @dataclass

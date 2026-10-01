@@ -5,14 +5,16 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
+from pydantic import JsonValue
+
 from xymphony_contracts.content import ContentPart
 from xymphony_contracts.enums import ContentPartType, MessageRole, MessageStatus
 from xymphony_contracts.llm import LLMMessage, LLMRole
 from xymphony_contracts.session import Message
 
 
-def text_content_part(text: str) -> ContentPart:
-    return ContentPart(type=ContentPartType.TEXT, payload={"text": text})
+def text_content_part(text: str, *, metadata: dict[str, JsonValue] | None = None) -> ContentPart:
+    return ContentPart(type=ContentPartType.TEXT, payload={"text": text}, metadata=metadata or {})
 
 
 def build_text_message(
@@ -22,6 +24,7 @@ def build_text_message(
     organization_id: UUID,
     role: MessageRole,
     text: str,
+    part_metadata: dict[str, JsonValue] | None = None,
     created_at: datetime | None = None,
 ) -> Message:
     return Message(
@@ -31,7 +34,7 @@ def build_text_message(
         organization_id=organization_id,
         role=role,
         status=MessageStatus.COMMITTED,
-        parts=(text_content_part(text),),
+        parts=(text_content_part(text, metadata=part_metadata),),
         created_at=created_at or datetime.now(tz=UTC),
     )
 

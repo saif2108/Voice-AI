@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import os
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
+from openai import APIError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from xymphony_api.errors import ConflictError, NotFoundError
+from xymphony_api.errors import AppError, ConflictError, NotFoundError
 from xymphony_api.logging import get_logger
 from xymphony_api.mapping import (
     agent_to_contract,
@@ -58,6 +60,8 @@ from xymphony_contracts import (
     ToolDefinition,
 )
 from xymphony_contracts.session import Session as SessionContract
+from xymphony_providers.groq_llm import groq_model_available
+from xymphony_providers.registry import normalize_llm_provider_key
 from xymphony_rag.chunking import chunk_text
 from xymphony_rag.embeddings import LocalEmbeddingProvider
 
@@ -70,6 +74,8 @@ class AgentService:
         self._tenants = TenantRepository(session)
         self._agents = AgentRepository(session)
         self._versions = AgentVersionRepository(session)
+        self._version_tools = AgentVersionToolRepository(session)
+        self._version_knowledge = AgentVersionKnowledgeBaseRepository(session)
 
     def require_project(self, project_id: UUID) -> ProjectRow:
         project = self._tenants.get_project(project_id)
@@ -198,6 +204,25 @@ class AgentService:
             published_at=None,
         )
         self._versions.add(row)
+        previous = self._versions.get_latest_published_for_agent(
+            agent_id=agent.id,
+            organization_id=project.organization_id,
+            project_id=project.id,
+        )
+        if previous is not None:
+            for association in self._version_tools.list_for_version(agent_version_id=previous.id):
+                self._version_tools.attach(
+                    agent_version_id=row.id,
+                    tool_definition_id=association.tool_definition_id,
+                    enabled=association.enabled,
+                )
+            for knowledge_association in self._version_knowledge.list_for_version(
+                agent_version_id=previous.id
+            ):
+                self._version_knowledge.attach(
+                    agent_version_id=row.id,
+                    knowledge_base_id=knowledge_association.knowledge_base_id,
+                )
         logger.info("agent_version_created", extra={"agent_id": str(agent.id)})
         return version_to_contract(row)
 
@@ -289,6 +314,22 @@ class AgentService:
             raise NotFoundError("Agent version not found")
         if row.status == AgentVersionStatus.PUBLISHED.value:
             return version_to_contract(row)
+        llm = version_to_contract(row).llm
+        if normalize_llm_provider_key(llm.provider_key) == "groq":
+            model = os.getenv("GROQ_MODEL", llm.model)
+            try:
+                available = groq_model_available(model=model, api_key=os.getenv("GROQ_API_KEY", ""))
+            except APIError as exc:
+                raise AppError(
+                    code="provider_validation_unavailable",
+                    message="Groq model availability could not be verified; try publishing again",
+                    status_code=503,
+                ) from exc
+            if not available:
+                raise ConflictError(
+                    "groq_model_unavailable",
+                    "The configured Groq model is unavailable to this account",
+                )
         row.status = AgentVersionStatus.PUBLISHED.value
         row.published_at = datetime.now(tz=UTC)
         self._session.flush()
