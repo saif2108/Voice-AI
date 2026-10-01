@@ -67,7 +67,7 @@ class TransportAudioFrame(BaseModel):
 
 
 class TransportAudioInputEvent(BaseModel):
-    """Minimal speech/audio boundary signal without VAD (Step 7)."""
+    """Speech activity boundary emitted by a transport's VAD."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 

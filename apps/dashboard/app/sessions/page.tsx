@@ -4,7 +4,7 @@ import { getProjectId } from "../lib/api";
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { MessageSquare, Search, Play } from "lucide-react";
+import { MessageSquare, Search, ArrowUpRight } from "lucide-react";
 import DashboardShell from "../components/dashboard-shell";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
@@ -116,7 +116,7 @@ export default function SessionsPage() {
               Sessions
             </h1>
             <p className="mt-1 text-[13px] text-neutral-500">
-              Inspect live audio sessions, caller transcripts, and agent turns.
+              Inspect persisted sessions, transcripts, and agent turns.
             </p>
           </div>
 
@@ -124,8 +124,8 @@ export default function SessionsPage() {
             href="/agents"
             className="flex h-9 items-center gap-1.5 rounded-lg bg-neutral-950 px-3.5 text-[12px] font-medium text-white transition-colors hover:bg-neutral-800"
           >
-            <Play className="h-3.5 w-3.5 fill-current" />
-            Launch Playground
+            <ArrowUpRight className="h-3.5 w-3.5" />
+            Browse agents
           </Link>
         </div>
 

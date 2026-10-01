@@ -13,11 +13,14 @@ from tests.unit.runtime.bridge_helpers import bridge_transport_config
 from tests.unit.runtime.voice_helpers import make_voice_bridge, make_voice_runtime
 
 from xymphony_contracts.enums import EventType
+from xymphony_contracts.llm import LLMRole, LLMToolCall
 from xymphony_contracts.provider import CancellationToken
 from xymphony_contracts.stt import STTAudioFrame, STTRequest, STTTranscriptChunk
-from xymphony_providers.fake_llm import FakeLLMProvider
+from xymphony_providers.fake_llm import FakeLLMProvider, FakeLLMResponse
 from xymphony_providers.fake_tts import FakeTTSProvider
+from xymphony_runtime import RetrievalResult, RuntimeMediaBridge
 from xymphony_runtime.turn import RuntimeTurnLifecycleState
+from xymphony_tools import Tool, ToolRegistry
 
 
 class _StreamingSTTProvider:
@@ -50,16 +53,23 @@ class _StreamingSTTProvider:
                 if cancel.cancelled:
                     return
                 yield chunk
+            await drain_task
         finally:
-            drain_task.cancel()
+            if not drain_task.done():
+                drain_task.cancel()
+
+
+def _turn_is_completed(bridge: RuntimeMediaBridge, turn_index: int = 0) -> bool:
+    return bridge.runtime.turns[turn_index].state == RuntimeTurnLifecycleState.COMPLETED
 
 
 @pytest.mark.asyncio
 async def test_live_speech_processing_runs_during_active_connection() -> None:
-    """STT is_final triggers LLM, TTS, and audio publication while still connected."""
+    """VAD speech-end finalizes STT, LLM, TTS, and publication while connected."""
     stt = _StreamingSTTProvider([
         [
-            STTTranscriptChunk(text="what time is it", is_final=True),
+            STTTranscriptChunk(text="what time", is_final=True),
+            STTTranscriptChunk(text="is it", is_final=True),
         ]
     ])
     llm = FakeLLMProvider(chunks=["it is noon"])
@@ -78,7 +88,12 @@ async def test_live_speech_processing_runs_during_active_connection() -> None:
     # 2. Audio frame arrives
     await transport.simulate_audio_frame("browser-user", b"\x01\x02" * 80, duration_ms=20)
 
-    # Note: simulate_audio_input_ended is NEVER called!
+    # An STT end-of-turn interim/final event is not sufficient to split the audio
+    # interval: the transport's silence VAD is the authoritative boundary.
+    await asyncio.sleep(0.03)
+    assert len(bridge.runtime.turns) == 1
+    assert not _turn_is_completed(bridge)
+    await transport.simulate_audio_input_ended("browser-user")
     # Wait for turn pipeline to complete
     await asyncio.sleep(0.05)
 
@@ -88,6 +103,7 @@ async def test_live_speech_processing_runs_during_active_connection() -> None:
     assert any(e.type == EventType.TRANSCRIPT_FRAME for e in bridge.runtime_events)
     assert any(e.type == EventType.LLM_RESPONSE for e in bridge.runtime_events)
     assert any(e.type == EventType.TTS_CHUNK for e in bridge.runtime_events)
+    assert llm.requests[0].messages[0].content == "what time is it"
     assert len(bridge.published_output_frames) == 1
 
     await bridge.shutdown()
@@ -95,8 +111,8 @@ async def test_live_speech_processing_runs_during_active_connection() -> None:
 
 
 @pytest.mark.asyncio
-async def test_subsequent_turn_auto_starts_on_audio_frames() -> None:
-    """After turn 1 completes via end-of-turn, incoming audio frame auto-starts turn 2."""
+async def test_subsequent_turn_requires_new_speech_boundary() -> None:
+    """An open audio track cannot start turns until VAD detects new speech."""
     stt = _StreamingSTTProvider([
         [STTTranscriptChunk(text="first query", is_final=True)],
         [STTTranscriptChunk(text="second query", is_final=True)],
@@ -110,10 +126,20 @@ async def test_subsequent_turn_auto_starts_on_audio_frames() -> None:
     await transport.simulate_audio_input_started("browser-user")
     await transport.simulate_audio_frame("browser-user", b"\x01", duration_ms=20)
     await asyncio.sleep(0.05)
+    assert not _turn_is_completed(bridge)
+    await transport.simulate_audio_input_ended("browser-user")
+    await asyncio.sleep(0.05)
     assert bridge.runtime.turns[0].state == RuntimeTurnLifecycleState.COMPLETED
 
-    # Turn 2: Audio frame arrives without transport STARTED event
+    # Silence/audio without a new VAD start cannot create another STT session.
     await transport.simulate_audio_frame("browser-user", b"\x02", duration_ms=20)
+    await asyncio.sleep(0.05)
+    assert len(bridge.runtime.turns) == 1
+
+    # Turn 2 starts only after transport reports a new speech interval.
+    await transport.simulate_audio_input_started("browser-user")
+    await transport.simulate_audio_frame("browser-user", b"\x02", duration_ms=20)
+    await transport.simulate_audio_input_ended("browser-user")
     await asyncio.sleep(0.05)
     assert len(bridge.runtime.turns) == 2
     assert bridge.runtime.turns[1].state == RuntimeTurnLifecycleState.COMPLETED
@@ -123,8 +149,8 @@ async def test_subsequent_turn_auto_starts_on_audio_frames() -> None:
 
 
 @pytest.mark.asyncio
-async def test_late_audio_input_ended_on_disconnect_is_safe() -> None:
-    """When turn already completed via is_final, transport ENDED on disconnect does not error."""
+async def test_audio_input_end_finalizes_before_disconnect_and_duplicate_end_is_safe() -> None:
+    """Speech-end closes the turn; a later transport end remains harmless."""
     stt = _StreamingSTTProvider([
         [STTTranscriptChunk(text="hello", is_final=True)],
     ])
@@ -136,6 +162,9 @@ async def test_late_audio_input_ended_on_disconnect_is_safe() -> None:
     await transport.simulate_audio_input_started("browser-user")
     await transport.simulate_audio_frame("browser-user", b"\x01", duration_ms=20)
     await asyncio.sleep(0.05)
+    assert not _turn_is_completed(bridge)
+    await transport.simulate_audio_input_ended("browser-user")
+    await asyncio.sleep(0.05)
     assert bridge.runtime.turns[0].state == RuntimeTurnLifecycleState.COMPLETED
 
     # Now disconnect emits ENDED:
@@ -143,6 +172,99 @@ async def test_late_audio_input_ended_on_disconnect_is_safe() -> None:
     await asyncio.sleep(0.01)
     # No exception, errors list is empty
     assert len(bridge.errors) == 0
+
+    await bridge.shutdown()
+    await run_task
+
+
+@pytest.mark.asyncio
+async def test_voice_transcript_runs_through_rag_context() -> None:
+    from tests.unit.runtime.test_rag_retrieval import FakeRetriever
+
+    retriever = FakeRetriever(
+        results=[
+            RetrievalResult(
+                content="The verified code is ORCHID-FJORD-482.",
+                score=0.99,
+                document_id="test-document",
+                chunk_id="test-chunk",
+            )
+        ]
+    )
+    llm = FakeLLMProvider(chunks=["ORCHID-FJORD-482"])
+    runtime = make_voice_runtime(
+        llm_provider=llm,
+        stt_chunks=[STTTranscriptChunk(text="What is the verified code?", is_final=True)],
+        retriever=retriever,
+    )
+    bridge, _, transport = make_voice_bridge(runtime=runtime)
+    run_task = asyncio.create_task(bridge.run(bridge_transport_config()))
+    await asyncio.sleep(0)
+
+    await transport.simulate_speech_utterance("browser-user", b"\x01\x02" * 160, duration_ms=20)
+    await asyncio.sleep(0.02)
+
+    assert retriever.last_query == "What is the verified code?"
+    assert "ORCHID-FJORD-482" in llm.requests[0].system
+    assert bridge.runtime.turns[0].state == RuntimeTurnLifecycleState.COMPLETED
+
+    await bridge.shutdown()
+    await run_task
+
+
+@pytest.mark.asyncio
+async def test_voice_transcript_executes_tool_before_final_response() -> None:
+    def calculate(expression: str) -> dict[str, int]:
+        assert expression == "(19 * 17) + 4"
+        return {"result": 19 * 17 + 4}
+
+    registry = ToolRegistry()
+    registry.register(
+        Tool(
+            name="calculate",
+            description="Evaluate arithmetic expressions",
+            parameters={
+                "type": "object",
+                "properties": {"expression": {"type": "string"}},
+                "required": ["expression"],
+            },
+            handler=calculate,
+        )
+    )
+    llm = FakeLLMProvider(
+        responses=[
+            FakeLLMResponse(
+                chunks=[],
+                tool_calls=(
+                    LLMToolCall(
+                        id="voice-calc-1",
+                        name="calculate",
+                        arguments='{"expression":"(19 * 17) + 4"}',
+                    ),
+                ),
+            ),
+            FakeLLMResponse(chunks=["327"]),
+        ]
+    )
+    runtime = make_voice_runtime(
+        llm_provider=llm,
+        stt_chunks=[STTTranscriptChunk(text="What is (19 * 17) + 4?", is_final=True)],
+        tool_registry=registry,
+    )
+    bridge, _, transport = make_voice_bridge(runtime=runtime)
+    run_task = asyncio.create_task(bridge.run(bridge_transport_config()))
+    await asyncio.sleep(0)
+
+    await transport.simulate_speech_utterance("browser-user", b"\x01\x02" * 160, duration_ms=20)
+    await asyncio.sleep(0.02)
+
+    assert len(llm.requests) == 2
+    assert bridge.runtime.turns[0].state == RuntimeTurnLifecycleState.COMPLETED
+    tool_result = next(
+        message for message in llm.requests[1].messages if message.role == LLMRole.TOOL
+    )
+    assert tool_result.content == '{"result": 327}'
+    assert any(event.type == EventType.LLM_RESPONSE for event in bridge.runtime_events)
 
     await bridge.shutdown()
     await run_task

@@ -25,6 +25,7 @@ from xymphony_contracts.media_transport import (
     TransportParticipantEvent,
     TransportParticipantEventKind,
 )
+from xymphony_realtime.activity_detector import AudioActivityDetector
 
 logger = logging.getLogger(__name__)
 
@@ -233,17 +234,8 @@ class LiveKitMediaTransport:
     ) -> None:
         room_name = self._config.room_name if self._config else ""
         identity = participant.identity
-        await self._emit_audio_input(
-            TransportAudioInputEvent(
-                kind=TransportAudioInputKind.STARTED,
-                participant_identity=identity,
-                room_name=room_name,
-            )
-        )
-        logger.info(
-            "livekit_audio_input_started",
-            extra={"participant": identity, "room": room_name},
-        )
+        detector = AudioActivityDetector()
+        pending_frames: list[TransportAudioFrame] = []
         try:
             stream = rtc.AudioStream(track, sample_rate=16_000, num_channels=1)
             async for frame_event in stream:
@@ -254,16 +246,54 @@ class LiveKitMediaTransport:
                 channels = frame.num_channels or 1
                 samples = frame.samples_per_channel
                 duration_ms = int(samples * 1000 / sample_rate) if sample_rate else 0
-                await self._emit_audio_frame(
-                    TransportAudioFrame(
-                        participant_identity=identity,
-                        room_name=room_name,
-                        data=bytes(frame.data),
-                        sample_rate_hz=sample_rate,
-                        channels=channels,
-                        duration_ms=duration_ms,
-                    )
+                audio_frame = TransportAudioFrame(
+                    participant_identity=identity,
+                    room_name=room_name,
+                    data=bytes(frame.data),
+                    sample_rate_hz=sample_rate,
+                    channels=channels,
+                    duration_ms=duration_ms,
                 )
+                was_active = detector.active
+                started, ended = detector.observe(audio_frame.data, duration_ms=duration_ms)
+
+                if started:
+                    await self._emit_audio_input(
+                        TransportAudioInputEvent(
+                            kind=TransportAudioInputKind.STARTED,
+                            participant_identity=identity,
+                            room_name=room_name,
+                        )
+                    )
+                    logger.info(
+                        "livekit_user_speech_started",
+                        extra={"participant": identity, "room": room_name},
+                    )
+                    pending_frames.append(audio_frame)
+                    for pending_frame in pending_frames:
+                        await self._emit_audio_frame(pending_frame)
+                    pending_frames.clear()
+                elif was_active:
+                    await self._emit_audio_frame(audio_frame)
+                elif detector.onset_pending:
+                    # Retain onset audio so the STT stream receives the samples that
+                    # caused speech to be detected, not only the frame after them.
+                    pending_frames.append(audio_frame)
+                else:
+                    pending_frames.clear()
+
+                if ended:
+                    await self._emit_audio_input(
+                        TransportAudioInputEvent(
+                            kind=TransportAudioInputKind.ENDED,
+                            participant_identity=identity,
+                            room_name=room_name,
+                        )
+                    )
+                    logger.info(
+                        "livekit_user_speech_ended",
+                        extra={"participant": identity, "room": room_name},
+                    )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -273,17 +303,18 @@ class LiveKitMediaTransport:
                 extra={"participant": identity, "room": room_name},
             )
         finally:
-            await self._emit_audio_input(
-                TransportAudioInputEvent(
-                    kind=TransportAudioInputKind.ENDED,
-                    participant_identity=identity,
-                    room_name=room_name,
+            if detector.active:
+                await self._emit_audio_input(
+                    TransportAudioInputEvent(
+                        kind=TransportAudioInputKind.ENDED,
+                        participant_identity=identity,
+                        room_name=room_name,
+                    )
                 )
-            )
-            logger.info(
-                "livekit_audio_input_ended",
-                extra={"participant": identity, "room": room_name},
-            )
+                logger.info(
+                    "livekit_user_speech_ended_on_track_close",
+                    extra={"participant": identity, "room": room_name},
+                )
 
     async def _cancel_audio_tasks(self) -> None:
         tasks = list(self._audio_tasks.values())

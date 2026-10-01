@@ -350,17 +350,9 @@ class RuntimeMediaBridge:
             return
         turn = self._runtime.current_turn
         if turn is None or turn.state.is_terminal:
-            logger.info(
-                "bridge_user_speech_started",
-                extra={
-                    "session_id": str(self._runtime.context.session_id),
-                    "participant": frame.participant_identity,
-                },
-            )
-            await self._runtime.handle_input(RuntimeInput.user_speech_started())
-            turn = self._runtime.current_turn
-            if turn is None or turn.state.is_terminal:
-                return
+            # A media track may remain open during silence or after STT has finalized
+            # a turn. Only a transport speech-start boundary may begin another turn.
+            return
 
         logger.info(
             "bridge_audio_frame_received",

@@ -1017,9 +1017,6 @@ class AgentRuntime:
                         confidence=chunk.confidence,
                     )
                 )
-                if chunk.is_final:
-                    await self._finalize_speech_turn(turn)
-                    return
             if not cancel.cancelled and not self._context.is_turn_cancelled(turn.id):
                 await self._finalize_speech_turn(turn)
         except ProviderError as exc:
@@ -1048,14 +1045,16 @@ class AgentRuntime:
             )
 
     def _final_transcript_for_turn(self, turn_id: UUID) -> str | None:
-        final_text: str | None = None
+        final_text: list[str] = []
         for event in self._admitted_events:
             if event.turn_id != turn_id or event.type != EventType.TRANSCRIPT_FRAME:
                 continue
             payload = event.payload
             if isinstance(payload, TranscriptFramePayload) and payload.is_final:
-                final_text = payload.text
-        return final_text
+                text = payload.text.strip()
+                if text:
+                    final_text.append(text)
+        return " ".join(final_text) or None
 
     def _conversation_messages(self) -> tuple[Message, ...]:
         if self._conversation_repository is None:
