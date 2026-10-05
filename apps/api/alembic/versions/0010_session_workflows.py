@@ -1,7 +1,8 @@
 """Add durable workflow versions/runs and session ownership/binding.
 
-The revision follows 0008 in this checkout. It must be rebased onto the
-separately owned 0009 revision before merging both migration branches.
+The tracked migration history ends at 0008 before this revision. The reported
+0009 tool reconciliation was never added to this repository, and the tool
+association schema already exists in 0004_p4_tool_management.
 """
 
 import sqlalchemy as sa

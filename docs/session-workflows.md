@@ -96,12 +96,15 @@ session UX remains pending; real LiveKit reconnection testing is deferred.
 
 ## Migration coordination
 
-The separately reported `0009_reconcile_agent_version_tools.py` is absent
-from this checkout, all local Git refs, advertised remote branches, and
-unreachable local Git objects. `0010_session_workflows` currently declares
-`0008_auth_rbac` as its parent; this gives the checkout one Alembic head, and
-fresh and 0008-to-head upgrades pass on disposable pgvector databases. The
-shared development database remains at 0008. Recover the intended 0009 file
-and inspect its actual revision before changing 0010's parent or upgrading
-the shared database. Do not invent a replacement revision or skip its schema
-changes.
+The separately reported `0009_reconcile_agent_version_tools.py` does not
+exist in the repository history, local Git objects, or advertised remote refs.
+The tracked `0004_p4_tool_management` migration already creates
+`agent_version_tools`. A disposable PostgreSQL database at revision 0008 has
+the same association columns, primary key, and foreign keys as the current
+SQLAlchemy model, with no autogenerate difference for that table or
+`tool_definitions`. No authoritative 0009 contents or additional tool schema
+change could be established. Therefore `0010_session_workflows` follows the
+last actual revision, `0008_auth_rbac`; no placeholder 0009 is added. Other
+pre-existing model/migration drift reported by Alembic autogenerate is outside
+the missing tool-association revision and must be evaluated separately before
+using autogenerate for future migrations.
