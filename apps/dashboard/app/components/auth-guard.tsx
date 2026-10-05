@@ -31,12 +31,14 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const handleExpired = () => {
       localStorage.removeItem("xymphony_access_token");
+      localStorage.removeItem("xymphony_user_id");
       router.replace("/login");
     };
     window.addEventListener("xymphony-auth-expired", handleExpired);
     if (pathname !== "/login" && (!localStorage.getItem("xymphony_access_token") || !localStorage.getItem("xymphony_project_id"))) {
       router.replace("/login");
     } else {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- Resolve browser-only authentication state on navigation.
       setReady(true);
     }
     return () => window.removeEventListener("xymphony-auth-expired", handleExpired);

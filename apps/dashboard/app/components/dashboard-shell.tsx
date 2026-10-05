@@ -76,6 +76,7 @@ export default function DashboardShell({
               onClick={() => {
                 localStorage.removeItem("xymphony_access_token");
                 localStorage.removeItem("xymphony_project_id");
+                localStorage.removeItem("xymphony_user_id");
                 router.replace("/login");
               }}
               className="flex h-8 w-full items-center gap-2 rounded px-2.5 text-left text-xs text-neutral-600 hover:bg-neutral-100"

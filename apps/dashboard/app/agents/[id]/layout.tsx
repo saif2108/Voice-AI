@@ -46,8 +46,8 @@ export default function AgentLayout({
 
   return (
     <DashboardShell breadcrumb={agentName} showCreateAgent={false}>
-      <div className="border-b border-neutral-200 bg-white px-8 pt-6">
-        <div className="flex gap-6">
+      <div className="overflow-x-auto border-b border-neutral-200 bg-white px-5 pt-6 sm:px-8">
+        <div className="flex w-max min-w-full gap-6 whitespace-nowrap">
           {TABS.map((tab) => {
             const href = `/agents/${agentId}/${tab.href}`;
             const isActive = pathname === href || pathname.startsWith(`${href}/`);

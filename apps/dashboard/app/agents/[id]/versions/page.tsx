@@ -1,20 +1,10 @@
-/* eslint-disable react-hooks/set-state-in-effect */
 "use client";
 
-import { getProjectId } from "../../../lib/api";
-
 import { useParams } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
-import {
-  CheckCircle2,
-  Circle,
-  Clock,
-  Loader2,
-  Rocket,
-  Shield,
-} from "lucide-react";
-
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
+import Link from "next/link";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { CheckCircle2, Circle, Clock, Loader2, Rocket, Shield } from "lucide-react";
+import { API_BASE_URL, getProjectId, responseError } from "../../../lib/api";
 
 type AgentVersion = {
   id: string;
@@ -23,21 +13,9 @@ type AgentVersion = {
   instructions: string;
   personality: string;
   locale: string;
-  llm?: {
-    provider_key?: string;
-    model?: string;
-    params?: Record<string, unknown>;
-  };
-  stt?: {
-    provider_key?: string;
-    model?: string;
-    params?: Record<string, unknown>;
-  };
-  tts?: {
-    provider_key?: string;
-    voice_ref?: string;
-    params?: Record<string, unknown>;
-  };
+  llm?: { provider_key?: string; model?: string; params?: Record<string, unknown> };
+  stt?: { provider_key?: string; model?: string; params?: Record<string, unknown> };
+  tts?: { provider_key?: string; voice_ref?: string; params?: Record<string, unknown> };
   config_hash?: string;
   created_at?: string;
   published_at?: string;
@@ -45,360 +23,147 @@ type AgentVersion = {
 
 function formatDateTime(value?: string | null) {
   if (!value) return "—";
-
   const date = new Date(value);
-
-  if (Number.isNaN(date.getTime())) {
-    return "—";
-  }
-
-  return new Intl.DateTimeFormat("en", {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  }).format(date);
+  if (Number.isNaN(date.getTime())) return "—";
+  return new Intl.DateTimeFormat("en", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }).format(date);
 }
 
 export default function VersionsPage() {
-  const params = useParams<{ id: string }>();
-  const agentId = params?.id ?? "";
-
+  const { id: agentId } = useParams<{ id: string }>();
   const [versions, setVersions] = useState<AgentVersion[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [listError, setListError] = useState("");
+  const [publishError, setPublishError] = useState("");
   const [publishing, setPublishing] = useState<string | null>(null);
   const [publishSuccess, setPublishSuccess] = useState("");
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const requestId = useRef(0);
 
   const loadVersions = useCallback(async () => {
-    if (!agentId) {
-      setError("Missing agent id.");
+    const currentRequest = ++requestId.current;
+    const projectId = getProjectId();
+    if (!agentId || !projectId) {
+      setListError(!agentId ? "This page is missing an agent ID." : "No project is selected. Sign in again and retry.");
       setLoading(false);
       return;
     }
-
+    setLoading(true);
+    setListError("");
     try {
-      setLoading(true);
-      setError("");
-
-      const response = await fetch(
-        `${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}/versions`
-      );
-
-      if (!response.ok) {
-        throw new Error(`Unable to load versions (${response.status}).`);
-      }
-
+      const response = await fetch(`${API_BASE_URL}/v1/projects/${projectId}/agents/${agentId}/versions`);
+      if (!response.ok) throw await responseError(response);
       const data: { items?: AgentVersion[] } = await response.json();
-      setVersions(data.items ?? []);
-    } catch (caughtError) {
-      setError(
-        caughtError instanceof Error
-          ? caughtError.message
-          : "Unable to load versions."
-      );
+      if (!Array.isArray(data.items)) throw new Error("The version history response was invalid. Please retry.");
+      if (currentRequest !== requestId.current) return;
+      setVersions(data.items);
+      setExpandedId((current) => current && data.items?.some((version) => version.id === current) ? current : null);
+    } catch (error) {
+      if (currentRequest === requestId.current) setListError(error instanceof Error ? error.message : "Unable to load versions.");
     } finally {
-      setLoading(false);
+      if (currentRequest === requestId.current) setLoading(false);
     }
   }, [agentId]);
 
-  useEffect(() => {
-    void loadVersions();
-  }, [loadVersions]);
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- Load version history on entry and when the agent changes.
+  useEffect(() => { void loadVersions(); }, [loadVersions]);
 
-  async function handlePublish(versionId: string) {
-    if (!agentId) return;
-
-    setPublishing(versionId);
+  async function handlePublish(version: AgentVersion) {
+    if (!agentId || publishing) return;
+    const projectId = getProjectId();
+    if (!projectId) {
+      setPublishError("No project is selected. Sign in again and retry.");
+      return;
+    }
+    setPublishing(version.id);
+    setPublishError("");
     setPublishSuccess("");
-    setError("");
-
     try {
-      const response = await fetch(
-        `${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}/versions/${versionId}/publish`,
-        { method: "POST" }
-      );
-
-      if (!response.ok) {
-        let message = "Unable to publish version.";
-
-        try {
-          const data = await response.json();
-
-          if (typeof data?.message === "string") {
-            message = data.message;
-          }
-        } catch {
-          // Keep default message.
-        }
-
-        throw new Error(message);
+      const response = await fetch(`${API_BASE_URL}/v1/projects/${projectId}/agents/${agentId}/versions/${version.id}/publish`, { method: "POST" });
+      if (!response.ok) throw await responseError(response);
+      const published: AgentVersion = await response.json();
+      if (published.id !== version.id || published.status !== "published") {
+        throw new Error("The publish response did not confirm this version as published. Refresh and check its status.");
       }
-
-      setPublishSuccess("Version published successfully.");
+      setVersions((current) => current.map((item) => item.id === published.id ? published : item));
+      setPublishSuccess(`Version ${published.version_n} published successfully.`);
       await loadVersions();
-    } catch (caughtError) {
-      setError(
-        caughtError instanceof Error
-          ? caughtError.message
-          : "Unable to publish version."
-      );
+    } catch (error) {
+      setPublishError(error instanceof Error ? error.message : "Unable to publish version.");
     } finally {
       setPublishing(null);
     }
   }
 
-  return (
-    <div className="mx-auto max-w-[1100px] px-8 py-10">
-      <div className="mb-6">
-        <p className="text-[11px] font-medium uppercase tracking-[0.12em] text-neutral-400">
-          Agent configuration
-        </p>
-        <h2 className="mt-2 text-[22px] font-semibold tracking-[-0.03em]">
-          Version history
-        </h2>
-        <p className="mt-1 text-[13px] text-neutral-500">
-          Track configuration changes. Published versions are immutable and used
-          in live sessions.
-        </p>
-      </div>
+  const draft = versions.find((version) => version.status === "draft") ?? null;
+  const latestPublished = versions.filter((version) => version.status === "published").reduce<AgentVersion | null>((latest, version) => !latest || version.version_n > latest.version_n ? version : latest, null);
 
-      {publishSuccess && (
-        <div className="mb-4 flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-[12px] text-emerald-700">
-          <CheckCircle2 className="h-4 w-4 shrink-0" />
-          {publishSuccess}
-        </div>
-      )}
+  return <section className="mx-auto max-w-[1100px] px-4 py-6 sm:px-8 sm:py-10">
+    <header className="mb-6">
+      <p className="text-[11px] font-medium uppercase tracking-[0.12em] text-neutral-400">Agent configuration</p>
+      <h1 className="mt-2 text-2xl font-semibold tracking-tight">Version history</h1>
+      <p className="mt-1 max-w-3xl text-sm leading-6 text-neutral-500">Review saved configuration snapshots. Drafts are editable from Overview; published versions are immutable and available to sessions.</p>
+    </header>
 
-      {error && !loading && (
-        <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-[12px] text-red-700">
-          {error}
-        </div>
-      )}
+    {(publishSuccess || publishError) && <div className="mb-4 space-y-2">
+      {publishSuccess && <p role="status" className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800"><CheckCircle2 className="h-4 w-4 shrink-0" />{publishSuccess}</p>}
+      {publishError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">{publishError}</p>}
+    </div>}
 
-      {loading && (
-        <div className="rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-14 text-center text-[12px] text-neutral-500">
-          Loading versions...
-        </div>
-      )}
+    {loading && versions.length === 0 && <p role="status" className="rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-14 text-center text-sm text-neutral-500"><Loader2 className="mr-2 inline h-4 w-4 animate-spin" />Loading versions…</p>}
+    {listError && <div className="rounded-xl border border-red-200 bg-red-50 p-4"><p role="alert" className="text-sm text-red-800">{listError}</p><button type="button" onClick={() => void loadVersions()} disabled={loading} className="mt-3 rounded-md border border-red-300 px-3 py-2 text-sm font-medium text-red-900 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50">{loading ? "Retrying…" : "Retry"}</button></div>}
+    {loading && versions.length > 0 && <p role="status" className="mb-3 text-xs text-neutral-500"><Loader2 className="mr-1.5 inline h-3.5 w-3.5 animate-spin" />Refreshing version history…</p>}
 
-      {!loading && !error && versions.length === 0 && (
-        <div className="rounded-xl border border-neutral-200 bg-white px-4 py-14 text-center">
-          <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-full bg-neutral-100">
-            <Clock className="h-4 w-4 text-neutral-400" />
+    {!loading && !listError && versions.length === 0 && <div className="rounded-xl border border-neutral-200 bg-white px-4 py-12 text-center">
+      <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-full bg-neutral-100"><Clock className="h-4 w-4 text-neutral-400" /></div>
+      <p className="mt-4 text-sm font-medium text-neutral-700">No versions yet</p>
+      <p className="mt-1 text-sm text-neutral-500">Save a draft from Overview to create the first version.</p>
+      <Link href={`/agents/${agentId}/overview`} className="mt-4 inline-flex rounded-md bg-neutral-950 px-3 py-2 text-sm font-medium text-white hover:bg-neutral-800">Open Overview</Link>
+    </div>}
+
+    {versions.length > 0 && <div className="space-y-3">
+      {draft && <div className="flex flex-col gap-3 rounded-xl border border-blue-200 bg-blue-50 p-4 sm:flex-row sm:items-center sm:justify-between">
+        <div><p className="text-sm font-semibold text-blue-950">Draft v{draft.version_n} is ready to edit</p><p className="mt-1 text-xs leading-5 text-blue-900">Changes are saved from Overview. Publish only after reviewing the draft configuration.</p></div>
+        <Link href={`/agents/${agentId}/overview`} className="inline-flex shrink-0 items-center justify-center rounded-md border border-blue-300 bg-white px-3 py-2 text-sm font-medium text-blue-950 hover:bg-blue-100">Edit draft in Overview</Link>
+      </div>}
+      {versions.map((version) => {
+        const isDraft = version.status === "draft";
+        const isPublished = version.status === "published";
+        const isLatestPublished = latestPublished?.id === version.id;
+        const isExpanded = expandedId === version.id;
+        const isBeingPublished = publishing === version.id;
+        const toggleId = `version-toggle-${version.id}`;
+        const detailsId = `version-details-${version.id}`;
+        return <article key={version.id} className={`min-w-0 overflow-hidden rounded-xl border bg-white transition-shadow hover:shadow-sm ${isDraft ? "border-blue-200" : "border-neutral-200"}`}>
+          <div className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:px-5 sm:py-4">
+            <button id={toggleId} type="button" onClick={() => setExpandedId(isExpanded ? null : version.id)} aria-expanded={isExpanded} aria-controls={detailsId} className="flex min-w-0 flex-1 items-start gap-3 text-left">
+              <span className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${isPublished ? "bg-emerald-50 text-emerald-600" : isDraft ? "bg-blue-50 text-blue-700" : "bg-neutral-100 text-neutral-500"}`}>{isPublished ? <CheckCircle2 className="h-4 w-4" /> : <Circle className="h-4 w-4" />}</span>
+              <span className="min-w-0 flex-1">
+                <span className="flex flex-wrap items-center gap-2"><span className="text-sm font-semibold text-neutral-900">Version {version.version_n}</span><span className={`rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize ${isDraft ? "border-blue-200 bg-blue-50 text-blue-800" : isPublished ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-neutral-200 bg-neutral-50 text-neutral-600"}`}>{version.status}</span>{isDraft && <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-medium text-blue-900">Editable draft</span>}{isLatestPublished && <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-medium text-emerald-900">Latest published</span>}</span>
+                <span className="mt-1 block break-words text-xs text-neutral-500">Created {formatDateTime(version.created_at)}{version.published_at && ` · Published ${formatDateTime(version.published_at)}`}</span>
+              </span>
+              <span aria-hidden="true" className="shrink-0 text-lg leading-5 text-neutral-400">{isExpanded ? "−" : "+"}</span>
+            </button>
+            <div className="flex flex-wrap items-center gap-2 pl-12 sm:pl-0">
+              {isDraft && <button type="button" onClick={() => void handlePublish(version)} disabled={publishing !== null} className="inline-flex h-9 items-center gap-1.5 rounded-md bg-neutral-950 px-3 text-xs font-medium text-white transition-colors hover:bg-neutral-800 disabled:cursor-not-allowed disabled:bg-neutral-300">{isBeingPublished ? <><Loader2 className="h-3.5 w-3.5 animate-spin" />Publishing…</> : <><Rocket className="h-3.5 w-3.5" />Publish draft</>}</button>}
+              {isPublished && <span className="inline-flex items-center gap-1.5 text-xs text-emerald-700"><Shield className="h-3.5 w-3.5" />Immutable</span>}
+            </div>
           </div>
-          <p className="mt-4 text-[13px] font-medium text-neutral-700">
-            No versions yet
-          </p>
-          <p className="mt-1 text-[12px] text-neutral-400">
-            Save a draft from the Overview tab to create the first version.
-          </p>
-        </div>
-      )}
-
-      {!loading && versions.length > 0 && (
-        <div className="space-y-3">
-          {versions.map((version) => {
-            const isDraft = version.status === "draft";
-            const isPublished = version.status === "published";
-            const isExpanded = expandedId === version.id;
-            const isBeingPublished = publishing === version.id;
-
-            return (
-              <div
-                key={version.id}
-                className="rounded-xl border border-neutral-200 bg-white transition-shadow hover:shadow-sm"
-              >
-                <div className="flex items-center justify-between gap-4 px-6 py-5">
-                  <button
-                    id={`version-toggle-${version.id}`}
-                    type="button"
-                    onClick={() =>
-                      setExpandedId(isExpanded ? null : version.id)
-                    }
-                    aria-expanded={isExpanded}
-                    aria-controls={
-                      isExpanded ? `version-details-${version.id}` : undefined
-                    }
-                    className="flex min-w-0 flex-1 items-center gap-4 text-left"
-                  >
-                    <div className="flex items-center gap-4">
-                      <div
-                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${
-                          isPublished
-                            ? "bg-emerald-50 text-emerald-600"
-                            : "bg-neutral-100 text-neutral-500"
-                        }`}
-                      >
-                        {isPublished ? (
-                          <CheckCircle2 className="h-4 w-4" />
-                        ) : (
-                          <Circle className="h-4 w-4" />
-                        )}
-                      </div>
-
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <p className="text-[13px] font-semibold">
-                            Version {version.version_n}
-                          </p>
-
-                          <span
-                            className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
-                              isPublished
-                                ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-                                : "border-neutral-200 bg-neutral-50 text-neutral-600"
-                            }`}
-                          >
-                            {version.status}
-                          </span>
-                        </div>
-
-                        <p className="mt-1 text-[11px] text-neutral-400">
-                          Created {formatDateTime(version.created_at)}
-                          {version.published_at &&
-                            ` · Published ${formatDateTime(version.published_at)}`}
-                        </p>
-                      </div>
-                    </div>
-                  </button>
-
-                  <div className="flex items-center gap-3">
-                    {isDraft && (
-                      <button
-                        type="button"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          handlePublish(version.id);
-                        }}
-                        disabled={isBeingPublished}
-                        className="flex h-8 items-center gap-1.5 rounded-lg bg-neutral-950 px-3 text-[11px] font-medium text-white transition-colors hover:bg-neutral-800 disabled:cursor-not-allowed disabled:bg-neutral-300"
-                      >
-                        {isBeingPublished ? (
-                          <>
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            Publishing...
-                          </>
-                        ) : (
-                          <>
-                            <Rocket className="h-3.5 w-3.5" />
-                            Publish
-                          </>
-                        )}
-                      </button>
-                    )}
-
-                    {isPublished && (
-                      <div className="flex items-center gap-1.5 text-[11px] text-emerald-600">
-                        <Shield className="h-3.5 w-3.5" />
-                        Immutable
-                      </div>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setExpandedId(isExpanded ? null : version.id)
-                      }
-                      aria-label={`${isExpanded ? "Collapse" : "Expand"} version ${version.version_n}`}
-                      aria-expanded={isExpanded}
-                      aria-controls={
-                        isExpanded ? `version-details-${version.id}` : undefined
-                      }
-                      className="text-[14px] text-neutral-300 transition-transform"
-                    >
-                      {isExpanded ? "−" : "+"}
-                    </button>
-                  </div>
-                </div>
-
-                {isExpanded && (
-                  <div
-                    id={`version-details-${version.id}`}
-                    role="region"
-                    aria-labelledby={`version-toggle-${version.id}`}
-                    className="border-t border-neutral-100 px-6 py-5"
-                  >
-                    <div className="grid gap-5 lg:grid-cols-2">
-                      <div>
-                        <p className="mb-1.5 text-[11px] font-medium uppercase tracking-[0.1em] text-neutral-400">
-                          Instructions
-                        </p>
-                        <p className="whitespace-pre-wrap rounded-lg border border-neutral-100 bg-neutral-50 px-3 py-2.5 text-[12px] leading-relaxed text-neutral-700">
-                          {version.instructions || "—"}
-                        </p>
-                      </div>
-
-                      <div>
-                        <p className="mb-1.5 text-[11px] font-medium uppercase tracking-[0.1em] text-neutral-400">
-                          Personality
-                        </p>
-                        <p className="whitespace-pre-wrap rounded-lg border border-neutral-100 bg-neutral-50 px-3 py-2.5 text-[12px] leading-relaxed text-neutral-700">
-                          {version.personality || "—"}
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="mt-5 grid grid-cols-2 gap-4 lg:grid-cols-4">
-                      <div>
-                        <p className="text-[10px] font-medium uppercase tracking-[0.1em] text-neutral-400">
-                          Locale
-                        </p>
-                        <p className="mt-1 text-[12px] font-medium text-neutral-700">
-                          {version.locale || "en"}
-                        </p>
-                      </div>
-
-                      <div>
-                        <p className="text-[10px] font-medium uppercase tracking-[0.1em] text-neutral-400">
-                          LLM
-                        </p>
-                        <p className="mt-1 text-[12px] font-medium text-neutral-700">
-                          {version.llm?.provider_key ?? "—"} /{" "}
-                          {version.llm?.model ?? "—"}
-                        </p>
-                      </div>
-
-                      <div>
-                        <p className="text-[10px] font-medium uppercase tracking-[0.1em] text-neutral-400">
-                          STT
-                        </p>
-                        <p className="mt-1 text-[12px] font-medium text-neutral-700">
-                          {version.stt?.provider_key ?? "—"} /{" "}
-                          {version.stt?.model ?? "—"}
-                        </p>
-                      </div>
-
-                      <div>
-                        <p className="text-[10px] font-medium uppercase tracking-[0.1em] text-neutral-400">
-                          TTS
-                        </p>
-                        <p className="mt-1 text-[12px] font-medium text-neutral-700">
-                          {version.tts?.provider_key ?? "—"} /{" "}
-                          {version.tts?.voice_ref ?? "—"}
-                        </p>
-                      </div>
-                    </div>
-
-                    {version.config_hash && (
-                      <div className="mt-4 border-t border-neutral-100 pt-3">
-                        <p className="text-[10px] text-neutral-400">
-                          Config hash:{" "}
-                          <code className="font-mono text-neutral-500">
-                            {version.config_hash}
-                          </code>
-                        </p>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
+          {isExpanded && <div id={detailsId} role="region" aria-labelledby={toggleId} className="border-t border-neutral-100 px-4 py-5 sm:px-5">
+            <div className="grid min-w-0 gap-4 lg:grid-cols-2">
+              <div className="min-w-0"><p className="mb-1.5 text-[11px] font-medium uppercase tracking-[0.1em] text-neutral-400">Instructions</p><p className="max-h-56 overflow-y-auto break-words whitespace-pre-wrap rounded-lg border border-neutral-100 bg-neutral-50 px-3 py-2.5 text-xs leading-relaxed text-neutral-700">{version.instructions || "—"}</p></div>
+              <div className="min-w-0"><p className="mb-1.5 text-[11px] font-medium uppercase tracking-[0.1em] text-neutral-400">Personality</p><p className="max-h-56 overflow-y-auto break-words whitespace-pre-wrap rounded-lg border border-neutral-100 bg-neutral-50 px-3 py-2.5 text-xs leading-relaxed text-neutral-700">{version.personality || "—"}</p></div>
+            </div>
+            <dl className="mt-5 grid min-w-0 grid-cols-1 gap-4 border-t border-neutral-100 pt-4 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="min-w-0"><dt className="text-[10px] font-medium uppercase tracking-[0.1em] text-neutral-400">Locale</dt><dd className="mt-1 break-words text-xs font-medium text-neutral-700">{version.locale || "en"}</dd></div>
+              <div className="min-w-0"><dt className="text-[10px] font-medium uppercase tracking-[0.1em] text-neutral-400">LLM</dt><dd className="mt-1 break-words text-xs font-medium text-neutral-700">{version.llm?.provider_key ?? "—"} / {version.llm?.model ?? "—"}</dd></div>
+              <div className="min-w-0"><dt className="text-[10px] font-medium uppercase tracking-[0.1em] text-neutral-400">STT</dt><dd className="mt-1 break-words text-xs font-medium text-neutral-700">{version.stt?.provider_key ?? "—"} / {version.stt?.model ?? "—"}</dd></div>
+              <div className="min-w-0"><dt className="text-[10px] font-medium uppercase tracking-[0.1em] text-neutral-400">TTS</dt><dd className="mt-1 break-words text-xs font-medium text-neutral-700">{version.tts?.provider_key ?? "—"} / {version.tts?.voice_ref ?? "—"}</dd></div>
+            </dl>
+            {version.config_hash && <div className="mt-4 min-w-0 border-t border-neutral-100 pt-3"><p className="text-[10px] text-neutral-400">Configuration hash</p><code className="mt-1 block break-all font-mono text-[11px] text-neutral-500">{version.config_hash}</code></div>}
+            {isDraft && <Link href={`/agents/${agentId}/overview`} className="mt-4 inline-flex text-xs font-medium text-neutral-700 underline underline-offset-2 hover:text-neutral-950">Edit this draft in Overview</Link>}
+          </div>}
+        </article>;
+      })}
+    </div>}
+  </section>;
 }

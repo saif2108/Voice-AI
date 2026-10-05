@@ -46,9 +46,11 @@ function runtimeError(code: string | undefined): string {
 export default function VoiceSession({
   sessionId,
   onConversationChanged,
+  onSessionChanged,
 }: {
   sessionId: string;
   onConversationChanged: () => void;
+  onSessionChanged?: () => void;
 }) {
   const [phase, setPhase] = useState<VoicePhase>("idle");
   const [error, setError] = useState("");
@@ -59,9 +61,11 @@ export default function VoiceSession({
   const workerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mounted = useRef(true);
   const onConversationChangedRef = useRef(onConversationChanged);
+  const onSessionChangedRef = useRef(onSessionChanged);
   const sessionStatusTimer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => { onConversationChangedRef.current = onConversationChanged; }, [onConversationChanged]);
+  useEffect(() => { onSessionChangedRef.current = onSessionChanged; }, [onSessionChanged]);
 
   const clearWorkerTimer = useCallback(() => {
     if (workerTimer.current) clearTimeout(workerTimer.current);
@@ -126,6 +130,7 @@ export default function VoiceSession({
       );
       if (!response.ok) throw await responseError(response);
       const credentials: VoiceToken = await response.json();
+      onSessionChangedRef.current?.();
       if (generation.current !== attempt) return;
       const { Room, RoomEvent, Track } = await import("livekit-client");
       const room = new Room();
@@ -149,7 +154,8 @@ export default function VoiceSession({
       room.on(RoomEvent.ParticipantDisconnected, (participant) => {
         if (participant.identity.startsWith("xymphony-worker-") && generation.current === attempt) {
           workerPresent = false;
-          setError("The voice worker disconnected. Start voice again in a new session if this one ended.");
+          setError("The voice worker disconnected. Start voice again to reconnect to this session.");
+          onSessionChangedRef.current?.();
           void disconnect().then(() => { if (mounted.current) setPhase("error"); });
         }
       });
@@ -224,13 +230,14 @@ export default function VoiceSession({
           .then(async (statusResponse) => {
             if (!statusResponse.ok || generation.current !== attempt) return;
             const session: { status?: string } = await statusResponse.json();
-            if (session.status !== "failed" && session.status !== "completed" && session.status !== "terminated") return;
+            if (session.status !== "failed" && session.status !== "completed" && session.status !== "terminated" && session.status !== "paused") return;
             clearWorkerTimer();
             await disconnect();
+            onSessionChangedRef.current?.();
             if (mounted.current) {
               setError(session.status === "failed"
                 ? "The voice worker could not start. Check the published agent's provider credentials and model settings."
-                : "This session has ended. Create a new session to continue.");
+                : session.status === "paused" ? "This session is paused. Start voice again to resume it." : "This session has ended. Create a new session to continue.");
               setPhase("error");
             }
           })

@@ -13,6 +13,10 @@ interface SessionInfo {
   id: string;
   agent_id: string;
   agent_version_id?: string;
+  workflow_version_id?: string | null;
+  created_by?: string | null;
+  updated_at?: string;
+  error_code?: string | null;
   channel: string;
   status: string;
   started_at: string;
@@ -135,10 +139,13 @@ export default function SessionsPage() {
             sessions.length === 0 ? <p className="text-[12px] text-neutral-500">No sessions yet.</p> :
             <div className="divide-y divide-neutral-100">
               {sessions.map((session) => (
-                <button key={session.id} type="button" onClick={() => { setSessionInput(session.id); void handleLookup(session.id); }} className="flex w-full items-center justify-between gap-3 py-3 text-left text-[12px] hover:bg-neutral-50">
-                  <span className="font-mono text-neutral-800">{session.id.slice(0, 8)} · {session.channel}</span>
-                  <span className="capitalize text-neutral-500">{session.status}</span>
-                </button>
+                <div key={session.id} className="flex items-center justify-between gap-3 py-3 text-[12px]">
+                  <button type="button" onClick={() => { setSessionInput(session.id); void handleLookup(session.id); }} className="min-w-0 flex-1 text-left hover:underline">
+                    <span className="font-mono text-neutral-800">{session.id.slice(0, 8)} · {session.channel}</span>
+                    <span className="ml-3 capitalize text-neutral-500">{session.status}</span>
+                  </button>
+                  <Link href={`/agents/${session.agent_id}/playground?session=${session.id}`} className="shrink-0 rounded border px-2 py-1 font-medium hover:bg-neutral-50">Open</Link>
+                </div>
               ))}
             </div>}
         </section>
@@ -210,7 +217,16 @@ export default function SessionsPage() {
                     {new Date(selectedSession.started_at).toLocaleString()}
                   </p>
                 </div>
+                <div>
+                  <span className="text-neutral-400">Last activity</span>
+                  <p className="font-medium text-neutral-800">{selectedSession.updated_at ? new Date(selectedSession.updated_at).toLocaleString() : "—"}</p>
+                </div>
+                <div><span className="text-neutral-400">Pinned agent version</span><p className="break-all font-mono text-[11px]">{selectedSession.agent_version_id ?? "—"}</p></div>
+                <div><span className="text-neutral-400">Pinned workflow version</span><p className="break-all font-mono text-[11px]">{selectedSession.workflow_version_id ?? "None"}</p></div>
+                <div><span className="text-neutral-400">Created by</span><p className="break-all font-mono text-[11px]">{selectedSession.created_by ?? "Unknown"}</p></div>
               </div>
+              {selectedSession.error_code && <p role="alert" className="mt-4 text-sm text-red-700">{selectedSession.error_code.replaceAll("_", " ")}</p>}
+              <Link href={`/agents/${selectedSession.agent_id}/playground?session=${selectedSession.id}`} className="mt-4 inline-flex rounded border px-3 py-2 text-sm font-medium hover:bg-neutral-50">{selectedSession.status === "paused" ? "Open and resume" : "Open in Playground"}</Link>
             </div>
 
             {/* Transcript Messages */}

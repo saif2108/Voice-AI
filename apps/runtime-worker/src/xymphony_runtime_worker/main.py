@@ -211,7 +211,7 @@ def pending_voice_sessions() -> list[tuple[UUID, str]]:
 def mark_worker_failed(session_id: UUID, room: str) -> None:
     factory = get_session_factory(Settings())
     with factory.begin() as sql:
-        row = sql.get(SessionRow, session_id)
+        row = sql.get(SessionRow, session_id, with_for_update=True)
         if (
             row is not None
             and row.livekit_room == room

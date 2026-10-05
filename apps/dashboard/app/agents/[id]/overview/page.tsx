@@ -37,6 +37,7 @@ type Agent = {
 
 type AgentVersion = {
   id: string;
+  version_n: number;
   status: string;
   instructions: string;
   personality: string;
@@ -87,6 +88,7 @@ export default function AgentOverviewPage() {
   const [success, setSuccess] = useState("");
   const [form, setForm] = useState(DEFAULT_FORM);
   const [tagInput, setTagInput] = useState("");
+  const [savedFormSnapshot, setSavedFormSnapshot] = useState("");
 
   const draftVersion = useMemo(
     () => versions.find((version) => version.status === "draft") ?? null,
@@ -124,9 +126,7 @@ export default function AgentOverviewPage() {
         ?? versionsData.items?.[0]
         ?? null;
 
-      setAgent(agentData);
-      setVersions(versionsData.items ?? []);
-      setForm({
+      const loadedForm = {
         name: agentData.name ?? "",
         description: agentData.description ?? "",
         tags: agentData.tags ?? [],
@@ -139,7 +139,12 @@ export default function AgentOverviewPage() {
         sttModel: latestVersion?.stt?.model ?? DEFAULT_FORM.sttModel,
         ttsProvider: latestVersion?.tts?.provider_key ?? DEFAULT_FORM.ttsProvider,
         ttsVoice: latestVersion?.tts?.voice_ref ?? DEFAULT_FORM.ttsVoice,
-      });
+      };
+
+      setAgent(agentData);
+      setVersions(versionsData.items ?? []);
+      setForm(loadedForm);
+      setSavedFormSnapshot(JSON.stringify(loadedForm));
     } catch (caughtError) {
       setError(
         caughtError instanceof Error ? caughtError.message : "Unable to load agent.",
@@ -152,6 +157,36 @@ export default function AgentOverviewPage() {
   useEffect(() => {
     void loadAgentData();
   }, [loadAgentData]);
+
+  const hasUnsavedChanges = Boolean(savedFormSnapshot) && JSON.stringify(form) !== savedFormSnapshot;
+
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const warnBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    const guardDashboardNavigation = (event: MouseEvent) => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const link = target.closest<HTMLAnchorElement>("a[href]");
+      if (!link || link.target === "_blank" || link.hasAttribute("download")) return;
+      const destination = new URL(link.href, window.location.href);
+      if (destination.origin !== window.location.origin || destination.href === window.location.href) return;
+      if (!window.confirm("You have unsaved agent changes. Leave this page and discard them?")) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+      }
+    };
+    window.addEventListener("beforeunload", warnBeforeUnload);
+    document.addEventListener("click", guardDashboardNavigation, true);
+    return () => {
+      window.removeEventListener("beforeunload", warnBeforeUnload);
+      document.removeEventListener("click", guardDashboardNavigation, true);
+    };
+  }, [hasUnsavedChanges]);
 
   function updateForm<K extends keyof typeof DEFAULT_FORM>(
     field: K,
@@ -289,6 +324,10 @@ export default function AgentOverviewPage() {
 
   async function handlePublish() {
     if (!agentId || !draftVersion?.id) return;
+    if (hasUnsavedChanges) {
+      setError("Save your draft changes before publishing.");
+      return;
+    }
 
     setPublishing(true);
     setError("");
@@ -337,7 +376,8 @@ export default function AgentOverviewPage() {
 
         <div className="flex items-center gap-2 text-[11px] text-neutral-500">
           <Sparkles className="h-3.5 w-3.5" strokeWidth={1.8} />
-          {draftVersion ? `Draft v${draftVersion.status === "draft" ? "" : ""}` : "No draft"}
+          {draftVersion ? `Draft v${draftVersion.version_n}` : "No draft"}
+          {hasUnsavedChanges && <span className="rounded-full bg-amber-100 px-2 py-0.5 font-medium text-amber-900">Unsaved changes</span>}
         </div>
       </div>
 
@@ -592,6 +632,9 @@ export default function AgentOverviewPage() {
 
           <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-neutral-200 bg-white p-4">
             <div className="text-[12px] text-neutral-500">
+              {hasUnsavedChanges && (
+                <span className="mr-3 text-amber-800">Save your changes before publishing.</span>
+              )}
               {success && (
                 <span className="inline-flex items-center gap-2 text-emerald-600">
                   <CheckCircle2 className="h-4 w-4" />
@@ -613,7 +656,8 @@ export default function AgentOverviewPage() {
                 <button
                   type="button"
                   onClick={handlePublish}
-                  disabled={publishing || saving}
+                  disabled={publishing || saving || hasUnsavedChanges}
+                  title={hasUnsavedChanges ? "Save draft changes before publishing" : undefined}
                   className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-3.5 text-[12px] font-medium text-neutral-800 transition-colors hover:bg-neutral-50 disabled:cursor-not-allowed disabled:text-neutral-400"
                 >
                   {publishing ? (
