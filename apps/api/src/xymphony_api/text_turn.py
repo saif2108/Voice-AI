@@ -286,6 +286,22 @@ async def run_text_turn(
     if not response or (
         turn is not None and turn.state.is_terminal and turn.state.value != "completed"
     ):
+        interrupted_input = next(
+            (
+                event.payload
+                for event in reversed(runtime.admitted_events)
+                if event.type == EventType.ERROR
+                and getattr(event.payload, "code", None) == "workflow_resume_input_mismatch"
+            ),
+            None,
+        )
+        if interrupted_input is not None:
+            sql.rollback()
+            raise AppError(
+                code="workflow_resume_input_mismatch",
+                message="Retry the interrupted input before sending a new message",
+                status_code=409,
+            )
         logger.warning(
             "text_turn_failed",
             extra={"project_id": str(project_id), "session_id": str(session_id)},

@@ -1,9 +1,12 @@
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import sessionmaker
 
 from tests.integration.conftest import BINDING
+from xymphony_api.models import WorkflowRunRow
 from xymphony_providers.fake_llm import FakeLLMProvider
 
 
@@ -258,3 +261,50 @@ def test_workflow_rag_and_tool_nodes_use_existing_runtime_components(
     history = client.get(f"/v1/projects/{project_id}/sessions/{session_id}/messages")
     metadata = history.json()["items"][1]["parts"][0]["metadata"]
     assert metadata["tool_exchanges"][0]["name"] == "calculate"
+
+
+def test_interrupted_workflow_rejects_different_text_without_losing_checkpoint(
+    client: TestClient, project_id: str, test_engine: Engine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "xymphony_api.text_turn.create_llm_provider",
+        lambda *_args, **_kwargs: FakeLLMProvider(chunks=["unused"]),
+    )
+    agent_id, version_id = _published_agent(client, project_id)
+    root = f"/v1/projects/{project_id}/workflows"
+    workflow = client.post(root, json={"name": "Interrupted text workflow"}).json()
+    draft = client.post(f"{root}/{workflow['id']}/versions").json()
+    assert (
+        client.put(f"{root}/{workflow['id']}/versions/{draft['id']}", json=_graph()).status_code
+        == 200
+    )
+    assert client.post(f"{root}/{workflow['id']}/versions/{draft['id']}/publish").status_code == 200
+    session = client.post(
+        f"/v1/projects/{project_id}/sessions",
+        json={
+            "agent_id": agent_id,
+            "agent_version_id": version_id,
+            "workflow_version_id": draft["id"],
+        },
+    ).json()
+    factory = sessionmaker(bind=test_engine)
+    run_id = uuid4()
+    with factory.begin() as sql:
+        sql.add(WorkflowRunRow(
+            id=run_id, organization_id=UUID(session["organization_id"]),
+            project_id=UUID(project_id), session_id=UUID(session["id"]),
+            workflow_version_id=UUID(draft["id"]), status="paused", current_node_id="llm",
+            completed_node_ids=["start"], outputs={},
+            variables={"input": "original input", "last": "original input"},
+        ))
+    path = f"/v1/projects/{project_id}/sessions/{session['id']}"
+    response = client.post(f"{path}/messages", json={"content": "different input"})
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "workflow_resume_input_mismatch"
+    assert client.get(f"{path}/messages").json()["items"] == []
+    with factory() as sql:
+        run = sql.get(WorkflowRunRow, run_id)
+        assert run is not None
+        assert run.status == "paused"
+        assert run.current_node_id == "llm"
+        assert run.variables["input"] == "original input"

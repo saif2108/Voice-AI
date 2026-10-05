@@ -28,6 +28,15 @@ interface PersistedMessage {
   parts: { type: string; payload: Record<string, unknown>; metadata?: Record<string, unknown> }[];
 }
 
+type WorkflowRun = {
+  id: string;
+  status: string;
+  current_node_id: string | null;
+  completed_node_ids: string[];
+  error_code: string | null;
+  created_at: string;
+};
+
 type ToolExchange = { name: string; arguments: string; result: { output: string; success: boolean } };
 
 function toolsFromMessage(message: PersistedMessage): ToolExchange[] {
@@ -51,6 +60,7 @@ export default function SessionsPage() {
   const [selectedSession, setSelectedSession] = useState<SessionInfo | null>(null);
   const [messages, setMessages] = useState<Array<{ id: string; role: string; content: string; tools: ToolExchange[] }>>([]);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [workflowRuns, setWorkflowRuns] = useState<WorkflowRun[]>([]);
   const [listLoading, setListLoading] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -79,6 +89,7 @@ export default function SessionsPage() {
     setError("");
     setSelectedSession(null);
     setMessages([]);
+    setWorkflowRuns([]);
 
     try {
       const [sessRes, msgRes] = await Promise.all([
@@ -103,6 +114,12 @@ export default function SessionsPage() {
         })));
       } else {
         throw new Error(`Unable to load session history (${msgRes.status})`);
+      }
+      if (sessData.workflow_version_id) {
+        const runsResponse = await fetch(`${API_BASE_URL}/v1/projects/${getProjectId()}/sessions/${targetId}/workflow-runs`);
+        if (!runsResponse.ok) throw new Error(`Unable to load workflow progress (${runsResponse.status})`);
+        const runs: { items: WorkflowRun[] } = await runsResponse.json();
+        setWorkflowRuns(runs.items);
       }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Unable to load session");
@@ -228,6 +245,16 @@ export default function SessionsPage() {
               {selectedSession.error_code && <p role="alert" className="mt-4 text-sm text-red-700">{selectedSession.error_code.replaceAll("_", " ")}</p>}
               <Link href={`/agents/${selectedSession.agent_id}/playground?session=${selectedSession.id}`} className="mt-4 inline-flex rounded border px-3 py-2 text-sm font-medium hover:bg-neutral-50">{selectedSession.status === "paused" ? "Open and resume" : "Open in Playground"}</Link>
             </div>
+
+            {selectedSession.workflow_version_id && <div className="rounded-xl border border-neutral-200 bg-white p-6">
+              <h4 className="text-[13px] font-semibold text-neutral-900">Workflow runs</h4>
+              {workflowRuns.length === 0 ? <p className="mt-3 text-sm text-neutral-500">No workflow turns have run yet.</p> : <ul className="mt-3 space-y-3">{workflowRuns.map((run) => <li key={run.id} className="rounded border p-3 text-xs">
+                <div className="flex flex-wrap justify-between gap-2"><span className="font-mono">{run.id.slice(0, 8)}</span><span className="capitalize">{run.status}</span></div>
+                <p className="mt-2 text-neutral-600">Completed: {run.completed_node_ids.join(" → ") || "None"}</p>
+                {run.current_node_id && <p className="mt-1 text-neutral-600">Next: {run.current_node_id}</p>}
+                {run.error_code && <p role="alert" className="mt-1 text-red-700">{run.error_code.replaceAll("_", " ")}</p>}
+              </li>)}</ul>}
+            </div>}
 
             {/* Transcript Messages */}
             <div className="rounded-xl border border-neutral-200 bg-white p-6">

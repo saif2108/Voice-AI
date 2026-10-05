@@ -76,50 +76,32 @@ runtime path; TTS receives the final answer.
 From the repository root, run `uv run pytest tests/unit tests/integration -q`,
 `uv run ruff check ...` for touched Python paths, and `uv run mypy`. Integration
 tests use the configured isolated PostgreSQL test database and apply Alembic
-migrations before execution. The browser builder and realtime resume journey
-still require manual validation against running services.
+migrations before execution. The browser session resume journey still requires
+manual validation against running services.
 
-## Frontend integration handoff
+## Dashboard integration
 
-The following integration work should be made after the separately owned
-dashboard changes are committed and synchronized:
+The dashboard merge is present. The Playground restores sessions from the
+URL, loads persisted messages, distinguishes paused and terminal sessions,
+and exposes Pause, Resume, and End actions. The session list opens a session
+in the Playground and shows its pinned versions and timestamps. A new session
+can select a published workflow version. The backend rejects a workflow whose
+tools or knowledge bases are unavailable to the published agent version.
 
-1. In the Playground session selector, keep the selected session ID in the
-   URL, load `GET /sessions/{id}/messages`, and show `paused` distinctly from
-   `completed` or `failed`. This overlaps Person 2's current Playground edits.
-2. Add Stop, Resume, and Complete actions using the project-scoped POST routes
-   above. Resume keeps the same session ID and pinned version. Start Voice
-   requests `/sessions/{id}/voice-token`; it also resumes a paused session and
-   returns a fresh room. Replace the old “create a new session” message for
-   paused sessions. This overlaps the Playground and `voice-session.tsx`.
-3. In session history, show `updated_at`, `created_by` where useful, pinned
-   agent/workflow versions, a conversation preview, an Open action, and a
-   Resume action. Use `GET /sessions/{id}/workflow-runs` to show node progress.
-   This overlaps Person 2's session and navigation work.
-4. Add a visual workflow builder with React Flow in a new route. The backend
-   supports `POST/GET /v1/projects/{id}/workflows`,
-   `GET/PATCH /workflows/{id}`, `POST/GET /workflows/{id}/versions`,
-   `GET/PUT /versions/{version_id}` (the PUT body is the graph directly), and
-   POST `validate`/`publish` under that version. Draft graphs may be saved
-   before they are valid; publish returns a conflict with validation errors.
-   Offer only the seven executable node types in the table above. A condition
-   node needs separate `true` and `false` outgoing edges.
-5. At session creation, pass optional `workflow_version_id` with the existing
-   `agent_id` and optional `agent_version_id`. The API rejects a workflow whose
-   tools or knowledge bases are unavailable to that published agent version.
-6. Add navigation to the builder after Person 2's `dashboard-shell.tsx` is
-   merged. React Flow's stylesheet must load after Tailwind's stylesheet; the
-   shared `globals.css` is currently owned by Person 2. Run browser keyboard,
-   drag/connect, save/reload, publish, and session execution checks.
-
-No dashboard files were modified as part of this backend handoff.
+A visual workflow definition editor is not implemented in the dashboard yet.
+Workflow definitions, drafts, validation, and publication are available
+through the project-scoped API. The session inspection page displays persisted
+node progress and run errors. Manual browser validation of the integrated
+session UX remains pending; real LiveKit reconnection testing is deferred.
 
 ## Migration coordination
 
-This checkout did not contain the separately reported untracked
-`0009_reconcile_agent_version_tools.py` file. Therefore
-`0010_session_workflows` currently declares `0008_auth_rbac` as its parent so
-isolated integration tests can migrate. Before merging or applying it to the
-shared development database, inspect the actual 0009 revision, update the
-`down_revision` of 0010 to that revision, and verify Alembic has one head.
-The 0009 file must not be overwritten.
+The separately reported `0009_reconcile_agent_version_tools.py` is absent
+from this checkout, all local Git refs, advertised remote branches, and
+unreachable local Git objects. `0010_session_workflows` currently declares
+`0008_auth_rbac` as its parent; this gives the checkout one Alembic head, and
+fresh and 0008-to-head upgrades pass on disposable pgvector databases. The
+shared development database remains at 0008. Recover the intended 0009 file
+and inspect its actual revision before changing 0010's parent or upgrading
+the shared database. Do not invent a replacement revision or skip its schema
+changes.
