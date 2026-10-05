@@ -9,7 +9,7 @@ from typing import cast
 
 from xymphony_contracts import Event
 from xymphony_contracts.enums import EventType
-from xymphony_contracts.events import TTSChunkPayload
+from xymphony_contracts.events import ErrorPayload, TranscriptFramePayload, TTSChunkPayload
 from xymphony_contracts.media_transport import (
     MediaTransport,
     MediaTransportConfig,
@@ -63,6 +63,7 @@ class RuntimeMediaBridge:
         self._runtime_listener_registered = False
         self._transport_handlers_registered = False
         self._output_chunk_indexes: dict[str, int] = {}
+        self._announced_tts_turns: set[str] = set()
         self._transport_config: MediaTransportConfig | None = None
         self.connection_states: list[TransportConnectionState] = []
         self.participant_events: list[TransportParticipantEvent] = []
@@ -186,8 +187,66 @@ class RuntimeMediaBridge:
                 handler(event)
             if event.type == EventType.TTS_CHUNK:
                 self._track_task(asyncio.create_task(self._publish_tts_output(event)))
+            self._publish_client_event(event)
 
         self._runtime.on_event(_listener)
+
+    def _publish_client_event(self, event: Event) -> None:
+        publish = getattr(self._transport, "publish_runtime_event", None)
+        if not callable(publish):
+            return
+        if event.type not in {
+            EventType.USER_SPEECH_STARTED,
+            EventType.USER_SPEECH_ENDED,
+            EventType.TRANSCRIPT_FRAME,
+            EventType.LLM_RESPONSE,
+            EventType.TTS_CHUNK,
+            EventType.ERROR,
+        }:
+            return
+        if event.type == EventType.TRANSCRIPT_FRAME and (
+            not isinstance(event.payload, TranscriptFramePayload)
+            or not event.payload.is_final
+        ):
+            return
+        turn_id = str(event.turn_id) if event.turn_id else ""
+        if event.type == EventType.TTS_CHUNK:
+            if turn_id in self._announced_tts_turns:
+                return
+            self._announced_tts_turns.add(turn_id)
+        payload: dict[str, str | bool] = {
+            "type": event.type.value,
+            "session_id": str(event.session_id),
+            "turn_id": turn_id,
+        }
+        if isinstance(event.payload, TranscriptFramePayload):
+            payload["text"] = event.payload.text
+        elif isinstance(event.payload, ErrorPayload):
+            payload["code"] = event.payload.code
+            payload["retryable"] = event.payload.retryable
+        try:
+            result = publish(payload)
+            if asyncio.iscoroutine(result):
+                async def send() -> None:
+                    try:
+                        await result
+                    except Exception:
+                        logger.warning(
+                            "bridge_client_event_publish_failed",
+                            extra={
+                                "session_id": str(event.session_id),
+                                "event_type": event.type.value,
+                            },
+                            exc_info=True,
+                        )
+
+                self._track_task(asyncio.create_task(send()))
+        except Exception:
+            logger.warning(
+                "bridge_client_event_publish_failed",
+                extra={"session_id": str(event.session_id), "event_type": event.type.value},
+                exc_info=True,
+            )
 
     async def _publish_tts_output(self, event: Event) -> None:
         if not self._voice_output_enabled():

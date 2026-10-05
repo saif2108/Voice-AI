@@ -32,12 +32,16 @@ def mint_participant_token(
     ttl_seconds: int = 3600,
     can_publish: bool = True,
     can_subscribe: bool = True,
+    can_publish_data: bool = True,
+    can_publish_sources: list[str] | None = None,
 ) -> LiveKitParticipantToken:
     grant = api.VideoGrants(
         room_join=True,
         room=room_name,
         can_publish=can_publish,
         can_subscribe=can_subscribe,
+        can_publish_data=can_publish_data,
+        can_publish_sources=can_publish_sources,
     )
     token = (
         api.AccessToken(credentials.api_key, credentials.api_secret)

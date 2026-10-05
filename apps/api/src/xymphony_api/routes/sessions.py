@@ -1,11 +1,14 @@
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, status
 from sqlalchemy.orm import Session as SqlSession
 
 from xymphony_api.auth import require_project_access
+from xymphony_api.config import Settings, get_settings
 from xymphony_api.deps import get_db_session, get_session_service
+from xymphony_api.errors import AppError
 from xymphony_api.schemas import (
+    LiveKitTokenResponse,
     MessageListResponse,
     SessionCreateRequest,
     SessionListResponse,
@@ -15,6 +18,7 @@ from xymphony_api.schemas import (
 from xymphony_api.services import SessionService
 from xymphony_api.text_turn import run_text_turn
 from xymphony_contracts.session import Session
+from xymphony_realtime.livekit_token import LiveKitCredentials, mint_participant_token
 
 router = APIRouter(
     prefix="/v1/projects/{project_id}",
@@ -47,6 +51,40 @@ def get_session(
     service: SessionService = Depends(get_session_service),
 ) -> Session:
     return service.get_session(project_id, session_id)
+
+
+@router.post("/sessions/{session_id}/voice-token", response_model=LiveKitTokenResponse)
+def start_session_voice(
+    project_id: UUID,
+    session_id: UUID,
+    service: SessionService = Depends(get_session_service),
+    settings: Settings = Depends(get_settings),
+) -> LiveKitTokenResponse:
+    if not settings.livekit_configured:
+        raise AppError(
+            code="livekit_not_configured",
+            message="Voice is not configured on the server",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+    room = service.prepare_voice_session(project_id, session_id)
+    participant = mint_participant_token(
+        LiveKitCredentials(
+            url=settings.livekit_url,  # type: ignore[arg-type]
+            api_key=settings.livekit_api_key,  # type: ignore[arg-type]
+            api_secret=settings.livekit_api_secret,  # type: ignore[arg-type]
+        ),
+        room_name=room,
+        identity=f"browser-{uuid4().hex}",
+        ttl_seconds=600,
+        can_publish_data=False,
+        can_publish_sources=["microphone"],
+    )
+    return LiveKitTokenResponse(
+        url=participant.url,
+        room_name=participant.room_name,
+        identity=participant.identity,
+        token=participant.token,
+    )
 
 
 @router.get("/sessions/{session_id}/messages", response_model=MessageListResponse)

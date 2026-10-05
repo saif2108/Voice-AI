@@ -2,8 +2,9 @@
 
 import { useParams, useRouter } from "next/navigation";
 import { FormEvent, useCallback, useEffect, useState } from "react";
-import { AlertCircle, Loader2, Send, Sparkles } from "lucide-react";
+import { AlertCircle, Loader2, MessageSquare, Mic, Send, Sparkles } from "lucide-react";
 import { API_BASE_URL, getProjectId, responseError } from "../../../lib/api";
+import VoiceSession from "../../../components/voice-session";
 
 type AgentVersion = { id: string; version_n: number; status: string };
 type SessionInfo = { id: string; agent_id: string; agent_version_id: string; status: string };
@@ -35,6 +36,7 @@ export default function PlaygroundPage() {
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
+  const [mode, setMode] = useState<"text" | "voice">("text");
 
   const projectPath = `/v1/projects/${getProjectId()}`;
 
@@ -83,6 +85,16 @@ export default function PlaygroundPage() {
   }, [agentId, loadHistory, projectPath]);
 
   useEffect(() => { void load(); }, [load]);
+
+  useEffect(() => {
+    if (mode !== "voice" || !sessionId) return;
+    const timer = window.setInterval(() => {
+      void loadHistory(sessionId).catch((caught) => {
+        setError(caught instanceof Error ? caught.message : "Unable to load voice conversation.");
+      });
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [mode, sessionId, loadHistory]);
 
   async function openSession(id: string) {
     setError("");
@@ -163,8 +175,8 @@ export default function PlaygroundPage() {
     <section className="mx-auto flex h-[calc(100vh-120px)] max-w-[1100px] flex-col px-8 py-6">
       <header className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b pb-4">
         <div>
-          <h2 className="text-xl font-semibold">Text Playground</h2>
-          <p className="text-sm text-neutral-500">Messages run through the published agent runtime and are saved to this session.</p>
+          <h2 className="text-xl font-semibold">Playground</h2>
+          <p className="text-sm text-neutral-500">Text and voice use the published agent runtime and save conversation in this session.</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <label className="sr-only" htmlFor="published-version">Published version</label>
@@ -180,14 +192,19 @@ export default function PlaygroundPage() {
         </div>
       </header>
       {error && <div role="alert" className="mb-3 flex items-center gap-2 rounded border border-red-200 bg-red-50 p-3 text-sm text-red-700"><AlertCircle className="h-4 w-4 shrink-0" />{error}</div>}
-      <div className="flex-1 space-y-4 overflow-y-auto rounded-xl border bg-neutral-50 p-5">
+      <div className="mb-3 flex w-fit gap-1 rounded-lg border bg-neutral-50 p-1" role="group" aria-label="Playground mode">
+        <button type="button" aria-pressed={mode === "text"} onClick={() => setMode("text")} className={`flex items-center gap-2 rounded-md px-4 py-2 text-sm font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900 ${mode === "text" ? "bg-white text-neutral-950 shadow-sm" : "text-neutral-500 hover:text-neutral-900"}`}><MessageSquare className="h-4 w-4" />Text</button>
+        <button type="button" aria-pressed={mode === "voice"} onClick={() => setMode("voice")} className={`flex items-center gap-2 rounded-md px-4 py-2 text-sm font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900 ${mode === "voice" ? "bg-white text-neutral-950 shadow-sm" : "text-neutral-500 hover:text-neutral-900"}`}><Mic className="h-4 w-4" />Voice</button>
+      </div>
+      {mode === "voice" && <VoiceSession key={sessionId} sessionId={sessionId} onConversationChanged={() => { if (sessionId) void loadHistory(sessionId); }} />}
+      <div className={`${mode === "voice" ? "mt-3 max-h-48" : "flex-1"} space-y-4 overflow-y-auto rounded-xl border bg-neutral-50 p-5`} aria-label="Conversation history">
         {loading ? <p className="text-sm text-neutral-500">Loading sessions and published versions…</p> : messages.length === 0 ? <div className="flex h-full flex-col items-center justify-center text-center text-neutral-500"><Sparkles className="mb-3 h-7 w-7" /><p className="font-medium">{sessionId ? "This session has no messages yet." : "Create or choose a session to start."}</p></div> : messages.map((message) => <article key={message.id} className={`flex ${message.role === "user" ? "justify-end" : "justify-start"}`}><div className={`max-w-[80%] whitespace-pre-wrap rounded-2xl px-4 py-3 text-sm ${message.role === "user" ? "bg-neutral-950 text-white" : "border bg-white text-neutral-900"}`}><p className="mb-1 text-[10px] font-semibold uppercase opacity-60">{message.role}</p>{message.content}</div></article>)}
         {sending && <div className="flex items-center gap-2 text-sm text-neutral-500"><Loader2 className="h-4 w-4 animate-spin" />Waiting for the agent response…</div>}
       </div>
-      <form onSubmit={sendMessage} className="mt-3 flex gap-2">
+      {mode === "text" && <form onSubmit={sendMessage} className="mt-3 flex gap-2">
         <input value={input} onChange={(event) => setInput(event.target.value)} disabled={!sessionId || sending} maxLength={16_000} placeholder={sessionId ? "Write a message…" : "Create or select a session first"} className="h-11 flex-1 rounded-lg border px-3 text-sm disabled:bg-neutral-100" />
         <button type="submit" disabled={!sessionId || !input.trim() || sending} className="flex h-11 items-center gap-2 rounded-lg bg-neutral-950 px-4 text-sm text-white disabled:opacity-40"><Send className="h-4 w-4" />Send</button>
-      </form>
+      </form>}
     </section>
   );
 }

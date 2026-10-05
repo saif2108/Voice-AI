@@ -425,6 +425,29 @@ class SessionService:
             raise NotFoundError("Session not found")
         return session_to_contract(row)
 
+    def prepare_voice_session(self, project_id: UUID, session_id: UUID) -> str:
+        """Assign a room scoped to an authorized, live session."""
+        project = self.require_project(project_id)
+        row = self._sessions.get(
+            session_id,
+            organization_id=project.organization_id,
+            project_id=project.id,
+        )
+        if row is None:
+            raise NotFoundError("Session not found")
+        if row.status in {
+            SessionStatus.COMPLETED.value,
+            SessionStatus.FAILED.value,
+            SessionStatus.TERMINATED.value,
+        }:
+            raise ConflictError("session_ended", "This session has ended; create a new session")
+        room = f"xymphony-session-{row.id.hex}"
+        if row.livekit_room != room:
+            row.livekit_room = room
+            row.updated_at = datetime.now(tz=UTC)
+            self._sessions.update(row)
+        return room
+
     def list_sessions(self, project_id: UUID, *, limit: int = 50) -> list[SessionContract]:
         project = self.require_project(project_id)
         rows = self._sessions.list_in_project(

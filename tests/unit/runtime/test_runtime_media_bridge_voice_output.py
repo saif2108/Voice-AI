@@ -16,6 +16,35 @@ from xymphony_runtime.dispatch import tts_chunk_event
 from xymphony_runtime.turn import RuntimeTurnLifecycleState
 
 
+class EventTransport(FakeMediaTransport):
+    def __init__(self) -> None:
+        super().__init__()
+        self.client_events: list[dict[str, str | bool]] = []
+
+    def publish_runtime_event(self, payload: dict[str, str | bool]) -> None:
+        self.client_events.append(payload)
+
+
+@pytest.mark.asyncio
+async def test_bridge_publishes_voice_status_without_token_stream() -> None:
+    transport = EventTransport()
+    bridge = make_bridge(
+        transport=transport,
+        runtime=make_voice_runtime(
+            tts_provider=FakeTTSProvider(chunks=["a", "b"]), llm_chunks=["ok"]
+        ),
+    )
+    run_task = asyncio.create_task(bridge.run(bridge_transport_config()))
+    await asyncio.sleep(0)
+    await bridge.handle_input(RuntimeInput.text_input("hello"))
+    kinds = [event["type"] for event in transport.client_events]
+    assert "LLMResponse" in kinds
+    assert kinds.count("TTSChunk") == 1
+    assert "LLMToken" not in kinds
+    await bridge.shutdown()
+    await run_task
+
+
 @pytest.mark.asyncio
 async def test_fake_transport_captures_outgoing_audio() -> None:
     transport = FakeMediaTransport()

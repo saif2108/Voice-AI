@@ -1,8 +1,11 @@
+from unittest.mock import patch
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
 from tests.integration.conftest import BINDING
+from xymphony_api.config import Settings
+from xymphony_realtime.livekit_token import LiveKitParticipantToken
 
 
 def _create_agent_with_published_version(client: TestClient, project_id: str) -> tuple[str, str]:
@@ -106,3 +109,38 @@ def test_list_session_messages_empty(client: TestClient, project_id: str) -> Non
 def test_session_not_found(client: TestClient, project_id: str) -> None:
     response = client.get(f"/v1/projects/{project_id}/sessions/{uuid4()}")
     assert response.status_code == 404
+
+
+def test_voice_token_is_room_scoped_and_project_authorized(
+    client: TestClient, project_id: str, test_settings: Settings, monkeypatch
+) -> None:
+    agent_id, _ = _create_agent_with_published_version(client, project_id)
+    session = client.post(
+        f"/v1/projects/{project_id}/sessions", json={"agent_id": agent_id}
+    ).json()
+    monkeypatch.setattr(test_settings, "livekit_url", "wss://test.livekit.invalid")
+    monkeypatch.setattr(test_settings, "livekit_api_key", "test-key")
+    monkeypatch.setattr(test_settings, "livekit_api_secret", "test-secret")
+    room = f"xymphony-session-{session['id'].replace('-', '')}"
+    fake = LiveKitParticipantToken(
+        url="wss://test.livekit.invalid", room_name=room,
+        identity="browser-test", token="test-jwt",
+    )
+    path = f"/v1/projects/{project_id}/sessions/{session['id']}/voice-token"
+    with patch("xymphony_api.routes.sessions.mint_participant_token", return_value=fake) as mint:
+        response = client.post(path)
+    assert response.status_code == 200
+    assert response.json()["room_name"] == room
+    assert response.json()["token"] == "test-jwt"
+    assert "secret" not in response.json()
+    assert mint.call_args.kwargs["can_publish_sources"] == ["microphone"]
+    assert mint.call_args.kwargs["can_publish_data"] is False
+    assert mint.call_args.kwargs["ttl_seconds"] == 600
+    fetched = client.get(f"/v1/projects/{project_id}/sessions/{session['id']}")
+    assert fetched.json()["livekit_room"] == room
+    assert fetched.json()["agent_version_id"] == session["agent_version_id"]
+
+    unauthenticated = client.post(path, headers={"Authorization": ""})
+    assert unauthenticated.status_code == 401
+    foreign = client.post(f"/v1/projects/{uuid4()}/sessions/{session['id']}/voice-token")
+    assert foreign.status_code == 404

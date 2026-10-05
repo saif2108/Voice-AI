@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Awaitable
 from typing import cast
@@ -142,6 +143,14 @@ class LiveKitMediaTransport:
                 )
                 return
             raise
+
+    async def publish_runtime_event(self, payload: dict[str, str | bool]) -> None:
+        """Send a small, session-scoped status event to browser participants."""
+        if self._state != TransportConnectionState.CONNECTED:
+            return
+        await self._room.local_participant.publish_data(
+            json.dumps(payload), reliable=True, topic="xymphony.runtime"
+        )
 
     async def _setup_outgoing_audio(self, config: MediaTransportConfig) -> None:
         self._audio_source = rtc.AudioSource(self._output_sample_rate_hz, self._output_channels)

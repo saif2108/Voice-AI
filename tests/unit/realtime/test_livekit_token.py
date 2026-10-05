@@ -28,6 +28,8 @@ def test_mint_participant_token_builds_jwt(mock_api: MagicMock) -> None:
         room="room-a",
         can_publish=True,
         can_subscribe=True,
+        can_publish_data=True,
+        can_publish_sources=None,
     )
     mock_api.AccessToken.assert_called_once_with("key", "secret")
     token_builder.with_identity.assert_called_once_with("user-1")

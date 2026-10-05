@@ -2,12 +2,19 @@
 
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import { API_BASE_URL } from "../lib/api";
 
 if (typeof window !== "undefined") {
   const originalFetch = window.fetch.bind(window);
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
+    const apiUrl = new URL(API_BASE_URL);
+    if (url.origin !== apiUrl.origin || !url.pathname.startsWith("/v1/")) {
+      return originalFetch(input, init);
+    }
     const token = localStorage.getItem("xymphony_access_token");
-    const headers = new Headers(init?.headers);
+    const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
+    if (init?.headers) new Headers(init.headers).forEach((value, key) => headers.set(key, value));
     if (token) headers.set("Authorization", `Bearer ${token}`);
     const response = await originalFetch(input, { ...init, headers });
     if (response.status === 401 && window.location.pathname !== "/login") {
