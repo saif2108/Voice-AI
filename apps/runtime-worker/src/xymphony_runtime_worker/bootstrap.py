@@ -15,6 +15,7 @@ from xymphony_api.config import get_settings
 from xymphony_api.db import get_session_factory
 from xymphony_api.mapping import session_to_contract, version_to_contract
 from xymphony_api.models import SessionRow, WorkflowVersionRow
+from xymphony_api.observability import PostgresOperationRecorder
 from xymphony_api.persistence.postgres import (
     PostgresConversationRepository,
     PostgresConversationSummaryRepository,
@@ -423,6 +424,7 @@ def build_voice_worker(
         workflow_graph=workflow_graph,
         workflow_version_id=session.workflow_version_id,
         workflow_run_store=workflow_run_store,
+        operation_recorder=PostgresOperationRecorder(get_session_factory(get_settings())),
     )
 
     resolved_transport = transport or LiveKitMediaTransport()

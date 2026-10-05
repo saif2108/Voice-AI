@@ -60,6 +60,7 @@ from xymphony_runtime.memory_config import (
     MemoryStore,
     format_memory_context,
 )
+from xymphony_runtime.observability import OperationRecorder, observe
 from xymphony_runtime.rag_config import (
     RAGRuntimeConfig,
     RetrievalResult,
@@ -110,8 +111,10 @@ class AgentRuntime:
         workflow_graph: WorkflowGraph | None = None,
         workflow_version_id: UUID | None = None,
         workflow_run_store: WorkflowRunStore | None = None,
+        operation_recorder: OperationRecorder | None = None,
     ) -> None:
         self._context = context
+        self._operation_recorder = operation_recorder
         self._output_sink = output_sink
         self._session_repository = session_repository
         self._conversation_repository = conversation_repository
@@ -302,6 +305,12 @@ class AgentRuntime:
         await self._run_assistant_pipeline(turn, runtime_input.text.strip())
 
     async def _run_assistant_pipeline(self, turn: RuntimeTurn, user_text: str) -> None:
+        with observe(
+            self._context, "agent.turn", recorder=self._operation_recorder, turn_id=turn.id
+        ):
+            await self._run_assistant_pipeline_impl(turn, user_text)
+
+    async def _run_assistant_pipeline_impl(self, turn: RuntimeTurn, user_text: str) -> None:
         cancel_token = EventCancellationToken()
         self._llm_cancel_tokens[turn.id] = cancel_token
         self._tts_cancel_tokens[turn.id] = cancel_token
@@ -375,16 +384,7 @@ class AgentRuntime:
             if self._tool_executor is None:
                 raise WorkflowExecutionError("tool_not_configured", "No tool is attached")
             call = LLMToolCall(id=uuid4().hex, name=name, arguments=json.dumps(arguments))
-            result = await self._tool_executor.execute(
-                call,
-                context=ToolExecutionContext(
-                    tool_call_id=call.id,
-                    session_id=str(self._context.session_id),
-                    organization_id=str(self._context.organization_id),
-                    project_id=str(self._context.project_id),
-                ),
-                cancel=cancel,
-            )
+            result = await self._execute_tool_call(call, cancel=cancel, turn_id=turn.id)
             if cancel.cancelled:
                 raise asyncio.CancelledError
             self._tool_exchanges.setdefault(turn.id, []).append(
@@ -412,9 +412,14 @@ class AgentRuntime:
             llm=llm,
             rag=rag,
             tool=tool,
+            operation_context=self._context,
+            operation_recorder=self._operation_recorder,
         )
         try:
-            _run, answer = await engine.execute(user_text)
+            with observe(
+                self._context, "workflow.run", recorder=self._operation_recorder, turn_id=turn.id
+            ):
+                _run, answer = await engine.execute(user_text)
         except WorkflowExecutionError as exc:
             if not turn.state.is_terminal:
                 turn.fail(error_code=exc.code)
@@ -660,6 +665,18 @@ class AgentRuntime:
         cancel: EventCancellationToken,
         turn_id: UUID,
     ) -> str | None:
+        with observe(
+            self._context, "rag.retrieve", recorder=self._operation_recorder, turn_id=turn_id
+        ):
+            return await self._retrieve_knowledge_impl(text=text, cancel=cancel, turn_id=turn_id)
+
+    async def _retrieve_knowledge_impl(
+        self,
+        *,
+        text: str,
+        cancel: EventCancellationToken,
+        turn_id: UUID,
+    ) -> str | None:
         if not self.rag_enabled or not text.strip():
             return None
         if cancel.cancelled or self._context.is_turn_cancelled(turn_id):
@@ -806,6 +823,31 @@ class AgentRuntime:
         include_rag: bool = True,
         expose_tools: bool = True,
     ) -> str | None:
+        with observe(
+            self._context,
+            "llm.call",
+            recorder=self._operation_recorder,
+            turn_id=turn.id,
+            attributes={
+                "provider": self._llm_config.provider_key if self._llm_config else "none",
+                "model": self._llm_config.model if self._llm_config else "none",
+            },
+        ):
+            return await self._run_llm_stream_impl(
+                turn, text, cancel, emit_response=emit_response,
+                include_rag=include_rag, expose_tools=expose_tools,
+            )
+
+    async def _run_llm_stream_impl(
+        self,
+        turn: RuntimeTurn,
+        text: str,
+        cancel: EventCancellationToken,
+        *,
+        emit_response: bool = True,
+        include_rag: bool = True,
+        expose_tools: bool = True,
+    ) -> str | None:
         if self._llm_provider is None or self._llm_config is None:
             return None
 
@@ -907,18 +949,29 @@ class AgentRuntime:
             )
 
             try:
-                async for chunk in self._llm_provider.stream(request, cancel=cancel):
-                    if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
-                        return None
-                    if chunk.delta:
-                        full_text_parts.append(chunk.delta)
-                        self.admit_event(
-                            llm_token_event(self._context, turn_id=turn.id, delta=chunk.delta)
-                        )
-                    if chunk.finish_reason:
-                        finish_reason = chunk.finish_reason
-                    if chunk.tool_calls:
-                        accumulated_tool_calls.extend(chunk.tool_calls)
+                self._context.provider_call_id = uuid4().hex
+                try:
+                    with observe(
+                        self._context, "llm.provider", recorder=self._operation_recorder,
+                        turn_id=turn.id,
+                        attributes={"provider": request.provider_key, "model": request.model},
+                    ):
+                        async for chunk in self._llm_provider.stream(request, cancel=cancel):
+                            if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
+                                return None
+                            if chunk.delta:
+                                full_text_parts.append(chunk.delta)
+                                self.admit_event(
+                                    llm_token_event(
+                                        self._context, turn_id=turn.id, delta=chunk.delta
+                                    )
+                                )
+                            if chunk.finish_reason:
+                                finish_reason = chunk.finish_reason
+                            if chunk.tool_calls:
+                                accumulated_tool_calls.extend(chunk.tool_calls)
+                finally:
+                    self._context.provider_call_id = None
             except ProviderError as exc:
                 if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
                     return None
@@ -987,16 +1040,8 @@ class AgentRuntime:
                     return None
 
                 if self._tool_executor is not None:
-                    exec_context = ToolExecutionContext(
-                        tool_call_id=tool_call.id,
-                        session_id=str(self._context.session_id),
-                        organization_id=str(self._context.organization_id),
-                        project_id=str(self._context.project_id),
-                    )
-                    res = await self._tool_executor.execute(
-                        tool_call,
-                        context=exec_context,
-                        cancel=cancel,
+                    res = await self._execute_tool_call(
+                        tool_call, cancel=cancel, turn_id=turn.id
                     )
                 else:
                     res = ToolResult.failure_result(
@@ -1057,7 +1102,46 @@ class AgentRuntime:
         )
         return None
 
+    async def _execute_tool_call(
+        self, call: LLMToolCall, *, cancel: EventCancellationToken, turn_id: UUID
+    ) -> ToolResult:
+        assert self._tool_executor is not None
+        previous = self._context.tool_call_id
+        self._context.tool_call_id = call.id
+        try:
+            with observe(
+                self._context, "tool.execute", recorder=self._operation_recorder,
+                turn_id=turn_id, attributes={"tool_name": call.name},
+            ):
+                return await self._tool_executor.execute(
+                    call,
+                    context=ToolExecutionContext(
+                        tool_call_id=call.id,
+                        session_id=str(self._context.session_id),
+                        organization_id=str(self._context.organization_id),
+                        project_id=str(self._context.project_id),
+                    ),
+                    cancel=cancel,
+                )
+        finally:
+            self._context.tool_call_id = previous
+
     async def _run_tts_stream(
+        self,
+        turn: RuntimeTurn,
+        text: str,
+        cancel: EventCancellationToken,
+    ) -> None:
+        with observe(
+            self._context, "tts.synthesize", recorder=self._operation_recorder,
+            turn_id=turn.id,
+            attributes={
+                "provider": self._tts_config.provider_key if self._tts_config else "none"
+            },
+        ):
+            await self._run_tts_stream_impl(turn, text, cancel)
+
+    async def _run_tts_stream_impl(
         self,
         turn: RuntimeTurn,
         text: str,
@@ -1154,6 +1238,21 @@ class AgentRuntime:
         self._speech_ended_turn_ids.discard(turn_id)
 
     async def _run_stt_stream(
+        self,
+        turn: RuntimeTurn,
+        queue: asyncio.Queue[STTAudioFrame | None],
+        cancel: EventCancellationToken,
+    ) -> None:
+        with observe(
+            self._context, "stt.transcribe", recorder=self._operation_recorder,
+            turn_id=turn.id,
+            attributes={
+                "provider": self._stt_config.provider_key if self._stt_config else "none"
+            },
+        ):
+            await self._run_stt_stream_impl(turn, queue, cancel)
+
+    async def _run_stt_stream_impl(
         self,
         turn: RuntimeTurn,
         queue: asyncio.Queue[STTAudioFrame | None],

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from xymphony_contracts.enums import Channel, SessionStatus
 
@@ -18,6 +18,12 @@ class RuntimeContext:
     agent_version_id: UUID
     config_hash: str
     deployment_id: UUID | None = None
+    trace_id: str = field(default_factory=lambda: uuid4().hex)
+    request_id: str | None = None
+    workflow_run_id: UUID | None = None
+    workflow_node_id: str | None = None
+    provider_call_id: str | None = None
+    tool_call_id: str | None = None
     channel: Channel = Channel.PLAYGROUND
     session_status: SessionStatus = SessionStatus.ACTIVE
     _shutdown: asyncio.Event = field(default_factory=asyncio.Event)

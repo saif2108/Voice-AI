@@ -315,6 +315,36 @@ class WorkflowRunRow(Base):
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class ExecutionOperationRow(Base):
+    """Bounded, content-free operation summary for product diagnostics."""
+
+    __tablename__ = "execution_operations"
+
+    id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True, default=uuid4)
+    trace_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    span_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    parent_span_id: Mapped[str | None] = mapped_column(String(32))
+    organization_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    project_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False, index=True)
+    session_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), nullable=False, index=True,
+    )
+    agent_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    agent_version_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    deployment_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True))
+    turn_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), index=True)
+    workflow_run_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True))
+    workflow_node_id: Mapped[str | None] = mapped_column(String(128))
+    provider_call_id: Mapped[str | None] = mapped_column(String(64))
+    tool_call_id: Mapped[str | None] = mapped_column(String(128))
+    kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(128))
+    attributes: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+
+
 class ConversationMessageRow(Base):
     __tablename__ = "conversation_messages"
     __table_args__ = (

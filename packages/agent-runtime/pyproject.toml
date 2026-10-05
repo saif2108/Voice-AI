@@ -6,6 +6,7 @@ requires-python = ">=3.12"
 dependencies = [
     "xymphony-contracts",
     "xymphony-tools",
+    "opentelemetry-api>=1.29",
 ]
 
 [tool.uv.sources]

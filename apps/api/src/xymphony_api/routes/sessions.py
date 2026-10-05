@@ -1,6 +1,6 @@
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Request, status
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session as SqlSession
@@ -153,6 +153,7 @@ def list_session_workflow_runs(
     status_code=status.HTTP_200_OK,
 )
 async def send_session_message(
+    request: Request,
     project_id: UUID,
     session_id: UUID,
     body: TextMessageRequest,
@@ -163,5 +164,7 @@ async def send_session_message(
         project_id=project_id,
         session_id=session_id,
         content=body.content,
+        trace_id=request.state.trace_id,
+        request_id=request.state.request_id,
     )
     return TextMessageResponse(content=content)

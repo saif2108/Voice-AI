@@ -16,6 +16,7 @@ from xymphony_contracts.events import (
     SessionEndedPayload,
     SessionStartedPayload,
     TextRange,
+    TraceContext,
     TranscriptFramePayload,
     TTSChunkPayload,
     UserSpeechEndedPayload,
@@ -23,6 +24,7 @@ from xymphony_contracts.events import (
 )
 from xymphony_contracts.usage import Usage
 from xymphony_runtime.context import RuntimeContext
+from xymphony_runtime.observability import current_span_id
 
 
 def build_event(
@@ -51,6 +53,7 @@ def build_event(
         correlation_id=correlation_id or context.session_id,
         causation_id=causation_id,
         payload=payload,
+        trace=TraceContext(trace_id=context.trace_id, span_id=current_span_id()),
     )
 
 

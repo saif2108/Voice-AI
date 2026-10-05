@@ -1,8 +1,10 @@
+import logging
 from uuid import uuid4
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from opentelemetry import trace
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 
@@ -14,6 +16,7 @@ from xymphony_api.routes.auth import router as auth_router
 from xymphony_api.routes.dev_livekit import router as dev_livekit_router
 from xymphony_api.routes.dev_pages import router as dev_pages_router
 from xymphony_api.routes.documents import router as documents_router
+from xymphony_api.routes.execution import router as execution_router
 from xymphony_api.routes.health import router as health_router
 from xymphony_api.routes.knowledge_bases import router as knowledge_bases_router
 from xymphony_api.routes.memberships import router as memberships_router
@@ -25,9 +28,29 @@ from xymphony_api.routes.workflows import router as workflows_router
 class RequestIdMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         request_id = request.headers.get("x-request-id", str(uuid4()))
+        trace_id = uuid4().hex
         request.state.request_id = request_id
-        response = await call_next(request)
+        request.state.trace_id = trace_id
+        scope = None
+        try:
+            scope = trace.get_tracer("xymphony.api").start_as_current_span("http.request")
+            span = scope.__enter__()
+            span.set_attribute("http.method", request.method)
+            span.set_attribute("http.route", request.url.path)
+            span.set_attribute("xymphony.trace_id", trace_id)
+        except Exception:
+            logging.getLogger(__name__).warning("http_trace_start_failed", exc_info=True)
+            scope = None
+        try:
+            response = await call_next(request)
+        finally:
+            if scope is not None:
+                try:
+                    scope.__exit__(None, None, None)
+                except Exception:
+                    logging.getLogger(__name__).warning("http_trace_finish_failed", exc_info=True)
         response.headers["x-request-id"] = request_id
+        response.headers["x-trace-id"] = trace_id
         return response
 
 
@@ -61,6 +84,7 @@ def create_app() -> FastAPI:
     app.include_router(knowledge_bases_router)
     app.include_router(memberships_router)
     app.include_router(documents_router)
+    app.include_router(execution_router)
     return app
 
 

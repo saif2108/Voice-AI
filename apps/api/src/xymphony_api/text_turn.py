@@ -7,7 +7,7 @@ import logging
 from collections.abc import Callable
 from functools import lru_cache
 from typing import cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy.orm import Session as SqlSession
 
@@ -16,6 +16,7 @@ from xymphony_api.db import get_session_factory
 from xymphony_api.errors import AppError, NotFoundError
 from xymphony_api.mapping import session_to_contract, version_to_contract
 from xymphony_api.models import AgentVersionRow, WorkflowVersionRow
+from xymphony_api.observability import PostgresOperationRecorder
 from xymphony_api.persistence.postgres import PostgresConversationRepository
 from xymphony_api.repositories import (
     AgentVersionRepository,
@@ -144,6 +145,8 @@ async def run_text_turn(
     project_id: UUID,
     session_id: UUID,
     content: str,
+    trace_id: str | None = None,
+    request_id: str | None = None,
 ) -> str:
     session_repo = SessionRepository(sql)
     session_row = session_repo.get(session_id, project_id=project_id)
@@ -237,6 +240,9 @@ async def run_text_turn(
         agent_id=session_row.agent_id,
         agent_version_id=session_row.agent_version_id,
         config_hash=session_row.config_hash,
+        deployment_id=session_row.deployment_id,
+        trace_id=trace_id or uuid4().hex,
+        request_id=request_id,
         channel=session_to_contract(session_row).channel,
         session_status=SessionStatus.ACTIVE,
     )
@@ -251,6 +257,7 @@ async def run_text_turn(
         workflow_graph=workflow_graph,
         workflow_version_id=session_row.workflow_version_id,
         workflow_run_store=workflow_store,
+        operation_recorder=PostgresOperationRecorder(get_session_factory(get_settings())),
     )
     await runtime.start()
     try:

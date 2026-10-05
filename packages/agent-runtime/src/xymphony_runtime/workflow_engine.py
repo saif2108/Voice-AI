@@ -21,6 +21,8 @@ from xymphony_contracts.workflow import (
     WorkflowRunStatus,
     validate_workflow_graph,
 )
+from xymphony_runtime.context import RuntimeContext
+from xymphony_runtime.observability import OperationRecorder, observe
 
 logger = logging.getLogger(__name__)
 _VARIABLE = re.compile(r"\$\{([a-zA-Z0-9_-]+)\}")
@@ -53,6 +55,8 @@ class WorkflowEngine:
         llm: Callable[[str], Awaitable[str]],
         rag: Callable[[str, int], Awaitable[str]],
         tool: Callable[[str, dict[str, JsonValue]], Awaitable[JsonValue]],
+        operation_context: RuntimeContext | None = None,
+        operation_recorder: OperationRecorder | None = None,
     ) -> None:
         errors = validate_workflow_graph(graph)
         if errors:
@@ -66,6 +70,8 @@ class WorkflowEngine:
         self._llm = llm
         self._rag = rag
         self._tool = tool
+        self._operation_context = operation_context
+        self._operation_recorder = operation_recorder
         self._nodes = {node.id: node for node in graph.nodes}
         self._edges: dict[str, list[WorkflowEdge]] = {node.id: [] for node in graph.nodes}
         for edge in graph.edges:
@@ -112,6 +118,10 @@ class WorkflowEngine:
                 }
             )
         self._store.save(run)
+        previous_run_id = None
+        if self._operation_context is not None:
+            previous_run_id = self._operation_context.workflow_run_id
+            self._operation_context.workflow_run_id = run.id
         logger.info(
             "workflow_started",
             extra={"session_id": str(self._session_id), "workflow_run_id": str(run.id)},
@@ -123,7 +133,7 @@ class WorkflowEngine:
                     "workflow_node_started",
                     extra={"workflow_run_id": str(run.id), "node_id": node.id},
                 )
-                output = await self._execute_node(node, run.variables)
+                output = await self._execute_node_traced(node, run.variables)
                 variables = dict(run.variables)
                 outputs = dict(run.outputs)
                 if output is not None:
@@ -194,6 +204,26 @@ class WorkflowEngine:
                 extra={"workflow_run_id": str(run.id), "node_id": run.current_node_id},
             )
             raise
+        finally:
+            if self._operation_context is not None:
+                self._operation_context.workflow_run_id = previous_run_id
+
+    async def _execute_node_traced(
+        self, node: WorkflowNode, variables: dict[str, JsonValue]
+    ) -> JsonValue | None:
+        context = self._operation_context
+        if context is None:
+            return await self._execute_node(node, variables)
+        previous_node_id = context.workflow_node_id
+        context.workflow_node_id = node.id
+        try:
+            with observe(
+                context, "workflow.node", recorder=self._operation_recorder,
+                attributes={"node_type": node.type.value},
+            ):
+                return await self._execute_node(node, variables)
+        finally:
+            context.workflow_node_id = previous_node_id
 
     async def _execute_node(
         self, node: WorkflowNode, variables: dict[str, JsonValue]
