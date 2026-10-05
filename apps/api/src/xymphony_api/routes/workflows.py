@@ -81,6 +81,13 @@ def update_workflow(
     )
 
 
+@router.delete("/{workflow_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_workflow(
+    project_id: UUID, workflow_id: UUID, sql: SqlSession = Depends(get_db_session)
+) -> None:
+    WorkflowService(sql).delete(project_id, workflow_id)
+
+
 @router.post(
     "/{workflow_id}/versions",
     response_model=WorkflowVersion,

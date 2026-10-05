@@ -91,12 +91,19 @@ tools or knowledge bases are unavailable to the published agent version.
 
 The Workflows page provides a React Flow canvas for all seven executable node
 types, node configuration, drag or form-based edge creation, draft saving,
-server validation, and publication. Published versions are read-only; a new
+server validation, publication, and deletion of unused workflows. A workflow
+with a session pinned to any version cannot be deleted. Published versions
+are read-only; a new
 draft clones the latest version. The session inspection page displays persisted
 node progress and run errors. Browser validation exercised a Start → LLM → End
 workflow with a Groq agent, persisted a completed run, paused and resumed the
 same session after refresh, and rejected a cross-project session URL. Real
 LiveKit reconnection testing is deferred.
+
+Template variables use the runtime syntax `${input}` and `${last}`. The
+editor's LLM, RAG, and Transform defaults use that syntax. An earlier browser
+draft used `{input}` and sent that literal text to Groq; a corrected published
+version answered the live arithmetic question and its completed run persisted.
 
 ## Migration coordination
 

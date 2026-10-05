@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from xymphony_api.errors import ConflictError, NotFoundError
-from xymphony_api.models import ProjectRow, WorkflowRow, WorkflowVersionRow
+from xymphony_api.models import ProjectRow, SessionRow, WorkflowRow, WorkflowVersionRow
 from xymphony_api.repositories import TenantRepository
 from xymphony_contracts.workflow import (
     Workflow,
@@ -158,6 +158,21 @@ class WorkflowService:
         row.updated_at = datetime.now(UTC)
         self._sql.flush()
         return workflow_contract(row)
+
+    def delete(self, project_id: UUID, workflow_id: UUID) -> None:
+        row = self._workflow(project_id, workflow_id)
+        bound_session = self._sql.scalar(
+            select(SessionRow.id)
+            .join(WorkflowVersionRow, SessionRow.workflow_version_id == WorkflowVersionRow.id)
+            .where(WorkflowVersionRow.workflow_id == workflow_id)
+            .limit(1)
+        )
+        if bound_session is not None:
+            raise ConflictError(
+                "workflow_in_use", "A session uses this workflow; it cannot be deleted"
+            )
+        self._sql.delete(row)
+        self._sql.flush()
 
     def create_draft(self, project_id: UUID, workflow_id: UUID) -> WorkflowVersion:
         workflow = self._workflow(project_id, workflow_id)

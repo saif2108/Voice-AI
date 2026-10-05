@@ -46,6 +46,33 @@ def _graph() -> dict[str, object]:
     }
 
 
+def test_delete_unused_workflow_but_preserve_session_bound_version(
+    client: TestClient, project_id: str
+) -> None:
+    root = f"/v1/projects/{project_id}/workflows"
+    unused = client.post(root, json={"name": "Unused workflow"}).json()
+    assert client.post(f"{root}/{unused['id']}/versions").status_code == 201
+    assert client.delete(f"{root}/{unused['id']}").status_code == 204
+    assert client.get(f"{root}/{unused['id']}").status_code == 404
+
+    agent_id, version_id = _published_agent(client, project_id)
+    bound = client.post(root, json={"name": "Bound workflow"}).json()
+    draft = client.post(f"{root}/{bound['id']}/versions").json()
+    path = f"{root}/{bound['id']}/versions/{draft['id']}"
+    assert client.put(path, json=_graph()).status_code == 200
+    assert client.post(f"{path}/publish").status_code == 200
+    session = client.post(
+        f"/v1/projects/{project_id}/sessions",
+        json={"agent_id": agent_id, "agent_version_id": version_id,
+              "workflow_version_id": draft["id"]},
+    )
+    assert session.status_code == 201
+    blocked = client.delete(f"{root}/{bound['id']}")
+    assert blocked.status_code == 409
+    assert blocked.json()["code"] == "workflow_in_use"
+    assert client.get(f"{root}/{bound['id']}").status_code == 200
+
+
 def test_workflow_versioning_and_session_execution(
     client: TestClient, project_id: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -24,9 +24,9 @@ type Member = { user_id: string; role: string };
 
 const palette: NodeType[] = ["start", "llm", "rag", "tool", "condition", "transform", "end"];
 const defaults: Record<NodeType, Config> = {
-  start: {}, end: {}, llm: { prompt: "{input}" }, rag: { query: "{input}", limit: 5 },
+  start: {}, end: {}, llm: { prompt: "${input}" }, rag: { query: "${input}", limit: 5 },
   tool: { tool_name: "", arguments: {} }, condition: { variable: "input", equals: "" },
-  transform: { template: "{last}" },
+  transform: { template: "${last}" },
 };
 
 function WorkflowCanvasNode({ data, selected }: NodeProps<CanvasNode>) {
@@ -97,6 +97,7 @@ export default function WorkflowsPage() {
   const request = useCallback(async <T,>(url: string, init?: RequestInit): Promise<T> => {
     const response = await fetch(url, init);
     if (!response.ok) throw await responseError(response);
+    if (response.status === 204) return undefined as T;
     return await response.json() as T;
   }, []);
 
@@ -189,6 +190,25 @@ export default function WorkflowsPage() {
     setBusy(true);
     try { await loadWorkflow(workflow); }
     catch (caught) { setError(caught instanceof Error ? caught.message : "Unable to load workflow."); }
+    finally { setBusy(false); }
+  }
+
+  async function deleteWorkflow() {
+    if (!canEdit || !selectedWorkflow || !window.confirm(
+      `Delete ${selectedWorkflow.name} and all its versions? Workflows used by sessions cannot be deleted.`
+    )) return;
+    setBusy(true); setError(""); setNotice("");
+    try {
+      await request<void>(`${base}/${selectedWorkflow.id}`, { method: "DELETE" });
+      const remaining = workflows.filter((item) => item.id !== selectedWorkflow.id);
+      setWorkflows(remaining);
+      if (remaining[0]) await loadWorkflow(remaining[0]);
+      else {
+        setWorkflowId(""); setVersionId(""); setVersions([]); setNodes([]); setEdges([]);
+        setSelectedNodeId(""); setDirty(false);
+      }
+      setNotice("Workflow deleted.");
+    } catch (caught) { setError(caught instanceof Error ? caught.message : "Unable to delete workflow."); }
     finally { setBusy(false); }
   }
 
@@ -358,6 +378,11 @@ export default function WorkflowsPage() {
                   className={`w-full rounded px-3 py-2 text-left text-sm ${workflow.id === workflowId ? "bg-neutral-900 text-white" : "hover:bg-neutral-100"}`}>
                   {workflow.name}</button>
               ))}</div>
+              {canEdit && selectedWorkflow && <button type="button" disabled={busy}
+                onClick={() => void deleteWorkflow()}
+                className="flex items-center gap-1 text-xs text-red-700 underline disabled:opacity-50">
+                <Trash2 size={13} /> Delete selected workflow
+              </button>}
               {canEdit && <form onSubmit={(event) => void createWorkflow(event)} className="space-y-2 border-t pt-4">
                 <label className="block text-xs font-medium" htmlFor="new-workflow-name">New workflow</label>
                 <input id="new-workflow-name" required maxLength={200} value={newName} onChange={(event) => setNewName(event.target.value)}
@@ -453,6 +478,7 @@ export default function WorkflowsPage() {
               {!selectedNode && <p className="text-sm text-neutral-500">Select a node on the canvas to configure it.</p>}
               {selectedNode && <>
                 <p className="break-all text-xs text-neutral-500">{selectedNode.id}</p>
+                {selectedNode.data.nodeType !== "start" && <p className="text-xs text-neutral-500">Use {"${input}"} for the current message or {"${last}"} for the previous node result.</p>}
                 {selectedNode.data.nodeType === "llm" && <label className="block text-xs">Prompt template<textarea disabled={!editable} value={String(selectedNode.data.config.prompt ?? "")} onChange={(event) => setConfig("prompt", event.target.value)} className="mt-1 min-h-28 w-full rounded border p-2 text-sm" /></label>}
                 {selectedNode.data.nodeType === "rag" && <>
                   <label className="block text-xs">Query template<textarea disabled={!editable} value={String(selectedNode.data.config.query ?? "")} onChange={(event) => setConfig("query", event.target.value)} className="mt-1 min-h-20 w-full rounded border p-2 text-sm" /></label>
