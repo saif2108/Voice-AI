@@ -76,8 +76,9 @@ runtime path; TTS receives the final answer.
 From the repository root, run `uv run pytest tests/unit tests/integration -q`,
 `uv run ruff check ...` for touched Python paths, and `uv run mypy`. Integration
 tests use the configured isolated PostgreSQL test database and apply Alembic
-migrations before execution. The browser session resume journey still requires
-manual validation against running services.
+migrations before execution. The browser text-session resume journey was
+validated against the local dashboard and API; realtime voice resume remains
+deferred for manual validation.
 
 ## Dashboard integration
 
@@ -88,11 +89,14 @@ in the Playground and shows its pinned versions and timestamps. A new session
 can select a published workflow version. The backend rejects a workflow whose
 tools or knowledge bases are unavailable to the published agent version.
 
-A visual workflow definition editor is not implemented in the dashboard yet.
-Workflow definitions, drafts, validation, and publication are available
-through the project-scoped API. The session inspection page displays persisted
-node progress and run errors. Manual browser validation of the integrated
-session UX remains pending; real LiveKit reconnection testing is deferred.
+The Workflows page provides a React Flow canvas for all seven executable node
+types, node configuration, drag or form-based edge creation, draft saving,
+server validation, and publication. Published versions are read-only; a new
+draft clones the latest version. The session inspection page displays persisted
+node progress and run errors. Browser validation exercised a Start → LLM → End
+workflow with a Groq agent, persisted a completed run, paused and resumed the
+same session after refresh, and rejected a cross-project session URL. Real
+LiveKit reconnection testing is deferred.
 
 ## Migration coordination
 
@@ -104,7 +108,10 @@ the same association columns, primary key, and foreign keys as the current
 SQLAlchemy model, with no autogenerate difference for that table or
 `tool_definitions`. No authoritative 0009 contents or additional tool schema
 change could be established. Therefore `0010_session_workflows` follows the
-last actual revision, `0008_auth_rbac`; no placeholder 0009 is added. Other
+last actual revision, `0008_auth_rbac`; no placeholder 0009 is added. Fresh,
+0008-to-head, and 0008 → head → 0008 → head upgrades passed on disposable
+pgvector databases. The shared development database was upgraded from 0008 to
+0010 with its existing sessions retained. Other
 pre-existing model/migration drift reported by Alembic autogenerate is outside
 the missing tool-association revision and must be evaluated separately before
 using autogenerate for future migrations.

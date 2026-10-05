@@ -3,6 +3,20 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 
+def test_dashboard_local_origin_can_call_api(client: TestClient) -> None:
+    for origin in ("http://localhost:3001", "http://127.0.0.1:3001"):
+        response = client.options(
+            "/v1/auth/register",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        assert response.status_code == 200
+        assert response.headers["access-control-allow-origin"] == origin
+
+
 def test_register_and_login_create_owner(client: TestClient) -> None:
     email = f"new-{uuid4().hex}@example.test"
     body = {

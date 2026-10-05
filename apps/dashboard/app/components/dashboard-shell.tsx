@@ -7,6 +7,7 @@ import {
   Code2,
   LayoutDashboard,
   MessageSquare,
+  GitBranch,
   Plus,
   Settings,
   Sparkles,
@@ -19,6 +20,7 @@ const navigation = [
   { label: "Overview", href: "/", icon: LayoutDashboard },
   { label: "Agents", href: "/agents", icon: Sparkles },
   { label: "Sessions", href: "/sessions", icon: MessageSquare },
+  { label: "Workflows", href: "/workflows", icon: GitBranch },
 ];
 
 type DashboardShellProps = {
