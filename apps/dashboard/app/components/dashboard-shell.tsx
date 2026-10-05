@@ -11,14 +11,14 @@ import {
   Settings,
   Sparkles,
   Users,
+  LogOut,
 } from "lucide-react";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 
 const navigation = [
   { label: "Overview", href: "/", icon: LayoutDashboard },
   { label: "Agents", href: "/agents", icon: Sparkles },
   { label: "Sessions", href: "/sessions", icon: MessageSquare },
-  { label: "Analytics", href: "/analytics", icon: Activity },
 ];
 
 type DashboardShellProps = {
@@ -33,6 +33,7 @@ export default function DashboardShell({
   showCreateAgent = true,
 }: DashboardShellProps) {
   const pathname = usePathname();
+  const router = useRouter();
 
   const currentPage =
     breadcrumb ??
@@ -53,7 +54,7 @@ export default function DashboardShell({
           </div>
 
           <div className="px-3 py-4">
-            <button className="flex w-full items-center gap-3 rounded-md px-2.5 py-2 text-left transition-colors hover:bg-neutral-50">
+            <div className="flex w-full items-center gap-3 rounded-md px-2.5 py-2 text-left" title="Workspace switching is not available yet">
               <div className="flex h-7 w-7 items-center justify-center rounded-md border border-neutral-200 text-[11px] font-semibold">
                 X
               </div>
@@ -66,6 +67,21 @@ export default function DashboardShell({
                   Development
                 </p>
               </div>
+            </div>
+          </div>
+
+          <div className="px-3 pb-3">
+            <button
+              type="button"
+              onClick={() => {
+                localStorage.removeItem("xymphony_access_token");
+                localStorage.removeItem("xymphony_project_id");
+                localStorage.removeItem("xymphony_user_id");
+                router.replace("/login");
+              }}
+              className="flex h-8 w-full items-center gap-2 rounded px-2.5 text-left text-xs text-neutral-600 hover:bg-neutral-100"
+            >
+              <LogOut className="h-3.5 w-3.5" /> Sign out
             </button>
           </div>
 
@@ -98,6 +114,9 @@ export default function DashboardShell({
                   </Link>
                 );
               })}
+              <span title="Analytics is not available yet" className="flex h-8 items-center gap-2.5 rounded-md px-2.5 text-[12px] text-neutral-400" aria-disabled="true">
+                <Activity className="h-3.5 w-3.5" strokeWidth={1.8} /> Analytics (coming soon)
+              </span>
             </div>
 
             <p className="px-2.5 pb-2 pt-8 text-[10px] font-medium uppercase tracking-[0.12em] text-neutral-400">
@@ -105,16 +124,16 @@ export default function DashboardShell({
             </p>
 
             <div className="space-y-0.5">
-              <Link
-                href="/members"
+              <a
+                href={`${process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000"}/docs`}
                 className="flex h-8 items-center gap-2.5 rounded-md px-2.5 text-[12px] text-neutral-500 transition-colors hover:bg-neutral-50 hover:text-neutral-900"
               >
                 <Code2 className="h-3.5 w-3.5" strokeWidth={1.8} />
                 API
-              </Link>
+              </a>
 
               <Link
-                href="#"
+                href="/members"
                 className="flex h-8 items-center gap-2.5 rounded-md px-2.5 text-[12px] text-neutral-500 transition-colors hover:bg-neutral-50 hover:text-neutral-900"
               >
                 <Users className="h-3.5 w-3.5" strokeWidth={1.8} />
@@ -124,13 +143,10 @@ export default function DashboardShell({
           </nav>
 
           <div className="mt-auto border-t border-neutral-200 p-3">
-            <Link
-              href="#"
-              className="flex h-8 items-center gap-2.5 rounded-md px-2.5 text-[12px] text-neutral-500 transition-colors hover:bg-neutral-50 hover:text-neutral-900"
-            >
+            <span title="Settings is not available yet" aria-disabled="true" className="flex h-8 items-center gap-2.5 rounded-md px-2.5 text-[12px] text-neutral-400">
               <Settings className="h-3.5 w-3.5" strokeWidth={1.8} />
-              Settings
-            </Link>
+              Settings (coming soon)
+            </span>
 
             <div className="mt-2 flex items-center gap-2.5 border-t border-neutral-100 px-2.5 pt-3">
               <div className="flex h-7 w-7 items-center justify-center rounded-full border border-neutral-200 text-[10px] font-medium">

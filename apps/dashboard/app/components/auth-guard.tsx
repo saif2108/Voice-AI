@@ -2,24 +2,47 @@
 
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import { API_BASE_URL } from "../lib/api";
+
+if (typeof window !== "undefined") {
+  const originalFetch = window.fetch.bind(window);
+  window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
+    const apiUrl = new URL(API_BASE_URL);
+    if (url.origin !== apiUrl.origin || !url.pathname.startsWith("/v1/")) {
+      return originalFetch(input, init);
+    }
+    const token = localStorage.getItem("xymphony_access_token");
+    const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
+    if (init?.headers) new Headers(init.headers).forEach((value, key) => headers.set(key, value));
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+    const response = await originalFetch(input, { ...init, headers });
+    if (response.status === 401 && window.location.pathname !== "/login") {
+      window.dispatchEvent(new Event("xymphony-auth-expired"));
+    }
+    return response;
+  };
+}
 
 export default function AuthGuard({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const [ready, setReady] = useState(false);
   useEffect(() => {
-    const originalFetch = window.fetch.bind(window);
-    window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
-      const token = localStorage.getItem("xymphony_access_token");
-      const headers = new Headers(init?.headers);
-      if (token) headers.set("Authorization", `Bearer ${token}`);
-      const project = localStorage.getItem("xymphony_project_id");
-      const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      const url = project ? rawUrl.replace("00000000-0000-4000-8000-000000000002", project) : rawUrl;
-      return originalFetch(url, { ...init, headers });
+    const handleExpired = () => {
+      localStorage.removeItem("xymphony_access_token");
+      localStorage.removeItem("xymphony_user_id");
+      router.replace("/login");
     };
-    if (pathname !== "/login" && !localStorage.getItem("xymphony_access_token")) router.replace("/login");
-    else setReady(true);
+    window.addEventListener("xymphony-auth-expired", handleExpired);
+    if (pathname !== "/login" && (!localStorage.getItem("xymphony_access_token") || !localStorage.getItem("xymphony_project_id"))) {
+      router.replace("/login");
+    } else {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- Resolve browser-only authentication state on navigation.
+      setReady(true);
+    }
+    return () => window.removeEventListener("xymphony-auth-expired", handleExpired);
   }, [pathname, router]);
+
   return ready || pathname === "/login" ? children : null;
 }

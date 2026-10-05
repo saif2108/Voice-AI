@@ -1,199 +1,383 @@
 "use client";
 
-import { useState } from "react";
-import { BookOpen, Plus, FileText, Database, CheckCircle2, Trash2 } from "lucide-react";
+import { ChangeEvent, DragEvent, FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { useParams } from "next/navigation";
+import { BookOpen, Database, FileText, LoaderCircle, Plus, RefreshCw } from "lucide-react";
+import { API_BASE_URL, getProjectId, responseError } from "../../../lib/api";
 
-interface KnowledgeDoc {
-  id: string;
-  title: string;
-  type: "document" | "faq" | "snippet";
-  charCount: number;
-  updatedAt: string;
+type KnowledgeBase = { id: string; project_id: string; name: string; description: string; created_at: string };
+type Document = { id: string; name: string; created_at: string };
+type Version = { id: string; version_n: number; status: string };
+type PendingAction = "create-base" | "ingest-document" | "association" | null;
+
+const MAX_UPLOAD_SIZE = 10 * 1024 * 1024;
+const SUPPORTED_FILE_TYPES: Record<string, string[]> = {
+  pdf: ["application/pdf"],
+  docx: ["application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
+  txt: ["text/plain"],
+};
+
+function formatDate(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "Date unavailable" : date.toLocaleString();
 }
 
-const INITIAL_DOCS: KnowledgeDoc[] = [
-  {
-    id: "doc-1",
-    title: "Company Return & Refund Policy 2026.pdf",
-    type: "document",
-    charCount: 4250,
-    updatedAt: "Sep 8, 2026",
-  },
-  {
-    id: "doc-2",
-    title: "Product Warranty & Coverage Tiers",
-    type: "faq",
-    charCount: 1840,
-    updatedAt: "Sep 9, 2026",
-  },
-];
+function messageFor(error: unknown, fallback: string) {
+  return error instanceof Error ? error.message : fallback;
+}
 
 export default function KnowledgePage() {
-  const [docs, setDocs] = useState<KnowledgeDoc[]>(INITIAL_DOCS);
-  const [isAdding, setIsAdding] = useState(false);
-  const [docTitle, setDocTitle] = useState("");
-  const [docContent, setDocContent] = useState("");
-  const [error, setError] = useState("");
+  const { id: agentId } = useParams<{ id: string }>();
+  const [bases, setBases] = useState<KnowledgeBase[]>([]);
+  const [selectedBase, setSelectedBase] = useState("");
+  const [basesLoading, setBasesLoading] = useState(true);
+  const [basesLoaded, setBasesLoaded] = useState(false);
+  const [basesError, setBasesError] = useState("");
+  const [versions, setVersions] = useState<Version[]>([]);
+  const [draftVersionId, setDraftVersionId] = useState("");
+  const [versionsLoading, setVersionsLoading] = useState(true);
+  const [versionsError, setVersionsError] = useState("");
+  const [attachedBaseIds, setAttachedBaseIds] = useState<string[]>([]);
+  const [associationLoading, setAssociationLoading] = useState(false);
+  const [associationError, setAssociationError] = useState("");
+  const [documents, setDocuments] = useState<Document[]>([]);
+  const [documentsLoading, setDocumentsLoading] = useState(false);
+  const [documentsError, setDocumentsError] = useState("");
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [documentName, setDocumentName] = useState("");
+  const [content, setContent] = useState("");
+  const [pending, setPending] = useState<PendingAction>(null);
+  const [actionError, setActionError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploadError, setUploadError] = useState("");
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const documentRequestId = useRef(0);
+  const documentsBaseId = useRef("");
+  const attachmentRequestId = useRef(0);
+  const attachedVersionId = useRef("");
 
-  function handleAdd(e: React.FormEvent) {
-    e.preventDefault();
-    if (!docTitle.trim() || !docContent.trim()) {
-      setError("Document title and content are required.");
+  const loadBases = useCallback(async () => {
+    setBasesLoading(true);
+    setBasesError("");
+    try {
+      const projectId = getProjectId();
+      if (!projectId) throw new Error("Your project could not be identified. Sign in again and retry.");
+      const response = await fetch(`${API_BASE_URL}/v1/projects/${projectId}/knowledge-bases`);
+      if (!response.ok) throw await responseError(response);
+      const data = await response.json() as { items: KnowledgeBase[] };
+      if (!Array.isArray(data.items)) throw new Error("The knowledge-base response was invalid. Please retry.");
+      setBases(data.items);
+      setSelectedBase((current) => data.items.some((base) => base.id === current) ? current : data.items[0]?.id ?? "");
+      setBasesLoaded(true);
+    } catch (error) {
+      setBasesError(messageFor(error, "Unable to load knowledge bases."));
+    } finally {
+      setBasesLoading(false);
+    }
+  }, []);
+
+  const loadVersions = useCallback(async () => {
+    setVersionsLoading(true);
+    setVersionsError("");
+    try {
+      const projectId = getProjectId();
+      if (!projectId) throw new Error("Your project could not be identified. Sign in again and retry.");
+      const response = await fetch(`${API_BASE_URL}/v1/projects/${projectId}/agents/${agentId}/versions`);
+      if (!response.ok) throw await responseError(response);
+      const data = await response.json() as { items: Version[] };
+      if (!Array.isArray(data.items)) throw new Error("The agent-version response was invalid. Please retry.");
+      const drafts = data.items.filter((version) => version.status === "draft");
+      setVersions(data.items);
+      setDraftVersionId((current) => drafts.some((version) => version.id === current) ? current : drafts[0]?.id ?? "");
+    } catch (error) {
+      setVersionsError(messageFor(error, "Unable to load agent versions."));
+    } finally {
+      setVersionsLoading(false);
+    }
+  }, [agentId]);
+
+  // Initial data is loaded on entry; retry controls reuse the same request functions.
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- Load project-scoped data on entry.
+  useEffect(() => { void loadBases(); }, [loadBases]);
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- Load agent versions on entry.
+  useEffect(() => { void loadVersions(); }, [loadVersions]);
+
+  const loadDocuments = useCallback(async (knowledgeBaseId: string) => {
+    const requestId = ++documentRequestId.current;
+    setDocumentsError("");
+    if (!knowledgeBaseId) {
+      setDocuments([]);
+      documentsBaseId.current = "";
+      setDocumentsLoading(false);
       return;
     }
+    if (documentsBaseId.current !== knowledgeBaseId) {
+      setDocuments([]);
+      documentsBaseId.current = knowledgeBaseId;
+    }
+    setDocumentsLoading(true);
+    try {
+      const response = await fetch(`${API_BASE_URL}/v1/knowledge-bases/${knowledgeBaseId}/documents`);
+      if (!response.ok) throw await responseError(response);
+      const data = await response.json() as { items: Document[] };
+      if (!Array.isArray(data.items)) throw new Error("The document response was invalid. Please retry.");
+      if (requestId === documentRequestId.current) setDocuments(data.items);
+    } catch (error) {
+      if (requestId === documentRequestId.current) setDocumentsError(messageFor(error, "Unable to load documents."));
+    } finally {
+      if (requestId === documentRequestId.current) setDocumentsLoading(false);
+    }
+  }, []);
 
-    const newDoc: KnowledgeDoc = {
-      id: `doc-${Date.now()}`,
-      title: docTitle.trim(),
-      type: "document",
-      charCount: docContent.trim().length,
-      updatedAt: "Just now",
-    };
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- Reload documents when the selected knowledge base changes.
+  useEffect(() => { void loadDocuments(selectedBase); }, [loadDocuments, selectedBase]);
 
-    setDocs((prev) => [newDoc, ...prev]);
-    setIsAdding(false);
-    setDocTitle("");
-    setDocContent("");
-    setError("");
+  const loadAttachments = useCallback(async (versionId: string) => {
+    const requestId = ++attachmentRequestId.current;
+    setAssociationError("");
+    if (!versionId) {
+      setAttachedBaseIds([]);
+      attachedVersionId.current = "";
+      setAssociationLoading(false);
+      return;
+    }
+    if (attachedVersionId.current !== versionId) setAttachedBaseIds([]);
+    setAssociationLoading(true);
+    try {
+      const projectId = getProjectId();
+      if (!projectId) throw new Error("Your project could not be identified. Sign in again and retry.");
+      const response = await fetch(`${API_BASE_URL}/v1/projects/${projectId}/agents/${agentId}/versions/${versionId}/knowledge-bases`);
+      if (!response.ok) throw await responseError(response);
+      const data = await response.json() as { items: KnowledgeBase[] };
+      if (!Array.isArray(data.items)) throw new Error("The version association response was invalid. Please retry.");
+      if (requestId === attachmentRequestId.current) {
+        attachedVersionId.current = versionId;
+        setAttachedBaseIds(data.items.map((base) => base.id));
+      }
+    } catch (error) {
+      if (requestId === attachmentRequestId.current) setAssociationError(messageFor(error, "Unable to load this version’s knowledge-base associations."));
+    } finally {
+      if (requestId === attachmentRequestId.current) setAssociationLoading(false);
+    }
+  }, [agentId]);
+
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- Fetch association data when the selected draft changes.
+  useEffect(() => { void loadAttachments(draftVersionId); }, [draftVersionId, loadAttachments]);
+
+  async function createBase(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!name.trim() || pending) return;
+    setPending("create-base"); setActionError(""); setNotice("");
+    try {
+      const projectId = getProjectId();
+      if (!projectId) throw new Error("Your project could not be identified. Sign in again and retry.");
+      const response = await fetch(`${API_BASE_URL}/v1/projects/${projectId}/knowledge-bases`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name.trim(), description: description.trim() }),
+      });
+      if (!response.ok) throw await responseError(response);
+      const created = await response.json() as KnowledgeBase;
+      setBases((current) => [created, ...current.filter((base) => base.id !== created.id)]);
+      setSelectedBase(created.id);
+      setBasesLoaded(true);
+      setName(""); setDescription("");
+      setNotice(`Knowledge base “${created.name}” created.`);
+    } catch (error) {
+      setActionError(messageFor(error, "Unable to create the knowledge base."));
+    } finally { setPending(null); }
   }
 
-  function handleDelete(id: string) {
-    setDocs((prev) => prev.filter((d) => d.id !== id));
+  async function ingestDocument(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!selectedBase || !documentName.trim() || !content.trim() || pending) return;
+    const knowledgeBaseId = selectedBase;
+    setPending("ingest-document"); setActionError(""); setNotice("");
+    try {
+      const response = await fetch(`${API_BASE_URL}/v1/knowledge-bases/${knowledgeBaseId}/documents`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: documentName.trim(), content }),
+      });
+      if (!response.ok) throw await responseError(response);
+      const created = await response.json() as Document;
+      setDocuments((current) => [created, ...current.filter((document) => document.id !== created.id)]);
+      setDocumentName(""); setContent("");
+      setNotice(`“${created.name}” was added and indexed in this knowledge base.`);
+    } catch (error) {
+      setActionError(messageFor(error, "Document ingestion failed."));
+    } finally { setPending(null); }
   }
 
-  return (
-    <div className="mx-auto max-w-[1100px] px-8 py-10">
-      <div className="mb-6 flex items-center justify-between">
-        <div>
-          <p className="text-[11px] font-medium uppercase tracking-[0.12em] text-neutral-400">
-            Agent context
-          </p>
-          <h2 className="mt-2 text-[22px] font-semibold tracking-[-0.03em]">
-            Knowledge Base
-          </h2>
-          <p className="mt-1 text-[13px] text-neutral-500">
-            Add internal knowledge, company policies, or product specs to ground your agent in real-time answers.
-          </p>
-        </div>
+  function selectUploadFile(file: File | undefined) {
+    setUploadError("");
+    if (!file) return;
+    const extension = file.name.split(".").pop()?.toLowerCase() ?? "";
+    const allowedMimeTypes = SUPPORTED_FILE_TYPES[extension];
+    if (!allowedMimeTypes || (file.type && !allowedMimeTypes.includes(file.type))) {
+      setUploadFile(null);
+      setUploadError("Choose a PDF, DOCX, or TXT file.");
+      return;
+    }
+    if (file.size > MAX_UPLOAD_SIZE) {
+      setUploadFile(null);
+      setUploadError("The file is larger than 10 MB. Choose a smaller file.");
+      return;
+    }
+    if (file.size === 0) {
+      setUploadFile(null);
+      setUploadError("The selected file is empty. Choose a file with content.");
+      return;
+    }
+    setUploadFile(file);
+  }
 
-        <button
-          onClick={() => setIsAdding(!isAdding)}
-          className="flex h-9 items-center gap-1.5 rounded-lg bg-neutral-950 px-3.5 text-[12px] font-medium text-white transition-colors hover:bg-neutral-800"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          Add knowledge
-        </button>
-      </div>
+  function handleFileInput(event: ChangeEvent<HTMLInputElement>) {
+    selectUploadFile(event.target.files?.[0]);
+    // Allow selecting the same file again after removing it or correcting a validation error.
+    event.target.value = "";
+  }
 
-      {isAdding && (
-        <form
-          onSubmit={handleAdd}
-          className="mb-6 rounded-xl border border-neutral-300 bg-white p-6 shadow-sm"
-        >
-          <h3 className="text-[14px] font-semibold text-neutral-900">
-            Add Knowledge Document
-          </h3>
-          <p className="mt-1 text-[12px] text-neutral-500">
-            Content will be chunked and indexed in PostgreSQL pgvector.
-          </p>
+  function handleFileDrop(event: DragEvent<HTMLDivElement>) {
+    event.preventDefault();
+    setIsDraggingFile(false);
+    selectUploadFile(event.dataTransfer.files[0]);
+  }
 
-          {error && (
-            <div className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700">
-              {error}
-            </div>
-          )}
+  function formatFileSize(size: number) {
+    return size < 1024 * 1024 ? `${Math.max(1, Math.round(size / 1024))} KB` : `${(size / (1024 * 1024)).toFixed(1)} MB`;
+  }
 
-          <div className="mt-4">
-            <label className="mb-1.5 block text-[12px] font-medium text-neutral-700">
-              Title / Name
-            </label>
-            <input
-              type="text"
-              placeholder="e.g. Return Policy FAQ"
-              value={docTitle}
-              onChange={(e) => setDocTitle(e.target.value)}
-              className="h-10 w-full rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
-            />
-          </div>
+  async function toggleAttachment() {
+    if (!selectedBase || !draftVersionId || pending || associationLoading || versionsLoading) return;
+    const knowledgeBaseId = selectedBase;
+    const isAttached = attachedBaseIds.includes(knowledgeBaseId);
+    setPending("association"); setActionError(""); setAssociationError(""); setNotice("");
+    try {
+      const projectId = getProjectId();
+      if (!projectId) throw new Error("Your project could not be identified. Sign in again and retry.");
+      const endpoint = `${API_BASE_URL}/v1/projects/${projectId}/agents/${agentId}/versions/${draftVersionId}/knowledge-bases`;
+      const response = await fetch(`${endpoint}${isAttached ? `/${knowledgeBaseId}` : ""}`, {
+        method: isAttached ? "DELETE" : "POST",
+        ...(!isAttached && { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ knowledge_base_id: knowledgeBaseId }) }),
+      });
+      if (!response.ok) throw await responseError(response);
+      setAttachedBaseIds((current) => isAttached ? current.filter((id) => id !== knowledgeBaseId) : [...current, knowledgeBaseId]);
+      setNotice(isAttached ? "Knowledge base detached from the draft version." : "Knowledge base attached to the draft version.");
+    } catch (error) {
+      setAssociationError(messageFor(error, "Unable to update the version association."));
+    } finally { setPending(null); }
+  }
 
-          <div className="mt-4">
-            <label className="mb-1.5 block text-[12px] font-medium text-neutral-700">
-              Text Content
-            </label>
-            <textarea
-              rows={6}
-              placeholder="Paste article, guideline, or FAQ content..."
-              value={docContent}
-              onChange={(e) => setDocContent(e.target.value)}
-              className="w-full rounded-lg border border-neutral-300 bg-white p-3 text-[13px] leading-relaxed outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
-            />
-          </div>
+  const selectedKnowledgeBase = bases.find((base) => base.id === selectedBase) ?? null;
+  const drafts = versions.filter((version) => version.status === "draft");
+  const isAttached = attachedBaseIds.includes(selectedBase);
 
-          <div className="mt-4 flex items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setIsAdding(false)}
-              className="h-8 rounded-lg px-3 text-[12px] text-neutral-500 hover:bg-neutral-100"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              className="flex h-8 items-center gap-1.5 rounded-lg bg-neutral-950 px-3 text-[12px] font-medium text-white hover:bg-neutral-800"
-            >
-              Index Document
-            </button>
-          </div>
-        </form>
-      )}
+  return <section className="mx-auto max-w-[1100px] space-y-6 px-5 py-6 sm:px-8 sm:py-8">
+    <header>
+      <p className="text-[11px] font-medium uppercase tracking-[0.12em] text-neutral-400">Agent knowledge</p>
+      <h1 className="mt-1 text-2xl font-semibold tracking-tight">Knowledge bases</h1>
+      <p className="mt-2 max-w-3xl text-sm leading-6 text-neutral-500">Create project knowledge bases, ingest text documents, and attach a knowledge base to an agent draft version.</p>
+    </header>
 
-      {/* Docs List */}
-      <div className="space-y-3">
-        {docs.map((doc) => (
-          <div
-            key={doc.id}
-            className="flex items-center justify-between rounded-xl border border-neutral-200 bg-white p-5 transition-shadow hover:shadow-sm"
-          >
-            <div className="flex items-center gap-3.5">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-neutral-200 bg-neutral-50 text-neutral-600">
-                <FileText className="h-4 w-4" />
-              </div>
-              <div>
-                <span className="text-[13px] font-medium text-neutral-900">
-                  {doc.title}
-                </span>
-                <p className="mt-0.5 text-[11px] text-neutral-400">
-                  {doc.charCount.toLocaleString()} chars · Updated {doc.updatedAt}
-                </p>
-              </div>
-            </div>
+    {(actionError || notice) && <div className="space-y-2">
+      {actionError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">{actionError}</p>}
+      {notice && <p role="status" className="rounded-lg border border-neutral-200 bg-white px-4 py-3 text-sm text-neutral-700">{notice}</p>}
+    </div>}
 
-            <div className="flex items-center gap-3">
-              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600">
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                Indexed
-              </span>
-              <button
-                type="button"
-                onClick={() => handleDelete(doc.id)}
-                className="flex h-8 w-8 items-center justify-center rounded-lg text-neutral-400 hover:bg-neutral-50 hover:text-red-600 transition-colors"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
-        ))}
-      </div>
+    <div className="grid gap-5 lg:grid-cols-2">
+      <form onSubmit={createBase} className="min-w-0 space-y-4 rounded-xl border border-neutral-200 bg-white p-5 sm:p-6">
+        <div className="flex items-start gap-3"><Database className="mt-0.5 h-5 w-5 shrink-0 text-neutral-600" /><div><h2 className="text-sm font-semibold">Create a knowledge base</h2><p className="mt-1 text-xs leading-5 text-neutral-500">Knowledge bases are scoped to the current project.</p></div></div>
+        <label className="block text-xs font-medium text-neutral-700">Name<input required value={name} onChange={(event) => setName(event.target.value)} disabled={pending !== null} className="mt-1.5 h-10 w-full rounded-md border border-neutral-300 px-3 text-sm font-normal disabled:bg-neutral-50" /></label>
+        <label className="block text-xs font-medium text-neutral-700">Description <span className="font-normal text-neutral-400">Optional</span><textarea value={description} onChange={(event) => setDescription(event.target.value)} rows={3} disabled={pending !== null} className="mt-1.5 w-full resize-y rounded-md border border-neutral-300 px-3 py-2 text-sm font-normal disabled:bg-neutral-50" /></label>
+        <button type="submit" disabled={!name.trim() || pending !== null} className="inline-flex h-9 items-center gap-2 rounded-md bg-neutral-950 px-3 text-sm font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50">{pending === "create-base" ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}{pending === "create-base" ? "Creating…" : "Create knowledge base"}</button>
+      </form>
 
-      <div className="mt-8 rounded-xl border border-neutral-200 bg-neutral-50/60 p-5">
-        <div className="flex items-center gap-2 text-[12px] font-semibold text-neutral-800">
-          <Database className="h-4 w-4 text-neutral-600" />
-          pgvector Semantic Retrieval
-        </div>
-        <p className="mt-1 text-[12px] text-neutral-500 leading-relaxed">
-          Knowledge chunks are stored and queried using cosine similarity in PostgreSQL pgvector. Relevant excerpts are injected into the agent&apos;s turn context window dynamically.
-        </p>
-      </div>
+      <section className="min-w-0 rounded-xl border border-neutral-200 bg-white p-5 sm:p-6" aria-labelledby="bases-title">
+        <div className="flex items-start justify-between gap-3"><div><h2 id="bases-title" className="text-sm font-semibold">Project knowledge bases</h2><p className="mt-1 text-xs text-neutral-500">Select one to inspect its documents and draft-version association.</p></div><button type="button" aria-label="Refresh knowledge bases" title="Refresh" onClick={() => void loadBases()} disabled={basesLoading} className="rounded-md border border-neutral-200 p-2 text-neutral-600 hover:bg-neutral-50 disabled:opacity-50"><RefreshCw className={`h-4 w-4 ${basesLoading ? "animate-spin" : ""}`} /></button></div>
+        {basesLoading && bases.length === 0 && <p role="status" className="mt-5 text-sm text-neutral-500"><LoaderCircle className="mr-2 inline h-4 w-4 animate-spin" />Loading knowledge bases…</p>}
+        {basesError && <div className="mt-4 rounded-md border border-red-200 bg-red-50 p-3"><p role="alert" className="text-sm text-red-800">{basesError}</p><button type="button" disabled={basesLoading} onClick={() => void loadBases()} className="mt-2 rounded border border-red-300 px-2.5 py-1.5 text-xs text-red-900 hover:bg-red-100 disabled:opacity-50">Retry</button></div>}
+        {!basesLoading && !basesError && bases.length === 0 && <p className="mt-5 rounded-md bg-neutral-50 p-4 text-sm text-neutral-600">No knowledge bases yet. Create one to add and index documents.</p>}
+        {bases.length > 0 && <ul className="mt-4 max-h-64 space-y-2 overflow-y-auto" aria-label="Knowledge bases">
+          {bases.map((base) => <li key={base.id}><button type="button" disabled={pending !== null} aria-pressed={selectedBase === base.id} onClick={() => { setSelectedBase(base.id); setNotice(""); setDocumentsError(""); }} className={`w-full rounded-lg border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${selectedBase === base.id ? "border-neutral-800 bg-neutral-50" : "border-neutral-200 hover:bg-neutral-50"}`}><span className="block truncate text-sm font-medium text-neutral-900">{base.name}</span><span className="mt-1 block line-clamp-2 text-xs text-neutral-500">{base.description || "No description"}</span></button></li>)}
+        </ul>}
+        {basesLoaded && bases.length > 0 && <p className="mt-3 text-[11px] text-neutral-400">{bases.length} {bases.length === 1 ? "knowledge base" : "knowledge bases"}</p>}
+      </section>
     </div>
-  );
+
+    <section className="grid min-w-0 gap-5 xl:grid-cols-[minmax(0,1.15fr)_minmax(300px,0.85fr)]">
+      <div className="min-w-0 rounded-xl border border-neutral-200 bg-white p-5 sm:p-6">
+        <div className="flex items-start gap-3"><FileText className="mt-0.5 h-5 w-5 shrink-0 text-neutral-600" /><div><h2 className="text-sm font-semibold">Documents</h2><p className="mt-1 text-xs leading-5 text-neutral-500">Add text content to the selected knowledge base. The API indexes it during creation.</p></div></div>
+        {selectedKnowledgeBase ? <>
+          <p className="mt-4 truncate rounded-md bg-neutral-50 px-3 py-2 text-xs text-neutral-600">Selected: <span className="font-medium text-neutral-900">{selectedKnowledgeBase.name}</span></p>
+          <form onSubmit={ingestDocument} className="mt-4 space-y-3">
+            <label className="block text-xs font-medium text-neutral-700">Document name<input required value={documentName} onChange={(event) => setDocumentName(event.target.value)} disabled={pending !== null || documentsLoading} className="mt-1.5 h-10 w-full rounded-md border border-neutral-300 px-3 text-sm font-normal disabled:bg-neutral-50" /></label>
+            <label className="block text-xs font-medium text-neutral-700">Text content<textarea required value={content} onChange={(event) => setContent(event.target.value)} rows={7} disabled={pending !== null || documentsLoading} placeholder="Paste the text you want the agent to retrieve…" className="mt-1.5 min-h-36 w-full resize-y rounded-md border border-neutral-300 px-3 py-2 text-sm font-normal leading-6 disabled:bg-neutral-50" /></label>
+            <p className="text-[11px] leading-5 text-neutral-400">This API accepts pasted text, not file uploads. Ingestion status is not separately exposed.</p>
+            <button type="submit" disabled={!documentName.trim() || !content.trim() || pending !== null || documentsLoading} className="inline-flex h-9 items-center gap-2 rounded-md bg-neutral-950 px-3 text-sm font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50">{pending === "ingest-document" ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}{pending === "ingest-document" ? "Indexing…" : "Add and index text"}</button>
+          </form>
+          <div className="mt-5 border-t border-neutral-100 pt-5">
+            <h3 className="text-sm font-semibold">Upload Document</h3>
+            <p className="mt-1 text-xs leading-5 text-neutral-500">Choose a PDF, DOCX, or TXT file (up to 10 MB). File upload is not connected to the document API yet.</p>
+            <div
+              onDragEnter={(event) => { event.preventDefault(); setIsDraggingFile(true); }}
+              onDragOver={(event) => { event.preventDefault(); setIsDraggingFile(true); }}
+              onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setIsDraggingFile(false); }}
+              onDrop={handleFileDrop}
+              className={`mt-3 rounded-lg border border-dashed p-4 transition-colors sm:p-5 ${isDraggingFile ? "border-neutral-900 bg-neutral-100" : "border-neutral-300 bg-neutral-50"}`}
+            >
+              <input ref={fileInput} id="document-file-input" type="file" accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain" onChange={handleFileInput} className="sr-only" aria-label="Choose a PDF, DOCX, or TXT document" />
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0">
+                  {uploadFile ? <>
+                    <p className="break-all text-sm font-medium text-neutral-900">{uploadFile.name}</p>
+                    <p className="mt-1 text-xs text-neutral-500">{uploadFile.type || `${uploadFile.name.split(".").pop()?.toUpperCase()} file`} · {formatFileSize(uploadFile.size)}</p>
+                  </> : <>
+                    <p className="text-sm font-medium text-neutral-800">Drag a file here</p>
+                    <p className="mt-1 text-xs text-neutral-500">PDF, DOCX, or TXT · Maximum 10 MB</p>
+                  </>}
+                </div>
+                <div className="flex shrink-0 flex-wrap gap-2">
+                  <label htmlFor="document-file-input" className="inline-flex h-9 cursor-pointer items-center rounded-md border border-neutral-300 bg-white px-3 text-sm font-medium text-neutral-800 hover:bg-neutral-50">Browse files</label>
+                  {uploadFile && <button type="button" onClick={() => { setUploadFile(null); setUploadError(""); }} className="h-9 rounded-md border border-neutral-300 px-3 text-sm text-neutral-700 hover:bg-white">Remove</button>}
+                </div>
+              </div>
+            </div>
+            {uploadError && <p role="alert" className="mt-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">{uploadError}</p>}
+            <div className="mt-3 rounded-md border border-amber-200 bg-amber-50 p-3">
+              <p role="status" className="text-sm font-medium text-amber-900">File upload isn’t available yet.</p>
+              <p className="mt-1 text-xs leading-5 text-amber-900">The document upload interface is ready, but this backend does not currently expose a file-upload endpoint. Your selected file has not been sent. Use the pasted-text form above to add a document.</p>
+            </div>
+            <button type="button" disabled className="mt-3 h-9 cursor-not-allowed rounded-md bg-neutral-200 px-3 text-sm font-medium text-neutral-500" title="Waiting for backend file-upload support">Upload unavailable</button>
+          </div>
+          <div className="mt-7 border-t border-neutral-100 pt-5">
+            <div className="flex flex-wrap items-center justify-between gap-3"><h3 className="text-sm font-semibold">Stored documents</h3><button type="button" onClick={() => void loadDocuments(selectedBase)} disabled={documentsLoading || pending !== null} className="rounded-md border border-neutral-200 px-2.5 py-1.5 text-xs text-neutral-700 hover:bg-neutral-50 disabled:opacity-50">{documentsLoading ? "Loading…" : "Refresh"}</button></div>
+            {documentsLoading && <p role="status" className="mt-3 text-sm text-neutral-500"><LoaderCircle className="mr-2 inline h-4 w-4 animate-spin" />Loading documents…</p>}
+            {documentsError && <div className="mt-3 rounded-md border border-red-200 bg-red-50 p-3"><p role="alert" className="text-sm text-red-800">{documentsError}</p><button type="button" disabled={documentsLoading} onClick={() => void loadDocuments(selectedBase)} className="mt-2 rounded border border-red-300 px-2.5 py-1.5 text-xs text-red-900 hover:bg-red-100 disabled:opacity-50">Retry</button></div>}
+            {!documentsLoading && !documentsError && documents.length === 0 && <p className="mt-3 rounded-md bg-neutral-50 p-4 text-sm text-neutral-600">No documents in this knowledge base yet. Add text above to begin.</p>}
+            {documents.length > 0 && <ul className="mt-3 max-h-80 divide-y divide-neutral-100 overflow-y-auto rounded-md border border-neutral-100" aria-label="Stored documents">{documents.map((document) => <li key={document.id} className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-3"><span className="flex min-w-0 items-center gap-2 text-sm font-medium text-neutral-800"><FileText className="h-4 w-4 shrink-0 text-neutral-400" /><span className="break-all">{document.name}</span></span><time dateTime={document.created_at} className="text-xs text-neutral-400">{formatDate(document.created_at)}</time></li>)}</ul>}
+          </div>
+        </> : <p className="mt-4 rounded-md bg-neutral-50 p-4 text-sm text-neutral-600">Create and select a knowledge base before adding documents.</p>}
+      </div>
+
+      <aside className="min-w-0 rounded-xl border border-neutral-200 bg-white p-5 sm:p-6">
+        <div className="flex items-start gap-3"><BookOpen className="mt-0.5 h-5 w-5 shrink-0 text-neutral-600" /><div><h2 className="text-sm font-semibold">Draft version association</h2><p className="mt-1 text-xs leading-5 text-neutral-500">Attach a project knowledge base to this agent’s editable draft.</p></div></div>
+        {versionsLoading && versions.length === 0 && <p role="status" className="mt-4 text-sm text-neutral-500"><LoaderCircle className="mr-2 inline h-4 w-4 animate-spin" />Loading draft versions…</p>}
+        {versionsError && <div className="mt-4 rounded-md border border-red-200 bg-red-50 p-3"><p role="alert" className="text-sm text-red-800">{versionsError}</p><button type="button" disabled={versionsLoading} onClick={() => void loadVersions()} className="mt-2 rounded border border-red-300 px-2.5 py-1.5 text-xs text-red-900 hover:bg-red-100 disabled:opacity-50">Retry</button></div>}
+        {!versionsLoading && !versionsError && drafts.length === 0 && <div className="mt-4 rounded-md bg-neutral-50 p-4 text-sm text-neutral-600">There is no draft version to attach to yet. <Link href={`/agents/${agentId}/versions`} className="font-medium text-neutral-900 underline underline-offset-2">Open Versions</Link> to create one.</div>}
+        {drafts.length > 0 && <>
+          <label className="mt-4 block text-xs font-medium text-neutral-700">Draft version<select value={draftVersionId} onChange={(event) => { setDraftVersionId(event.target.value); setAssociationError(""); }} disabled={versionsLoading || pending !== null} className="mt-1.5 h-10 w-full rounded-md border border-neutral-300 bg-white px-3 text-sm font-normal disabled:bg-neutral-50">{drafts.map((version) => <option key={version.id} value={version.id}>Version {version.version_n}</option>)}</select></label>
+          {selectedKnowledgeBase ? <>
+            <p className="mt-3 text-xs text-neutral-600">Selected knowledge base: <span className="font-medium text-neutral-900">{selectedKnowledgeBase.name}</span></p>
+            {associationLoading && <p role="status" className="mt-3 text-xs text-neutral-500">Loading association…</p>}
+            {associationError && <div className="mt-3 rounded-md border border-red-200 bg-red-50 p-3"><p role="alert" className="text-sm text-red-800">{associationError}</p><button type="button" disabled={associationLoading} onClick={() => void loadAttachments(draftVersionId)} className="mt-2 rounded border border-red-300 px-2.5 py-1.5 text-xs text-red-900 hover:bg-red-100 disabled:opacity-50">Retry association list</button></div>}
+            {!associationError && <p className="mt-3 text-xs text-neutral-600">{associationLoading ? "Checking this draft…" : isAttached ? "Attached to this draft version." : "Not attached to this draft version."}</p>}
+            <button type="button" onClick={() => void toggleAttachment()} disabled={!selectedBase || !draftVersionId || pending !== null || associationLoading || versionsLoading || Boolean(associationError)} className="mt-4 inline-flex h-9 items-center gap-2 rounded-md border border-neutral-300 px-3 text-sm font-medium text-neutral-800 hover:bg-neutral-50 disabled:cursor-not-allowed disabled:opacity-50">{pending === "association" && <LoaderCircle className="h-4 w-4 animate-spin" />}{pending === "association" ? "Saving…" : isAttached ? "Detach knowledge base" : "Attach knowledge base"}</button>
+          </> : <p className="mt-3 text-sm text-neutral-500">Select a knowledge base to manage its association.</p>}
+        </>}
+      </aside>
+    </section>
+  </section>;
 }
