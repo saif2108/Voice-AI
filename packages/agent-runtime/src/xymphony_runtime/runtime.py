@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
@@ -26,6 +27,7 @@ from xymphony_contracts.session import Message
 from xymphony_contracts.stt import STTAudioFrame, STTProvider, STTRequest
 from xymphony_contracts.tools import ToolErrorCode, ToolResult
 from xymphony_contracts.tts import TTSProvider, TTSRequest
+from xymphony_contracts.workflow import WorkflowGraph, WorkflowNodeType
 from xymphony_runtime.cancellation import EventCancellationToken
 from xymphony_runtime.context import RuntimeContext
 from xymphony_runtime.conversation import build_text_message
@@ -69,6 +71,11 @@ from xymphony_runtime.stt_config import STTRuntimeConfig
 from xymphony_runtime.summarization import ConversationSummarizer
 from xymphony_runtime.tts_config import TTSRuntimeConfig
 from xymphony_runtime.turn import RuntimeTurn
+from xymphony_runtime.workflow_engine import (
+    WorkflowEngine,
+    WorkflowExecutionError,
+    WorkflowRunStore,
+)
 from xymphony_tools import ToolExecutor, ToolRegistry
 from xymphony_tools.domain import ToolExecutionContext
 
@@ -100,6 +107,9 @@ class AgentRuntime:
         rag_config: RAGRuntimeConfig | None = None,
         memory_store: MemoryStore | None = None,
         memory_config: MemoryRuntimeConfig | None = None,
+        workflow_graph: WorkflowGraph | None = None,
+        workflow_version_id: UUID | None = None,
+        workflow_run_store: WorkflowRunStore | None = None,
     ) -> None:
         self._context = context
         self._output_sink = output_sink
@@ -116,6 +126,13 @@ class AgentRuntime:
         self._rag_config = rag_config or RAGRuntimeConfig()
         self._memory_store = memory_store
         self._memory_config = memory_config or MemoryRuntimeConfig()
+        if (workflow_graph is None) != (workflow_version_id is None) or (
+            (workflow_graph is None) != (workflow_run_store is None)
+        ):
+            raise ValueError("workflow graph, version ID and run store must be provided together")
+        self._workflow_graph = workflow_graph
+        self._workflow_version_id = workflow_version_id
+        self._workflow_run_store = workflow_run_store
         self._llm_provider = llm_provider
         self._llm_config = llm_config
         self._stt_provider = stt_provider
@@ -199,19 +216,23 @@ class AgentRuntime:
         self.admit_event(session_started_event(self._context))
         logger.info("runtime_started", extra={"session_id": str(self._context.session_id)})
 
-    async def stop(self, *, reason: str = "worker_draining") -> None:
+    async def stop(self, *, reason: str = "user_stop") -> None:
         if not self._running:
             return
         self._context.request_shutdown()
         await self._cancel_active_turn()
         await self._cancel_active_tasks()
         self.admit_event(session_ended_event(self._context, reason=reason))
-        self._context.session_status = SessionStatus.TERMINATED
-        self._sync_session_status(
-            SessionStatus.TERMINATED,
-            ended_at=datetime.now(tz=UTC),
-            end_reason=self._map_stop_reason(reason),
-        )
+        if reason in {"connection_detached", "worker_draining"}:
+            self._context.session_status = SessionStatus.PAUSED
+            self._sync_session_status(SessionStatus.PAUSED)
+        else:
+            self._context.session_status = SessionStatus.TERMINATED
+            self._sync_session_status(
+                SessionStatus.TERMINATED,
+                ended_at=datetime.now(tz=UTC),
+                end_reason=self._map_stop_reason(reason),
+            )
         self._running = False
         self._current_turn_id = None
         logger.info("runtime_stopped", extra={"session_id": str(self._context.session_id)})
@@ -285,7 +306,10 @@ class AgentRuntime:
         self._llm_cancel_tokens[turn.id] = cancel_token
         self._tts_cancel_tokens[turn.id] = cancel_token
         try:
-            assistant_text = await self._run_llm_stream(turn, user_text, cancel_token)
+            if self._workflow_graph is not None:
+                assistant_text = await self._run_workflow(turn, user_text, cancel_token)
+            else:
+                assistant_text = await self._run_llm_stream(turn, user_text, cancel_token)
             if assistant_text is None or turn.state.is_terminal:
                 return
             if self._tts_provider is not None and self._tts_config is not None:
@@ -298,6 +322,132 @@ class AgentRuntime:
             self._llm_cancel_tokens.pop(turn.id, None)
             self._tts_cancel_tokens.pop(turn.id, None)
             self._tool_exchanges.pop(turn.id, None)
+
+    async def _run_workflow(
+        self, turn: RuntimeTurn, user_text: str, cancel: EventCancellationToken
+    ) -> str | None:
+        assert self._workflow_graph is not None
+        assert self._workflow_version_id is not None
+        assert self._workflow_run_store is not None
+        explicit_rag = any(
+            node.type == WorkflowNodeType.RAG for node in self._workflow_graph.nodes
+        )
+        explicit_tool = any(
+            node.type == WorkflowNodeType.TOOL for node in self._workflow_graph.nodes
+        )
+
+        async def llm(prompt: str) -> str:
+            result = await self._run_llm_stream(
+                turn,
+                prompt,
+                cancel,
+                emit_response=False,
+                include_rag=not explicit_rag,
+                expose_tools=not explicit_tool,
+            )
+            if result is None:
+                if cancel.cancelled:
+                    raise asyncio.CancelledError
+                raise WorkflowExecutionError(
+                    "llm_failed", "Workflow language model did not respond"
+                )
+            return result
+
+        async def rag(query: str, limit: int) -> str:
+            if self._retriever is None:
+                raise WorkflowExecutionError("rag_not_configured", "No knowledge base is attached")
+            try:
+                results = await asyncio.wait_for(
+                    asyncio.to_thread(self._retriever.retrieve, query=query, limit=limit),
+                    timeout=max(self._rag_config.timeout_seconds, 15.0),
+                )
+            except TimeoutError as exc:
+                raise WorkflowExecutionError(
+                    "rag_timeout", "Knowledge retrieval timed out"
+                ) from exc
+            if not results:
+                raise WorkflowExecutionError(
+                    "rag_no_results", "Knowledge retrieval returned no results"
+                )
+            return format_retrieval_context(results)
+
+        async def tool(name: str, arguments: dict[str, JsonValue]) -> JsonValue:
+            if self._tool_executor is None:
+                raise WorkflowExecutionError("tool_not_configured", "No tool is attached")
+            call = LLMToolCall(id=uuid4().hex, name=name, arguments=json.dumps(arguments))
+            result = await self._tool_executor.execute(
+                call,
+                context=ToolExecutionContext(
+                    tool_call_id=call.id,
+                    session_id=str(self._context.session_id),
+                    organization_id=str(self._context.organization_id),
+                    project_id=str(self._context.project_id),
+                ),
+                cancel=cancel,
+            )
+            if cancel.cancelled:
+                raise asyncio.CancelledError
+            self._tool_exchanges.setdefault(turn.id, []).append(
+                {
+                    "id": call.id,
+                    "name": call.name,
+                    "arguments": call.arguments,
+                    "result": result.model_dump(mode="json"),
+                }
+            )
+            if not result.success:
+                raise WorkflowExecutionError(
+                    result.error_code.value if result.error_code else "tool_failed",
+                    result.error or "Workflow tool failed",
+                )
+            return result.result if result.result is not None else result.output
+
+        engine = WorkflowEngine(
+            graph=self._workflow_graph,
+            workflow_version_id=self._workflow_version_id,
+            session_id=self._context.session_id,
+            organization_id=self._context.organization_id,
+            project_id=self._context.project_id,
+            store=self._workflow_run_store,
+            llm=llm,
+            rag=rag,
+            tool=tool,
+        )
+        try:
+            _run, answer = await engine.execute(user_text)
+        except WorkflowExecutionError as exc:
+            if not turn.state.is_terminal:
+                turn.fail(error_code=exc.code)
+            self.admit_event(
+                error_event(
+                    self._context,
+                    code=exc.code,
+                    message=str(exc),
+                    turn_id=turn.id,
+                    retryable=False,
+                )
+            )
+            return None
+        except Exception:
+            logger.exception(
+                "workflow_turn_failed", extra={"session_id": str(self._context.session_id)}
+            )
+            if not turn.state.is_terminal:
+                turn.fail(error_code="workflow_failed")
+            self.admit_event(
+                error_event(
+                    self._context,
+                    code="workflow_failed",
+                    message="Workflow execution failed",
+                    turn_id=turn.id,
+                    retryable=False,
+                )
+            )
+            return None
+        self.admit_event(
+            llm_response_event(self._context, turn_id=turn.id, text=answer, finish_reason="stop")
+        )
+        return answer
 
     async def _handle_user_speech_started(self) -> None:
         turn = self._begin_turn()
@@ -651,6 +801,10 @@ class AgentRuntime:
         turn: RuntimeTurn,
         text: str,
         cancel: EventCancellationToken,
+        *,
+        emit_response: bool = True,
+        include_rag: bool = True,
+        expose_tools: bool = True,
     ) -> str | None:
         if self._llm_provider is None or self._llm_config is None:
             return None
@@ -674,7 +828,7 @@ class AgentRuntime:
             assembly_history = preparation.history_for_assembly
 
         knowledge_text: str | None = None
-        if self.rag_enabled and text.strip():
+        if include_rag and self.rag_enabled and text.strip():
             knowledge_text = await self._retrieve_knowledge(
                 text=text,
                 cancel=cancel,
@@ -696,7 +850,7 @@ class AgentRuntime:
         extra_messages: list[LLMMessage] = []
         tool_definitions = (
             self._tool_registry.get_definitions()
-            if self._tool_registry is not None
+            if expose_tools and self._tool_registry is not None
             else ()
         )
 
@@ -796,14 +950,15 @@ class AgentRuntime:
 
             if not accumulated_tool_calls:
                 full_text = "".join(full_text_parts)
-                self.admit_event(
-                    llm_response_event(
-                        self._context,
-                        turn_id=turn.id,
-                        text=full_text,
-                        finish_reason=finish_reason,
+                if emit_response:
+                    self.admit_event(
+                        llm_response_event(
+                            self._context,
+                            turn_id=turn.id,
+                            text=full_text,
+                            finish_reason=finish_reason,
+                        )
                     )
-                )
                 logger.info(
                     "llm_completed",
                     extra={
@@ -812,6 +967,19 @@ class AgentRuntime:
                     },
                 )
                 return full_text
+
+            if not expose_tools:
+                turn.fail(error_code="unexpected_tool_call")
+                self.admit_event(
+                    error_event(
+                        self._context,
+                        code="unexpected_tool_call",
+                        message="The model requested a tool outside this workflow step",
+                        turn_id=turn.id,
+                        retryable=False,
+                    )
+                )
+                return None
 
             tool_results: list[ToolResult] = []
             for tool_call in accumulated_tool_calls:
@@ -1118,6 +1286,14 @@ class AgentRuntime:
             project_id=self._context.project_id,
         )
         if session is None:
+            return
+        if session.status in {
+            SessionStatus.COMPLETED,
+            SessionStatus.FAILED,
+            SessionStatus.TERMINATED,
+        }:
+            return
+        if status == SessionStatus.ACTIVE and session.status == SessionStatus.PAUSED:
             return
         updates: dict[str, object] = {"status": status}
         if ended_at is not None:

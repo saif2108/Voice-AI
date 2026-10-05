@@ -252,7 +252,7 @@ class RuntimeMediaBridge:
     async def _publish_tts_output(self, event: Event) -> None:
         # Runtime TTS events arrive in order, but each event is dispatched as a
         # separate task. Serialize transport writes so audio frames cannot be
-        # reordered while the LiveKit source awaits its internal queue.
+        # reordered while the media source awaits its internal queue.
         async with self._tts_output_lock:
             await self._publish_tts_output_serial(event)
 
@@ -495,7 +495,7 @@ class RuntimeMediaBridge:
         }:
             self._transition(RuntimeSessionLifecycleState.STOPPING)
         if self._runtime.running:
-            await self._runtime.stop(reason="transport_session_ended")
+            await self._runtime.stop(reason="connection_detached")
         try:
             if self._transport.connection_state != TransportConnectionState.DISCONNECTED:
                 await self._transport.disconnect()

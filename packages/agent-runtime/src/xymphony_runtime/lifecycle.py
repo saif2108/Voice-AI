@@ -21,7 +21,7 @@ class RuntimeSessionLifecycleState(StrEnum):
         mapping: dict[RuntimeSessionLifecycleState, SessionStatus] = {
             RuntimeSessionLifecycleState.INITIALIZING: SessionStatus.INITIALIZING,
             RuntimeSessionLifecycleState.CONNECTED: SessionStatus.ACTIVE,
-            RuntimeSessionLifecycleState.STOPPED: SessionStatus.TERMINATED,
+            RuntimeSessionLifecycleState.STOPPED: SessionStatus.PAUSED,
             RuntimeSessionLifecycleState.FAILED: SessionStatus.FAILED,
         }
         return mapping.get(self)

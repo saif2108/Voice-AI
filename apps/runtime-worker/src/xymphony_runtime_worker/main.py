@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import logging
 import os
+from datetime import UTC, datetime
 from uuid import UUID
 
 from dotenv import load_dotenv
@@ -13,7 +14,7 @@ from sqlalchemy import select
 
 from xymphony_api.config import Settings
 from xymphony_api.db import get_session_factory
-from xymphony_api.models import SessionRow
+from xymphony_api.models import SessionRow, WorkflowRunRow
 from xymphony_contracts.enums import SessionStatus
 from xymphony_contracts.media_transport import (
     MediaTransportConfig,
@@ -100,6 +101,7 @@ async def run_worker(
         config = build_transport_config(room=resolved_room, identity=identity)
         worker = RuntimeWorkerSession(components.bridge)
         idle_task: asyncio.Task[None] | None = None
+        assignment_task: asyncio.Task[None] | None = None
         participants: set[str] = set()
 
         def arm_idle_timer() -> None:
@@ -136,6 +138,27 @@ async def run_worker(
 
         transport.on_connection_state(on_connection_state)
         transport.on_participant_event(on_participant)
+
+        async def watch_assignment() -> None:
+            while True:
+                await asyncio.sleep(2)
+                with factory() as check_sql:
+                    assigned = check_sql.get(SessionRow, session_id)
+                    if (
+                        assigned is None
+                        or assigned.livekit_room != resolved_room
+                        or assigned.status
+                        in {
+                            SessionStatus.PAUSED.value,
+                            SessionStatus.COMPLETED.value,
+                            SessionStatus.FAILED.value,
+                            SessionStatus.TERMINATED.value,
+                        }
+                    ):
+                        await worker.shutdown()
+                        return
+
+        assignment_task = asyncio.create_task(watch_assignment())
         logger.info(
             "worker_starting",
             extra={
@@ -150,6 +173,15 @@ async def run_worker(
         finally:
             if idle_task is not None:
                 idle_task.cancel()
+            if assignment_task is not None:
+                assignment_task.cancel()
+                await asyncio.gather(assignment_task, return_exceptions=True)
+            current = sql.get(SessionRow, session_id, populate_existing=True)
+            if current is not None and current.livekit_room == resolved_room:
+                current.livekit_room = None
+                if current.status in {SessionStatus.ACTIVE.value, SessionStatus.INITIALIZING.value}:
+                    current.status = SessionStatus.PAUSED.value
+                current.updated_at = datetime.now(UTC)
         sql.commit()
     except Exception:
         sql.rollback()
@@ -176,41 +208,62 @@ def pending_voice_sessions() -> list[tuple[UUID, str]]:
     return [(session_id, room) for session_id, room in rows if room]
 
 
-def mark_worker_failed(session_id: UUID) -> None:
+def mark_worker_failed(session_id: UUID, room: str) -> None:
     factory = get_session_factory(Settings())
     with factory.begin() as sql:
         row = sql.get(SessionRow, session_id)
-        if row is not None and row.status not in {
-            SessionStatus.COMPLETED.value,
-            SessionStatus.TERMINATED.value,
-        }:
-            from datetime import UTC, datetime
-
-            row.status = SessionStatus.FAILED.value
+        if (
+            row is not None
+            and row.livekit_room == room
+            and row.status
+            not in {
+                SessionStatus.COMPLETED.value,
+                SessionStatus.TERMINATED.value,
+            }
+        ):
+            row.status = SessionStatus.PAUSED.value
             row.error_code = "voice_worker_failed"
-            row.ended_at = datetime.now(UTC)
+            row.livekit_room = None
+            row.updated_at = datetime.now(UTC)
+            for run in sql.scalars(
+                select(WorkflowRunRow)
+                .where(
+                    WorkflowRunRow.session_id == session_id,
+                    WorkflowRunRow.status == "running",
+                )
+                .with_for_update()
+            ):
+                # The last node may have run before the worker died. Do not
+                # replay a potentially side-effecting tool without proof.
+                run.status = "failed"
+                run.error_code = "voice_worker_failed"
+                run.ended_at = row.updated_at
+                run.updated_at = row.updated_at
 
 
 async def serve_voice_sessions(*, poll_seconds: float = 2.0, idle_seconds: float = 120.0) -> None:
     """Dispatch one runtime worker for each session requesting voice."""
     tasks: dict[UUID, asyncio.Task[None]] = {}
-    completed: set[UUID] = set()
+    completed: dict[UUID, str] = {}
+    rooms: dict[UUID, str] = {}
     try:
         while True:
             for session_id, task in list(tasks.items()):
                 if not task.done():
                     continue
                 del tasks[session_id]
-                completed.add(session_id)
+                room = rooms.pop(session_id)
+                completed[session_id] = room
                 try:
                     task.result()
                 except Exception:
                     logger.exception("voice_worker_failed", extra={"session_id": str(session_id)})
-                    mark_worker_failed(session_id)
+                    mark_worker_failed(session_id, room)
 
             for session_id, room in pending_voice_sessions():
-                if session_id in tasks or session_id in completed:
+                if session_id in tasks or completed.get(session_id) == room:
                     continue
+                rooms[session_id] = room
                 tasks[session_id] = asyncio.create_task(
                     run_worker(
                         room=room,

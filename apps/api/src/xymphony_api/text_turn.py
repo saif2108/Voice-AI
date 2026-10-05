@@ -15,7 +15,7 @@ from xymphony_api.config import get_settings
 from xymphony_api.db import get_session_factory
 from xymphony_api.errors import AppError, NotFoundError
 from xymphony_api.mapping import session_to_contract, version_to_contract
-from xymphony_api.models import AgentVersionRow
+from xymphony_api.models import AgentVersionRow, WorkflowVersionRow
 from xymphony_api.persistence.postgres import PostgresConversationRepository
 from xymphony_api.repositories import (
     AgentVersionRepository,
@@ -27,9 +27,11 @@ from xymphony_api.repositories import (
     ConversationRepository as SqlConversationRepository,
 )
 from xymphony_api.retrieval import DatabaseRetriever, ScoredChunkRepository
+from xymphony_api.workflow_store import PostgresWorkflowRunStore
 from xymphony_contracts import AgentToolBinding
 from xymphony_contracts.enums import AgentVersionStatus, EventType, SessionStatus
 from xymphony_contracts.provider import ProviderError
+from xymphony_contracts.workflow import WorkflowGraph, WorkflowVersionStatus
 from xymphony_providers.registry import create_llm_provider, normalize_llm_provider_key
 from xymphony_rag.embeddings import LocalEmbeddingProvider
 from xymphony_rag.retrieval import RetrievalResult
@@ -147,6 +149,22 @@ async def run_text_turn(
     session_row = session_repo.get(session_id, project_id=project_id)
     if session_row is None:
         raise NotFoundError("Session not found")
+    if session_row.status == SessionStatus.PAUSED.value:
+        raise AppError(
+            code="session_paused",
+            message="Resume this session before sending a message",
+            status_code=409,
+        )
+    if session_row.status in {
+        SessionStatus.COMPLETED.value,
+        SessionStatus.FAILED.value,
+        SessionStatus.TERMINATED.value,
+    }:
+        raise AppError(
+            code="session_ended",
+            message="This session cannot accept messages",
+            status_code=409,
+        )
 
     version_row = AgentVersionRepository(sql).get_for_agent(
         agent_id=session_row.agent_id,
@@ -170,6 +188,27 @@ async def run_text_turn(
         )
 
     version = version_to_contract(version_row)
+    workflow_graph: WorkflowGraph | None = None
+    workflow_store: PostgresWorkflowRunStore | None = None
+    if session_row.workflow_version_id is not None:
+        workflow_row = sql.get(WorkflowVersionRow, session_row.workflow_version_id)
+        if (
+            workflow_row is None
+            or workflow_row.project_id != project_id
+            or workflow_row.organization_id != session_row.organization_id
+            or workflow_row.status != WorkflowVersionStatus.PUBLISHED.value
+        ):
+            raise AppError(
+                code="workflow_version_unavailable",
+                message="The session's published workflow is unavailable",
+                status_code=409,
+            )
+        workflow_graph = WorkflowGraph.model_validate(workflow_row.graph)
+        workflow_store = PostgresWorkflowRunStore(
+            get_session_factory(get_settings()),
+            organization_id=session_row.organization_id,
+            project_id=project_id,
+        )
     llm_config = _runtime_llm_config(version_row)
     try:
         llm_provider = create_llm_provider(llm_config.provider_key, model=llm_config.model)
@@ -209,6 +248,9 @@ async def run_text_turn(
         retriever=cast(Retriever, retriever),
         rag_config=RAGRuntimeConfig(timeout_seconds=15.0),
         tool_registry=tools,
+        workflow_graph=workflow_graph,
+        workflow_version_id=session_row.workflow_version_id,
+        workflow_run_store=workflow_store,
     )
     await runtime.start()
     try:
@@ -255,7 +297,9 @@ async def run_text_turn(
             status_code=502,
         )
 
-    session_row.status = SessionStatus.ACTIVE.value
+    sql.refresh(session_row, with_for_update=True)
+    if session_row.status == SessionStatus.INITIALIZING.value:
+        session_row.status = SessionStatus.ACTIVE.value
     sql.commit()
     logger.info(
         "text_turn_completed",

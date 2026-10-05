@@ -36,12 +36,15 @@ class Session(BaseModel):
     project_id: UUID
     agent_id: UUID
     agent_version_id: UUID
+    created_by: UUID | None = None
+    workflow_version_id: UUID | None = None
     deployment_id: UUID | None = None
     status: SessionStatus = SessionStatus.INITIALIZING
     channel: Channel = Channel.PLAYGROUND
     livekit_room: str | None = Field(default=None, max_length=256)
     config_hash: str = Field(min_length=64, max_length=64)
     started_at: AwareDatetime
+    updated_at: AwareDatetime | None = None
     ended_at: AwareDatetime | None = None
     end_reason: SessionEndReason | None = None
     usage: Usage | None = None
@@ -69,8 +72,11 @@ class Session(BaseModel):
         elif self.ended_at is not None:
             msg = "non-terminal session must not set ended_at"
             raise ValueError(msg)
-        if self.status != SessionStatus.FAILED and self.error_code is not None:
-            msg = "error_code is only valid when status is failed"
+        if (
+            self.status not in {SessionStatus.FAILED, SessionStatus.PAUSED}
+            and self.error_code is not None
+        ):
+            msg = "error_code is only valid when status is failed or paused"
             raise ValueError(msg)
         if self.status == SessionStatus.FAILED and self.error_code is None:
             msg = "failed session requires error_code"

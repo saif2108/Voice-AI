@@ -1,12 +1,15 @@
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, status
+from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.orm import Session as SqlSession
 
-from xymphony_api.auth import require_project_access
+from xymphony_api.auth import current_user_id, require_project_access
 from xymphony_api.config import Settings, get_settings
 from xymphony_api.deps import get_db_session, get_session_service
 from xymphony_api.errors import AppError
+from xymphony_api.models import WorkflowRunRow
 from xymphony_api.schemas import (
     LiveKitTokenResponse,
     MessageListResponse,
@@ -17,7 +20,9 @@ from xymphony_api.schemas import (
 )
 from xymphony_api.services import SessionService
 from xymphony_api.text_turn import run_text_turn
+from xymphony_api.workflow_store import run_contract
 from xymphony_contracts.session import Session
+from xymphony_contracts.workflow import WorkflowRun
 from xymphony_realtime.livekit_token import LiveKitCredentials, mint_participant_token
 
 router = APIRouter(
@@ -27,13 +32,18 @@ router = APIRouter(
 )
 
 
+class WorkflowRunListResponse(BaseModel):
+    items: list[WorkflowRun]
+
+
 @router.post("/sessions", response_model=Session, status_code=status.HTTP_201_CREATED)
 def create_session(
     project_id: UUID,
     body: SessionCreateRequest,
     service: SessionService = Depends(get_session_service),
+    user_id: UUID = Depends(current_user_id),
 ) -> Session:
-    return service.create_session(project_id, body)
+    return service.create_session(project_id, body, created_by=user_id)
 
 
 @router.get("/sessions", response_model=SessionListResponse)
@@ -51,6 +61,27 @@ def get_session(
     service: SessionService = Depends(get_session_service),
 ) -> Session:
     return service.get_session(project_id, session_id)
+
+
+@router.post("/sessions/{session_id}/stop", response_model=Session)
+def stop_session(
+    project_id: UUID, session_id: UUID, service: SessionService = Depends(get_session_service)
+) -> Session:
+    return service.stop_session(project_id, session_id)
+
+
+@router.post("/sessions/{session_id}/resume", response_model=Session)
+def resume_session(
+    project_id: UUID, session_id: UUID, service: SessionService = Depends(get_session_service)
+) -> Session:
+    return service.resume_session(project_id, session_id)
+
+
+@router.post("/sessions/{session_id}/complete", response_model=Session)
+def complete_session(
+    project_id: UUID, session_id: UUID, service: SessionService = Depends(get_session_service)
+) -> Session:
+    return service.complete_session(project_id, session_id)
 
 
 @router.post("/sessions/{session_id}/voice-token", response_model=LiveKitTokenResponse)
@@ -95,6 +126,25 @@ def list_session_messages(
 ) -> MessageListResponse:
     items = service.list_messages(project_id, session_id)
     return MessageListResponse(items=items)
+
+
+@router.get("/sessions/{session_id}/workflow-runs", response_model=WorkflowRunListResponse)
+def list_session_workflow_runs(
+    project_id: UUID,
+    session_id: UUID,
+    sql: SqlSession = Depends(get_db_session),
+) -> WorkflowRunListResponse:
+    session = SessionService(sql).get_session(project_id, session_id)
+    rows = sql.scalars(
+        select(WorkflowRunRow)
+        .where(
+            WorkflowRunRow.session_id == session.id,
+            WorkflowRunRow.project_id == project_id,
+            WorkflowRunRow.organization_id == session.organization_id,
+        )
+        .order_by(WorkflowRunRow.created_at.desc())
+    ).all()
+    return WorkflowRunListResponse(items=[run_contract(row) for row in rows])
 
 
 @router.post(

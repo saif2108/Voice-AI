@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import Select, func, select
+from sqlalchemy import Select, func, select, update
 from sqlalchemy.orm import Session
 
 from xymphony_api.models import (
@@ -175,13 +176,16 @@ class SessionRepository:
         *,
         organization_id: UUID | None = None,
         project_id: UUID | None = None,
+        for_update: bool = False,
     ) -> SessionRow | None:
         stmt = select(SessionRow).where(SessionRow.id == session_id)
         if organization_id is not None:
             stmt = stmt.where(SessionRow.organization_id == organization_id)
         if project_id is not None:
             stmt = stmt.where(SessionRow.project_id == project_id)
-        return self._session.scalar(stmt)
+        if for_update:
+            stmt = stmt.with_for_update()
+        return self._session.scalar(stmt.execution_options(populate_existing=True))
 
     def list_in_project(
         self,
@@ -196,7 +200,7 @@ class SessionRepository:
                 SessionRow.project_id == project_id,
                 SessionRow.organization_id == organization_id,
             )
-            .order_by(SessionRow.started_at.desc(), SessionRow.id.desc())
+            .order_by(SessionRow.updated_at.desc(), SessionRow.id.desc())
             .limit(limit)
         )
         return list(self._session.scalars(stmt).all())
@@ -213,6 +217,11 @@ class ConversationRepository:
     def append(self, row: ConversationMessageRow) -> ConversationMessageRow:
         self._session.add(row)
         self._session.flush()
+        self._session.execute(
+            update(SessionRow)
+            .where(SessionRow.id == row.session_id)
+            .values(updated_at=datetime.now(UTC))
+        )
         return row
 
     def list_for_session(
@@ -231,6 +240,9 @@ class ConversationRepository:
         return list(self._session.scalars(stmt).all())
 
     def next_sequence(self, session_id: UUID) -> int:
+        self._session.execute(
+            select(SessionRow.id).where(SessionRow.id == session_id).with_for_update()
+        ).scalar_one()
         current = self._session.scalar(
             select(func.max(ConversationMessageRow.sequence)).where(
                 ConversationMessageRow.session_id == session_id

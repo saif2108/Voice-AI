@@ -18,6 +18,7 @@ class AgentVersionStatus(StrEnum):
 class SessionStatus(StrEnum):
     INITIALIZING = "initializing"
     ACTIVE = "active"
+    PAUSED = "paused"
     COMPLETED = "completed"
     FAILED = "failed"
     TERMINATED = "terminated"

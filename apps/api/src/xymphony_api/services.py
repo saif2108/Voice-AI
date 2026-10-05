@@ -26,6 +26,7 @@ from xymphony_api.models import (
     ProjectRow,
     SessionRow,
     ToolDefinitionRow,
+    WorkflowVersionRow,
 )
 from xymphony_api.repositories import (
     AgentRepository,
@@ -60,6 +61,7 @@ from xymphony_contracts import (
     ToolDefinition,
 )
 from xymphony_contracts.session import Session as SessionContract
+from xymphony_contracts.workflow import WorkflowGraph, WorkflowNodeType
 from xymphony_providers.groq_llm import groq_model_available
 from xymphony_providers.registry import normalize_llm_provider_key
 from xymphony_rag.chunking import chunk_text
@@ -351,7 +353,13 @@ class SessionService:
             raise NotFoundError("Project not found")
         return project
 
-    def create_session(self, project_id: UUID, body: SessionCreateRequest) -> SessionContract:
+    def create_session(
+        self,
+        project_id: UUID,
+        body: SessionCreateRequest,
+        *,
+        created_by: UUID | None = None,
+    ) -> SessionContract:
         project = self.require_project(project_id)
         agent = self._agents.get_in_project(
             project_id=project.id,
@@ -388,6 +396,60 @@ class SessionService:
                     "Agent has no published version; publish a version or specify agent_version_id",
                 )
 
+        if body.workflow_version_id is not None:
+            workflow_version = self._session.scalar(
+                select(WorkflowVersionRow).where(
+                    WorkflowVersionRow.id == body.workflow_version_id,
+                    WorkflowVersionRow.project_id == project.id,
+                    WorkflowVersionRow.organization_id == project.organization_id,
+                )
+            )
+            if workflow_version is None:
+                raise NotFoundError("Workflow version not found")
+            if workflow_version.status != "published":
+                raise ConflictError(
+                    "workflow_not_published", "Sessions require a published workflow version"
+                )
+            graph = WorkflowGraph.model_validate(workflow_version.graph)
+            node_types = {node.type for node in graph.nodes}
+            if WorkflowNodeType.TOOL in node_types:
+                bound_names = {
+                    binding.tool_name
+                    for binding in version_to_contract(version_row).tools
+                    if binding.enabled
+                }
+                associations = AgentVersionToolRepository(self._session).list_for_version(
+                    agent_version_id=version_row.id
+                )
+                for association in associations:
+                    definition = association.tool_definition
+                    if (
+                        association.enabled
+                        and definition.enabled
+                        and definition.project_id == project.id
+                        and definition.organization_id == project.organization_id
+                    ):
+                        bound_names.add(definition.name)
+                missing = {
+                    str(node.config["tool_name"])
+                    for node in graph.nodes
+                    if node.type == WorkflowNodeType.TOOL
+                    and str(node.config["tool_name"]) not in bound_names
+                }
+                if missing:
+                    raise ConflictError(
+                        "workflow_tool_unavailable",
+                        "The published agent version is missing workflow tools: "
+                        + ", ".join(sorted(missing)),
+                    )
+            if WorkflowNodeType.RAG in node_types and not AgentVersionKnowledgeBaseRepository(
+                self._session
+            ).list_for_version(agent_version_id=version_row.id):
+                raise ConflictError(
+                    "workflow_knowledge_unavailable",
+                    "The published agent version needs an attached knowledge base",
+                )
+
         now = datetime.now(tz=UTC)
         row = SessionRow(
             id=uuid4(),
@@ -395,6 +457,8 @@ class SessionService:
             project_id=project.id,
             agent_id=agent.id,
             agent_version_id=version_row.id,
+            created_by=created_by,
+            workflow_version_id=body.workflow_version_id,
             deployment_id=None,
             status=SessionStatus.INITIALIZING.value,
             channel=body.channel.value,
@@ -425,28 +489,93 @@ class SessionService:
             raise NotFoundError("Session not found")
         return session_to_contract(row)
 
-    def prepare_voice_session(self, project_id: UUID, session_id: UUID) -> str:
-        """Assign a room scoped to an authorized, live session."""
+    def _locked_session(self, project_id: UUID, session_id: UUID) -> SessionRow:
         project = self.require_project(project_id)
         row = self._sessions.get(
             session_id,
             organization_id=project.organization_id,
             project_id=project.id,
+            for_update=True,
         )
         if row is None:
             raise NotFoundError("Session not found")
+        return row
+
+    def stop_session(self, project_id: UUID, session_id: UUID) -> SessionContract:
+        row = self._locked_session(project_id, session_id)
+        if row.status in {
+            SessionStatus.COMPLETED.value,
+            SessionStatus.FAILED.value,
+            SessionStatus.TERMINATED.value,
+        }:
+            raise ConflictError("session_ended", "This session cannot be stopped")
+        if row.status != SessionStatus.PAUSED.value:
+            row.status = SessionStatus.PAUSED.value
+            row.livekit_room = None
+            row.updated_at = datetime.now(tz=UTC)
+            self._sessions.update(row)
+            logger.info(
+                "session_paused",
+                extra={"project_id": str(project_id), "session_id": str(session_id)},
+            )
+        return session_to_contract(row)
+
+    def resume_session(self, project_id: UUID, session_id: UUID) -> SessionContract:
+        row = self._locked_session(project_id, session_id)
+        if row.status in {
+            SessionStatus.COMPLETED.value,
+            SessionStatus.FAILED.value,
+            SessionStatus.TERMINATED.value,
+        }:
+            raise ConflictError("session_ended", "This session cannot be resumed")
+        if row.status == SessionStatus.PAUSED.value:
+            row.status = SessionStatus.INITIALIZING.value
+            row.livekit_room = None
+            row.error_code = None
+            row.updated_at = datetime.now(tz=UTC)
+            self._sessions.update(row)
+            logger.info(
+                "session_resumed",
+                extra={"project_id": str(project_id), "session_id": str(session_id)},
+            )
+        return session_to_contract(row)
+
+    def complete_session(self, project_id: UUID, session_id: UUID) -> SessionContract:
+        row = self._locked_session(project_id, session_id)
+        if row.status in {SessionStatus.FAILED.value, SessionStatus.TERMINATED.value}:
+            raise ConflictError("session_ended", "This session has already ended")
+        if row.status != SessionStatus.COMPLETED.value:
+            row.status = SessionStatus.COMPLETED.value
+            row.ended_at = datetime.now(tz=UTC)
+            row.end_reason = "user_stop"
+            row.livekit_room = None
+            row.error_code = None
+            row.updated_at = row.ended_at
+            self._sessions.update(row)
+            logger.info(
+                "session_completed",
+                extra={"project_id": str(project_id), "session_id": str(session_id)},
+            )
+        return session_to_contract(row)
+
+    def prepare_voice_session(self, project_id: UUID, session_id: UUID) -> str:
+        """Assign a room scoped to an authorized, live session."""
+        row = self._locked_session(project_id, session_id)
         if row.status in {
             SessionStatus.COMPLETED.value,
             SessionStatus.FAILED.value,
             SessionStatus.TERMINATED.value,
         }:
             raise ConflictError("session_ended", "This session has ended; create a new session")
-        room = f"xymphony-session-{row.id.hex}"
-        if row.livekit_room != room:
-            row.livekit_room = room
+        if row.status == SessionStatus.PAUSED.value:
+            row.status = SessionStatus.INITIALIZING.value
+            row.livekit_room = None
+            row.error_code = None
+        if row.livekit_room is None:
+            row.livekit_room = f"xymphony-session-{row.id.hex}-{uuid4().hex[:8]}"
             row.updated_at = datetime.now(tz=UTC)
             self._sessions.update(row)
-        return room
+        return row.livekit_room
 
     def list_sessions(self, project_id: UUID, *, limit: int = 50) -> list[SessionContract]:
         project = self.require_project(project_id)

@@ -116,7 +116,8 @@ def db_session(test_engine: Engine) -> Generator[Session, None, None]:
     session = factory()
     session.execute(
         text(
-            "TRUNCATE memberships, users, conversation_messages, sessions, agent_versions, "
+            "TRUNCATE memberships, users, conversation_messages, workflow_runs, "
+            "workflow_versions, workflows, sessions, agent_versions, "
             "agents, projects, organizations CASCADE"
         )
     )

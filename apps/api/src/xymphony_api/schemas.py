@@ -104,6 +104,7 @@ class SessionCreateRequest(BaseModel):
 
     agent_id: UUID
     agent_version_id: UUID | None = None
+    workflow_version_id: UUID | None = None
     channel: Channel = Channel.PLAYGROUND
     livekit_room: str | None = Field(default=None, max_length=256)
 

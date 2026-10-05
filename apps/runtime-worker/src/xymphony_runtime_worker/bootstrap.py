@@ -13,7 +13,8 @@ from sqlalchemy.orm import Session as SqlSession
 
 from xymphony_api.config import get_settings
 from xymphony_api.db import get_session_factory
-from xymphony_api.mapping import version_to_contract
+from xymphony_api.mapping import session_to_contract, version_to_contract
+from xymphony_api.models import SessionRow, WorkflowVersionRow
 from xymphony_api.persistence.postgres import (
     PostgresConversationRepository,
     PostgresConversationSummaryRepository,
@@ -28,6 +29,7 @@ from xymphony_api.repositories import ConversationRepository as SqlConversationR
 from xymphony_api.repositories import ConversationSummaryRepository as SqlSummaryRepository
 from xymphony_api.repositories import SessionRepository as SqlSessionRepository
 from xymphony_api.text_turn import _embedding_provider, _SessionIsolatedRetriever
+from xymphony_api.workflow_store import PostgresWorkflowRunStore
 from xymphony_contracts import AgentToolBinding, AgentVersion
 from xymphony_contracts.llm import LLMProvider
 from xymphony_contracts.media_transport import MediaTransport
@@ -42,6 +44,7 @@ from xymphony_contracts.session import Session as SessionContract
 from xymphony_contracts.stt import STTProvider
 from xymphony_contracts.summary import ConversationSummary
 from xymphony_contracts.tts import TTSOutputAudioResolver, TTSProvider
+from xymphony_contracts.workflow import WorkflowGraph, WorkflowVersionStatus
 from xymphony_providers.registry import (
     create_llm_provider,
     create_stt_provider,
@@ -58,6 +61,7 @@ from xymphony_runtime import (
     TTSRuntimeConfig,
 )
 from xymphony_runtime.rag_config import Retriever
+from xymphony_runtime.workflow_engine import WorkflowRunStore
 from xymphony_tools import (
     ToolRegistry,
     build_agent_tool_registry,
@@ -78,9 +82,12 @@ class VoiceWorkerComponents:
 class _CommittingSessionRepository:
     """Wraps a session repository and commits after each write."""
 
-    def __init__(self, inner: SessionRepository, sql: SqlSession) -> None:
+    def __init__(
+        self, inner: SessionRepository, sql: SqlSession, *, assigned_room: str | None = None
+    ) -> None:
         self._inner = inner
         self._sql = sql
+        self._assigned_room = assigned_room
 
     def create_session(self, request: CreateSessionRequest) -> SessionContract:
         result = self._inner.create_session(request)
@@ -101,6 +108,15 @@ class _CommittingSessionRepository:
         )
 
     def update_session(self, session: SessionContract) -> SessionContract:
+        row = self._sql.get(SessionRow, session.id, with_for_update=True, populate_existing=True)
+        if (
+            row is not None
+            and self._assigned_room is not None
+            and row.livekit_room != self._assigned_room
+        ):
+            current = session_to_contract(row)
+            self._sql.commit()
+            return current
         result = self._inner.update_session(session)
         self._sql.commit()
         return result
@@ -249,8 +265,7 @@ def _llm_top_p(params: Mapping[str, JsonValue]) -> float | None:
     val = params["top_p"]
     if isinstance(val, bool) or not isinstance(val, int | float):
         msg = (
-            f"top_p must be a numeric value between 0.0 and 1.0,"
-            f" got {type(val).__name__}: {val!r}"
+            f"top_p must be a numeric value between 0.0 and 1.0, got {type(val).__name__}: {val!r}"
         )
         raise ValueError(msg)
     float_val = float(val)
@@ -360,6 +375,8 @@ def build_voice_worker(
     tts_provider: TTSProvider | None = None,
     tool_registry: ToolRegistry | None = None,
     retriever: Retriever | None = None,
+    workflow_graph: WorkflowGraph | None = None,
+    workflow_run_store: WorkflowRunStore | None = None,
 ) -> VoiceWorkerComponents:
     if session.agent_version_id != agent_version.id:
         msg = "session is not pinned to the supplied agent version"
@@ -403,6 +420,9 @@ def build_voice_worker(
         summary_repository=summary_repository,
         tool_registry=resolved_tool_registry,
         retriever=retriever,
+        workflow_graph=workflow_graph,
+        workflow_version_id=session.workflow_version_id,
+        workflow_run_store=workflow_run_store,
     )
 
     resolved_transport = transport or LiveKitMediaTransport()
@@ -447,6 +467,7 @@ def build_voice_worker_from_db(
         _CommittingSessionRepository(
             PostgresSessionRepository(SqlSessionRepository(sql)),
             sql,
+            assigned_room=session.livekit_room,
         ),
     )
     conversation_repo = cast(
@@ -468,9 +489,7 @@ def build_voice_worker_from_db(
         catalog = create_default_tool_registry()
 
     retriever: Retriever | None = None
-    if AgentVersionKnowledgeBaseRepository(sql).list_for_version(
-        agent_version_id=agent_version.id
-    ):
+    if AgentVersionKnowledgeBaseRepository(sql).list_for_version(agent_version_id=agent_version.id):
         _embedding_provider()
         retriever = cast(
             Retriever,
@@ -478,6 +497,24 @@ def build_voice_worker_from_db(
                 session_factory=get_session_factory(get_settings()),
                 agent_version_id=agent_version.id,
             ),
+        )
+
+    workflow_graph: WorkflowGraph | None = None
+    workflow_store: PostgresWorkflowRunStore | None = None
+    if session.workflow_version_id is not None:
+        workflow_row = sql.get(WorkflowVersionRow, session.workflow_version_id)
+        if (
+            workflow_row is None
+            or workflow_row.project_id != session.project_id
+            or workflow_row.organization_id != session.organization_id
+            or workflow_row.status != WorkflowVersionStatus.PUBLISHED.value
+        ):
+            raise ValueError("Session references an unavailable published workflow")
+        workflow_graph = WorkflowGraph.model_validate(workflow_row.graph)
+        workflow_store = PostgresWorkflowRunStore(
+            get_session_factory(get_settings()),
+            organization_id=session.organization_id,
+            project_id=session.project_id,
         )
 
     return build_voice_worker(
@@ -492,4 +529,6 @@ def build_voice_worker_from_db(
         tts_provider=tts_provider,
         tool_registry=catalog,
         retriever=retriever,
+        workflow_graph=workflow_graph,
+        workflow_run_store=workflow_store,
     )
