@@ -21,6 +21,7 @@ from xymphony_api.models import (
     AgentRow,
     AgentVersionKnowledgeBaseRow,
     AgentVersionRow,
+    DeploymentRow,
     DocumentRow,
     KnowledgeBaseRow,
     ProjectRow,
@@ -361,16 +362,49 @@ class SessionService:
         created_by: UUID | None = None,
     ) -> SessionContract:
         project = self.require_project(project_id)
+        deployment = None
+        if body.deployment_id is not None:
+            deployment = self._session.scalar(
+                select(DeploymentRow).where(
+                    DeploymentRow.id == body.deployment_id,
+                    DeploymentRow.project_id == project.id,
+                    DeploymentRow.organization_id == project.organization_id,
+                )
+            )
+            if deployment is None:
+                raise NotFoundError("Deployment not found")
+            if deployment.status != "active":
+                raise ConflictError("deployment_inactive", "Deployment is not active")
+            if body.agent_id is not None and body.agent_id != deployment.agent_id:
+                raise ConflictError("deployment_agent_mismatch", "Agent does not match deployment")
+            if body.agent_version_id is not None:
+                raise ConflictError(
+                    "deployment_version_conflict", "Deployment selects the agent version"
+                )
+        agent_id = deployment.agent_id if deployment is not None else body.agent_id
+        if agent_id is None:
+            raise ConflictError("agent_required", "Provide an agent or active deployment")
         agent = self._agents.get_in_project(
             project_id=project.id,
             organization_id=project.organization_id,
-            agent_id=body.agent_id,
+            agent_id=agent_id,
         )
         if agent is None:
             raise NotFoundError("Agent not found")
 
         version_row: AgentVersionRow | None
-        if body.agent_version_id is not None:
+        if deployment is not None:
+            version_row = self._versions.get_for_agent(
+                agent_id=agent.id,
+                organization_id=project.organization_id,
+                project_id=project.id,
+                version_id=deployment.agent_version_id,
+            )
+            if version_row is None or version_row.status != AgentVersionStatus.PUBLISHED.value:
+                raise ConflictError(
+                    "deployment_version_unavailable", "Deployment version is unavailable"
+                )
+        elif body.agent_version_id is not None:
             version_row = self._versions.get_for_agent(
                 agent_id=agent.id,
                 organization_id=project.organization_id,
@@ -459,7 +493,7 @@ class SessionService:
             agent_version_id=version_row.id,
             created_by=created_by,
             workflow_version_id=body.workflow_version_id,
-            deployment_id=None,
+            deployment_id=deployment.id if deployment is not None else None,
             status=SessionStatus.INITIALIZING.value,
             channel=body.channel.value,
             livekit_room=body.livekit_room,

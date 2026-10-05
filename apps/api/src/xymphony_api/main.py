@@ -13,6 +13,7 @@ from xymphony_api.errors import register_exception_handlers
 from xymphony_api.logging import configure_logging
 from xymphony_api.routes.agents import router as agents_router
 from xymphony_api.routes.auth import router as auth_router
+from xymphony_api.routes.deployments import router as deployments_router
 from xymphony_api.routes.dev_livekit import router as dev_livekit_router
 from xymphony_api.routes.dev_pages import router as dev_pages_router
 from xymphony_api.routes.documents import router as documents_router
@@ -85,6 +86,7 @@ def create_app() -> FastAPI:
     app.include_router(memberships_router)
     app.include_router(documents_router)
     app.include_router(execution_router)
+    app.include_router(deployments_router)
     return app
 
 

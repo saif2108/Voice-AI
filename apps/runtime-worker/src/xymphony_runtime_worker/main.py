@@ -7,14 +7,15 @@ import asyncio
 import logging
 import os
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from dotenv import load_dotenv
 from sqlalchemy import select
 
 from xymphony_api.config import Settings
 from xymphony_api.db import get_session_factory
-from xymphony_api.models import SessionRow, WorkflowRunRow
+from xymphony_api.models import SessionRow, WorkerAssignmentRow, WorkflowRunRow
+from xymphony_api.worker_coordination import WorkerCoordinator
 from xymphony_contracts.enums import SessionStatus
 from xymphony_contracts.media_transport import (
     MediaTransportConfig,
@@ -93,8 +94,21 @@ async def run_worker(
 ) -> None:
     settings = Settings()
     factory = get_session_factory(settings)
+    coordinator = WorkerCoordinator(factory)
+    worker_id: UUID | None = None
     sql = factory()
     try:
+        assigned_session = sql.get(SessionRow, session_id)
+        if assigned_session is None:
+            raise ValueError("Session not found")
+        worker_id = coordinator.register(
+            organization_id=assigned_session.organization_id,
+            project_id=assigned_session.project_id,
+            identity=f"{identity}-{uuid4().hex[:8]}",
+        )
+        if not coordinator.claim(worker_id, session_id):
+            logger.info("voice_session_already_claimed", extra={"session_id": str(session_id)})
+            return
         transport = LiveKitMediaTransport()
         components = build_voice_worker_from_db(sql, session_id, transport=transport)
         resolved_room = room or components.session.livekit_room or "xymphony-dev"
@@ -141,7 +155,11 @@ async def run_worker(
 
         async def watch_assignment() -> None:
             while True:
-                await asyncio.sleep(2)
+                await asyncio.sleep(5)
+                assert worker_id is not None
+                if not await asyncio.to_thread(coordinator.heartbeat, worker_id, session_id):
+                    await worker.shutdown()
+                    return
                 with factory() as check_sql:
                     assigned = check_sql.get(SessionRow, session_id)
                     if (
@@ -177,7 +195,12 @@ async def run_worker(
                 assignment_task.cancel()
                 await asyncio.gather(assignment_task, return_exceptions=True)
             current = sql.get(SessionRow, session_id, populate_existing=True)
-            if current is not None and current.livekit_room == resolved_room:
+            if (
+                current is not None
+                and current.livekit_room == resolved_room
+                and worker_id is not None
+                and coordinator.owns(worker_id, session_id)
+            ):
                 current.livekit_room = None
                 if current.status in {SessionStatus.ACTIVE.value, SessionStatus.INITIALIZING.value}:
                     current.status = SessionStatus.PAUSED.value
@@ -188,6 +211,8 @@ async def run_worker(
         raise
     finally:
         sql.close()
+        if worker_id is not None:
+            coordinator.release(worker_id, session_id)
     logger.info(
         "worker_stopped",
         extra={"session_id": str(session_id)},
@@ -203,6 +228,10 @@ def pending_voice_sessions() -> list[tuple[UUID, str]]:
                 SessionRow.status.in_(
                     [SessionStatus.INITIALIZING.value, SessionStatus.ACTIVE.value]
                 ),
+                ~select(WorkerAssignmentRow.session_id).where(
+                    WorkerAssignmentRow.session_id == SessionRow.id,
+                    WorkerAssignmentRow.lease_expires_at > datetime.now(UTC),
+                ).exists(),
             )
         ).all()
     return [(session_id, room) for session_id, room in rows if room]
@@ -211,6 +240,14 @@ def pending_voice_sessions() -> list[tuple[UUID, str]]:
 def mark_worker_failed(session_id: UUID, room: str) -> None:
     factory = get_session_factory(Settings())
     with factory.begin() as sql:
+        active_owner = sql.scalar(
+            select(WorkerAssignmentRow.worker_id).where(
+                WorkerAssignmentRow.session_id == session_id,
+                WorkerAssignmentRow.lease_expires_at > datetime.now(UTC),
+            )
+        )
+        if active_owner is not None:
+            return
         row = sql.get(SessionRow, session_id, with_for_update=True)
         if (
             row is not None
