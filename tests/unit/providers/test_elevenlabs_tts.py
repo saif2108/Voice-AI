@@ -8,6 +8,7 @@ from xymphony_contracts.provider import ProviderErrorCode
 from xymphony_contracts.tts import TTSRequest
 from xymphony_providers.elevenlabs_tts import (
     ElevenLabsTTSProvider,
+    _default_stream_factory,
     _normalize_elevenlabs_error,
 )
 from xymphony_runtime.cancellation import EventCancellationToken
@@ -25,10 +26,16 @@ class _MockStream:
 
 @pytest.mark.asyncio
 async def test_elevenlabs_adapter_normalizes_stream_chunks() -> None:
+    resolved_voices: list[str] = []
+
+    def stream_factory(_key: str, request: TTSRequest) -> _MockStream:
+        resolved_voices.append(request.voice_ref)
+        return _MockStream()
+
     provider = ElevenLabsTTSProvider(
         api_key=_SECRET,
-        default_voice_ref="voice_default",
-        stream_factory=lambda _key, _request: _MockStream(),
+        default_voice_ref="configured-elevenlabs-voice",
+        stream_factory=stream_factory,
     )
     request = TTSRequest(
         provider_key="elevenlabs",
@@ -36,6 +43,7 @@ async def test_elevenlabs_adapter_normalizes_stream_chunks() -> None:
         text="hello",
     )
     chunks = [chunk async for chunk in provider.stream(request, cancel=EventCancellationToken())]
+    assert resolved_voices == ["configured-elevenlabs-voice"]
     assert len(chunks) == 3
     assert chunks[0].is_final is False
     assert chunks[-1].is_final is True
@@ -53,3 +61,29 @@ def test_normalize_auth_error_does_not_leak_key() -> None:
 def test_provider_requires_api_key() -> None:
     with pytest.raises(ValueError, match="ELEVENLABS_API_KEY"):
         ElevenLabsTTSProvider(api_key="", default_voice_ref="voice_default")
+
+
+def test_default_stream_factory_requests_clearer_speech(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    class FakeTextToSpeech:
+        def stream(self, **kwargs: object) -> list[bytes]:
+            captured.update(kwargs)
+            return [b"pcm"]
+
+    class FakeElevenLabs:
+        def __init__(self, *, api_key: str) -> None:
+            assert api_key == _SECRET
+            self.text_to_speech = FakeTextToSpeech()
+
+    monkeypatch.setattr("elevenlabs.client.ElevenLabs", FakeElevenLabs)
+    request = TTSRequest(
+        provider_key="elevenlabs",
+        voice_ref="voice-id",
+        text="hello",
+        params={"speed": 0.85},
+    )
+
+    assert list(_default_stream_factory(_SECRET, request)) == [b"pcm"]
+    voice_settings = captured["voice_settings"]
+    assert getattr(voice_settings, "speed") == 0.85

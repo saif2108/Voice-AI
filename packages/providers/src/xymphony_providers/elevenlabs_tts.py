@@ -54,9 +54,14 @@ class ElevenLabsTTSProvider:
         *,
         cancel: CancellationToken,
     ) -> AsyncIterator[TTSStreamChunk]:
-        voice_ref = request.voice_ref or self._default_voice_ref
+        voice_ref = (
+            self._default_voice_ref
+            if request.voice_ref in {"", "voice_default"}
+            else request.voice_ref
+        )
         try:
-            audio_stream = self._stream_factory(self._api_key, request)
+            resolved_request = request.model_copy(update={"voice_ref": voice_ref})
+            audio_stream = self._stream_factory(self._api_key, resolved_request)
             last_index = -1
             for index, chunk_bytes in enumerate(audio_stream):
                 if cancel.cancelled:
@@ -90,6 +95,7 @@ class ElevenLabsTTSProvider:
 
 def _default_stream_factory(api_key: str, request: TTSRequest) -> Iterable[bytes]:
     from elevenlabs.client import ElevenLabs
+    from elevenlabs.types import VoiceSettings
 
     voice_ref = request.voice_ref
     model_id = request.params.get("model_id")
@@ -101,6 +107,9 @@ def _default_stream_factory(api_key: str, request: TTSRequest) -> Iterable[bytes
     }
     if isinstance(model_id, str) and model_id:
         kwargs["model_id"] = model_id
+    speed = request.params.get("speed", 0.85)
+    if isinstance(speed, int | float) and not isinstance(speed, bool):
+        kwargs["voice_settings"] = VoiceSettings(speed=float(speed))
     client = ElevenLabs(api_key=api_key)
     stream: Iterable[bytes] = client.text_to_speech.stream(**kwargs)
     return stream

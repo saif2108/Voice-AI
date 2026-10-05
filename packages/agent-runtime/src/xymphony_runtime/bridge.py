@@ -60,6 +60,7 @@ class RuntimeMediaBridge:
         self._runtime_events: list[Event] = []
         self._runtime_event_handlers: list[RuntimeEventHandler] = []
         self._background_tasks: set[asyncio.Task[None]] = set()
+        self._tts_output_lock = asyncio.Lock()
         self._runtime_listener_registered = False
         self._transport_handlers_registered = False
         self._output_chunk_indexes: dict[str, int] = {}
@@ -249,6 +250,13 @@ class RuntimeMediaBridge:
             )
 
     async def _publish_tts_output(self, event: Event) -> None:
+        # Runtime TTS events arrive in order, but each event is dispatched as a
+        # separate task. Serialize transport writes so audio frames cannot be
+        # reordered while the LiveKit source awaits its internal queue.
+        async with self._tts_output_lock:
+            await self._publish_tts_output_serial(event)
+
+    async def _publish_tts_output_serial(self, event: Event) -> None:
         if not self._voice_output_enabled():
             return
         if event.turn_id is None:

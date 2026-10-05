@@ -57,6 +57,7 @@ export default function VoicePage() {
   const [ttsVoice, setTtsVoice] = useState("voice_default");
   const [customVoice, setCustomVoice] = useState("");
   const [ttsModelId, setTtsModelId] = useState("eleven_flash_v2");
+  const [ttsSpeed, setTtsSpeed] = useState(0.85);
   const [outputFormat, setOutputFormat] = useState("pcm_16000");
 
   const loadData = useCallback(async () => {
@@ -95,6 +96,9 @@ export default function VoicePage() {
         if (version.tts?.params?.model_id && typeof version.tts.params.model_id === "string") {
           setTtsModelId(version.tts.params.model_id);
         }
+        if (typeof version.tts?.params?.speed === "number") {
+          setTtsSpeed(version.tts.params.speed);
+        }
         if (version.tts?.params?.output_format && typeof version.tts.params.output_format === "string") {
           setOutputFormat(version.tts.params.output_format);
         }
@@ -122,6 +126,7 @@ export default function VoicePage() {
 
     const ttsParams: Record<string, unknown> = {};
     if (ttsModelId.trim()) ttsParams.model_id = ttsModelId.trim();
+    ttsParams.speed = ttsSpeed;
     if (outputFormat.trim()) ttsParams.output_format = outputFormat.trim();
 
     try {
@@ -268,6 +273,25 @@ export default function VoicePage() {
                   <option value="eleven_turbo_v2_5">eleven_turbo_v2_5 (Balanced)</option>
                   <option value="eleven_multilingual_v2">eleven_multilingual_v2 (Multi-language)</option>
                 </select>
+              </div>
+
+              <div>
+                <label htmlFor="tts-speed" className="mb-2 block text-[12px] font-medium text-neutral-700">
+                  Speaking speed <span className="font-normal text-neutral-500">{ttsSpeed.toFixed(2)}×</span>
+                </label>
+                <input
+                  id="tts-speed"
+                  type="range"
+                  min="0.75"
+                  max="1.15"
+                  step="0.05"
+                  value={ttsSpeed}
+                  onChange={(event) => setTtsSpeed(Number(event.target.value))}
+                  className="h-10 w-full accent-neutral-950"
+                />
+                <p className="mt-1.5 text-[11px] text-neutral-400">
+                  Lower the speed for clearer spoken replies.
+                </p>
               </div>
             </div>
 

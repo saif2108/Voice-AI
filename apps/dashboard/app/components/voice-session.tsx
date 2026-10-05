@@ -59,6 +59,7 @@ export default function VoiceSession({
   const workerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mounted = useRef(true);
   const onConversationChangedRef = useRef(onConversationChanged);
+  const sessionStatusTimer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => { onConversationChangedRef.current = onConversationChanged; }, [onConversationChanged]);
 
@@ -67,9 +68,15 @@ export default function VoiceSession({
     workerTimer.current = null;
   }, []);
 
+  const clearSessionStatusTimer = useCallback(() => {
+    if (sessionStatusTimer.current) clearInterval(sessionStatusTimer.current);
+    sessionStatusTimer.current = null;
+  }, []);
+
   const disconnect = useCallback(async () => {
     generation.current += 1;
     clearWorkerTimer();
+    clearSessionStatusTimer();
     const room = roomRef.current;
     roomRef.current = null;
     if (room) {
@@ -86,7 +93,7 @@ export default function VoiceSession({
       element.remove();
     }
     audioElements.current.clear();
-  }, [clearWorkerTimer]);
+  }, [clearSessionStatusTimer, clearWorkerTimer]);
 
   useEffect(() => {
     mounted.current = true;
@@ -210,6 +217,27 @@ export default function VoiceSession({
           void disconnect().then(() => { if (mounted.current) setPhase("error"); });
         }
       }, 60_000);
+
+      sessionStatusTimer.current = setInterval(() => {
+        if (generation.current !== attempt) return;
+        void fetch(`${API_BASE_URL}/v1/projects/${projectId}/sessions/${sessionId}`)
+          .then(async (statusResponse) => {
+            if (!statusResponse.ok || generation.current !== attempt) return;
+            const session: { status?: string } = await statusResponse.json();
+            if (session.status !== "failed" && session.status !== "completed" && session.status !== "terminated") return;
+            clearWorkerTimer();
+            await disconnect();
+            if (mounted.current) {
+              setError(session.status === "failed"
+                ? "The voice worker could not start. Check the published agent's provider credentials and model settings."
+                : "This session has ended. Create a new session to continue.");
+              setPhase("error");
+            }
+          })
+          .catch(() => {
+            // Keep the room alive through transient status-check failures.
+          });
+      }, 2_000);
 
       stage = "microphone";
       const microphone = room.localParticipant.setMicrophoneEnabled(true, {

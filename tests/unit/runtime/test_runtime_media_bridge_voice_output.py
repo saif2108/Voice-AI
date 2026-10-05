@@ -9,6 +9,7 @@ from tests.unit.runtime.bridge_helpers import bridge_transport_config, make_brid
 from tests.unit.runtime.voice_helpers import make_voice_bridge, make_voice_runtime
 
 from xymphony_contracts.stt import STTTranscriptChunk
+from xymphony_contracts.media_transport import TransportAudioOutputFrame
 from xymphony_providers.fake_tts import FakeTTSProvider
 from xymphony_realtime import FakeMediaTransport
 from xymphony_runtime import RuntimeInput
@@ -23,6 +24,13 @@ class EventTransport(FakeMediaTransport):
 
     def publish_runtime_event(self, payload: dict[str, str | bool]) -> None:
         self.client_events.append(payload)
+
+
+class DelayedFirstFrameTransport(FakeMediaTransport):
+    async def publish_audio_output(self, frame: TransportAudioOutputFrame) -> None:
+        if frame.chunk_index == 0:
+            await asyncio.sleep(0.02)
+        await super().publish_audio_output(frame)
 
 
 @pytest.mark.asyncio
@@ -178,6 +186,31 @@ async def test_multiple_tts_chunks_preserve_ordering() -> None:
     assert indexes == [0, 1, 2]
     data_frames = [frame.data for frame in transport.published_output_frames]
     assert data_frames == [b"\x01", b"\x02", b"\x03"]
+
+    await bridge.shutdown()
+    await run_task
+
+
+@pytest.mark.asyncio
+async def test_livekit_tts_writes_are_serialized_even_when_a_frame_is_delayed() -> None:
+    transport = DelayedFirstFrameTransport()
+    bridge = make_bridge(
+        transport=transport,
+        runtime=make_voice_runtime(
+            llm_chunks=["ok"],
+            tts_provider=FakeTTSProvider(
+                chunks=["a", "b", "c"],
+                chunk_audio={"a": b"\x01", "b": b"\x02", "c": b"\x03"},
+            ),
+        ),
+    )
+    run_task = asyncio.create_task(bridge.run(bridge_transport_config()))
+    await asyncio.sleep(0)
+    await bridge.handle_input(RuntimeInput.text_input("ordered"))
+    await asyncio.sleep(0.05)
+
+    assert [frame.chunk_index for frame in transport.published_output_frames] == [0, 1, 2]
+    assert [frame.data for frame in transport.published_output_frames] == [b"\x01", b"\x02", b"\x03"]
 
     await bridge.shutdown()
     await run_task

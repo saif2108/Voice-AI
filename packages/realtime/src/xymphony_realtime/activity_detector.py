@@ -12,7 +12,9 @@ class AudioActivityDetector:
     def __init__(
         self,
         *,
-        threshold_rms: float = 450.0,
+        # Keep the floor low enough for close-mic speech at reduced input
+        # gain. The onset duration below still filters isolated clicks.
+        threshold_rms: float = 250.0,
         speech_start_ms: int = 40,
         silence_end_ms: int = 700,
     ) -> None:
