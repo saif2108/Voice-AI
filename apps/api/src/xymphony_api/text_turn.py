@@ -36,7 +36,8 @@ from xymphony_contracts.workflow import WorkflowGraph, WorkflowVersionStatus
 from xymphony_providers.registry import create_llm_provider, normalize_llm_provider_key
 from xymphony_rag.embeddings import LocalEmbeddingProvider
 from xymphony_rag.retrieval import RetrievalResult
-from xymphony_runtime import AgentRuntime, LLMRuntimeConfig, RuntimeContext, RuntimeInput
+from xymphony_runtime import AgentRuntime, LLMRuntimeConfig, RuntimeContext
+from xymphony_runtime.channels import TextChannelAdapter
 from xymphony_runtime.rag_config import RAGRuntimeConfig, Retriever
 from xymphony_tools import ToolRegistry, build_agent_tool_registry
 from xymphony_tools.builtins import create_default_tool_registry
@@ -259,9 +260,9 @@ async def run_text_turn(
         workflow_run_store=workflow_store,
         operation_recorder=PostgresOperationRecorder(get_session_factory(get_settings())),
     )
-    await runtime.start()
+    channel_adapter = TextChannelAdapter(runtime)
     try:
-        await asyncio.wait_for(runtime.handle_input(RuntimeInput.text_input(content)), timeout=90)
+        await asyncio.wait_for(channel_adapter.send(content), timeout=90)
     except TimeoutError as exc:
         await runtime.stop(reason="worker_draining")
         sql.rollback()

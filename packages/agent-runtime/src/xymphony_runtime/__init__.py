@@ -1,6 +1,12 @@
 """Xymphony agent runtime (session orchestration). Not LiveKit Agents."""
 
 from xymphony_runtime.bridge import RuntimeMediaBridge
+from xymphony_runtime.channels import (
+    ChannelAdapter,
+    LiveKitVoiceChannelAdapter,
+    TextChannelAdapter,
+    create_channel_adapter,
+)
 from xymphony_runtime.context import RuntimeContext
 from xymphony_runtime.context_budget import ContextBudgetPolicy
 from xymphony_runtime.errors import (
@@ -46,6 +52,10 @@ from xymphony_runtime.worker import RuntimeWorkerSession
 
 __all__ = [
     "AgentRuntime",
+    "ChannelAdapter",
+    "LiveKitVoiceChannelAdapter",
+    "TextChannelAdapter",
+    "create_channel_adapter",
     "ContextBudgetExceededError",
     "ContextBudgetPolicy",
     "ConversationSummarizer",

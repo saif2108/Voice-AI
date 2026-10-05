@@ -24,7 +24,7 @@ from xymphony_contracts.media_transport import (
     TransportParticipantEventKind,
 )
 from xymphony_realtime import LiveKitCredentials, LiveKitMediaTransport, mint_participant_token
-from xymphony_runtime import RuntimeWorkerSession
+from xymphony_runtime.channels import LiveKitVoiceChannelAdapter
 from xymphony_runtime_worker.bootstrap import build_voice_worker_from_db
 
 load_dotenv()
@@ -113,7 +113,7 @@ async def run_worker(
         components = build_voice_worker_from_db(sql, session_id, transport=transport)
         resolved_room = room or components.session.livekit_room or "xymphony-dev"
         config = build_transport_config(room=resolved_room, identity=identity)
-        worker = RuntimeWorkerSession(components.bridge)
+        worker = LiveKitVoiceChannelAdapter(components.bridge)
         idle_task: asyncio.Task[None] | None = None
         assignment_task: asyncio.Task[None] | None = None
         participants: set[str] = set()

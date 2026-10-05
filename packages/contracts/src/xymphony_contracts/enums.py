@@ -44,12 +44,17 @@ class MessageRole(StrEnum):
 
 
 class Channel(StrEnum):
-    """Transport channel. Prototype 1 uses playground only."""
+    """User-facing surface. Independent of text or audio modality."""
 
     PLAYGROUND = "playground"
     WEB_EMBED = "web_embed"
     PUBLIC_API = "public_api"
     TELEPHONY = "telephony"
+
+
+class Modality(StrEnum):
+    TEXT = "text"
+    AUDIO = "audio"
 
 
 class ContentPartType(StrEnum):
