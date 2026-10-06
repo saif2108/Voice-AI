@@ -60,7 +60,7 @@ from xymphony_runtime.memory_config import (
     MemoryStore,
     format_memory_context,
 )
-from xymphony_runtime.observability import OperationRecorder, observe
+from xymphony_runtime.observability import ObservationOutcome, OperationRecorder, observe
 from xymphony_runtime.rag_config import (
     RAGRuntimeConfig,
     RetrievalResult,
@@ -667,8 +667,10 @@ class AgentRuntime:
     ) -> str | None:
         with observe(
             self._context, "rag.retrieve", recorder=self._operation_recorder, turn_id=turn_id
-        ):
-            return await self._retrieve_knowledge_impl(text=text, cancel=cancel, turn_id=turn_id)
+        ) as outcome:
+            return await self._retrieve_knowledge_impl(
+                text=text, cancel=cancel, turn_id=turn_id, outcome=outcome
+            )
 
     async def _retrieve_knowledge_impl(
         self,
@@ -676,6 +678,7 @@ class AgentRuntime:
         text: str,
         cancel: EventCancellationToken,
         turn_id: UUID,
+        outcome: ObservationOutcome,
     ) -> str | None:
         if not self.rag_enabled or not text.strip():
             return None
@@ -696,6 +699,7 @@ class AgentRuntime:
 
             results: list[RetrievalResult] = await asyncio.wait_for(_do_retrieve(), timeout=timeout)
         except TimeoutError:
+            outcome.fail("rag_retrieval_timeout")
             logger.warning(
                 "rag_retrieval_timeout",
                 extra={
@@ -706,6 +710,7 @@ class AgentRuntime:
             )
             return None
         except Exception as exc:
+            outcome.fail("rag_retrieval_failed")
             logger.warning(
                 "rag_retrieval_failed",
                 extra={

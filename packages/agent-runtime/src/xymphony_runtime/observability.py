@@ -17,6 +17,7 @@ from typing import Protocol
 from uuid import UUID, uuid4
 
 from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 
 from xymphony_runtime.context import RuntimeContext
 
@@ -57,6 +58,16 @@ class OperationRecorder(Protocol):
     def record(self, summary: OperationSummary) -> None: ...
 
 
+@dataclass
+class ObservationOutcome:
+    """Allow a recovered operation failure to be reflected in its trace."""
+
+    error_code: str | None = None
+
+    def fail(self, code: str) -> None:
+        self.error_code = code
+
+
 @contextmanager
 def observe(
     context: RuntimeContext,
@@ -65,7 +76,7 @@ def observe(
     recorder: OperationRecorder | None = None,
     turn_id: UUID | None = None,
     attributes: Mapping[str, str | int | float | bool] | None = None,
-) -> Iterator[None]:
+) -> Iterator[ObservationOutcome]:
     """Nest spans across awaits and emit a bounded summary on exit."""
     started_at = datetime.now(UTC)
     started = perf_counter()
@@ -75,6 +86,7 @@ def observe(
     status = "ok"
     error_code: str | None = None
     safe_attributes = dict(attributes or {})
+    outcome = ObservationOutcome()
     scope = None
     span = None
     try:
@@ -90,7 +102,7 @@ def observe(
             scope = None
             span = None
         try:
-            yield
+            yield outcome
         except BaseException as exc:
             status = "error"
             error_code = getattr(exc, "code", type(exc).__name__)
@@ -101,6 +113,14 @@ def observe(
                     logger.warning("otel_record_exception_failed", exc_info=True)
             raise
     finally:
+        if outcome.error_code is not None and status != "error":
+            status = "error"
+            error_code = outcome.error_code
+        if span is not None and status == "error":
+            try:
+                span.set_status(Status(StatusCode.ERROR, str(error_code or "operation failed")))
+            except Exception:
+                logger.warning("otel_span_status_failed", exc_info=True)
         if scope is not None:
             try:
                 scope.__exit__(None, None, None)

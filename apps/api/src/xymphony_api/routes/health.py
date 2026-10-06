@@ -11,3 +11,10 @@ router = APIRouter(tags=["health"])
 def health(session: Session = Depends(get_db_session)) -> HealthResponse:
     database = check_database(session)
     return HealthResponse(status="ok", database=database)
+
+
+@router.get("/v1/ready", response_model=HealthResponse)
+def ready(session: Session = Depends(get_db_session)) -> HealthResponse:
+    """Report readiness only after the application can reach PostgreSQL."""
+    database = check_database(session)
+    return HealthResponse(status="ok", database=database)

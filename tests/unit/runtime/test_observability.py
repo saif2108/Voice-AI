@@ -52,3 +52,11 @@ def test_observe_records_error_without_swallowing_exception() -> None:
             raise ValueError("failed")
     assert recorder.items[0].status == "error"
     assert recorder.items[0].error_code == "ValueError"
+
+
+def test_observe_records_recovered_failure() -> None:
+    recorder = Recorder()
+    with observe(_context(), "rag.retrieve", recorder=recorder) as outcome:
+        outcome.fail("rag_retrieval_timeout")
+    assert recorder.items[0].status == "error"
+    assert recorder.items[0].error_code == "rag_retrieval_timeout"
