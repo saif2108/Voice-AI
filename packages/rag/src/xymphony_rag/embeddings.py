@@ -12,51 +12,24 @@ class LocalEmbeddingProvider:
 
             self._model = SentenceTransformer(model_name)
         except Exception as exc:
-            logger.warning(
-                "SentenceTransformer('%s') could not be initialized (%s); "
-                "using deterministic fallback embeddings.",
-                model_name,
-                exc,
-            )
-            self._model = None
+            raise RuntimeError(
+                f"Embedding model {model_name} could not initialize. "
+                "Repair the local sentence-transformers environment and model cache."
+            ) from exc
 
     @property
     def is_fallback(self) -> bool:
         """Indicates whether the provider is operating in fallback mode."""
-        return self._model is None
+        return False
 
     def embed(self, text: str) -> list[float]:
         """Create an embedding for one piece of text."""
-        if self._model is not None:
-            return self._model.encode(
-                text,
-                normalize_embeddings=True,
-            ).tolist()
-
-        # Deterministic 384-dimensional fallback when model cannot be loaded
-        import hashlib
-        import math
-
-        h = hashlib.sha256(text.encode("utf-8")).digest()
-        vec = [(b / 255.0) - 0.5 for b in h]
-        while len(vec) < 384:
-            h = hashlib.sha256(bytes(h)).digest()
-            vec.extend([(b / 255.0) - 0.5 for b in h])
-        vec = vec[:384]
-        norm = math.sqrt(sum(x * x for x in vec)) or 1.0
-        return [x / norm for x in vec]
+        return self._model.encode(text, normalize_embeddings=True).tolist()
 
     def embed_many(self, texts: list[str]) -> list[list[float]]:
         """Create embeddings for multiple pieces of text."""
         if not texts:
             return []
 
-        if self._model is not None:
-            embeddings = self._model.encode(
-                texts,
-                normalize_embeddings=True,
-            )
-            return embeddings.tolist()
-
-        return [self.embed(t) for t in texts]
+        return self._model.encode(texts, normalize_embeddings=True).tolist()
 

@@ -13,6 +13,7 @@ from xymphony_contracts.stt import STTAudioFrame, STTRequest, STTTranscriptChunk
 _ASSEMBLYAI_PROVIDER_KEY = "assemblyai"
 _ASSEMBLYAI_MIN_CHUNK_MS = 50
 _ASSEMBLYAI_TARGET_CHUNK_MS = 100
+_CONNECT_TIMEOUT_SECONDS = 15.0
 
 class _StreamingSession(Protocol):
     async def start(self, *, model: str, sample_rate_hz: int) -> None: ...
@@ -107,7 +108,9 @@ class AssemblyAISTTProvider:
                 raise
 
         try:
-            await session.start(model=model, sample_rate_hz=sample_rate_hz)
+            await asyncio.wait_for(
+                session.start(model=model, sample_rate_hz=sample_rate_hz), _CONNECT_TIMEOUT_SECONDS
+            )
             send_task = asyncio.create_task(_send_audio())
 
             async for chunk in session.transcripts():
@@ -126,13 +129,13 @@ class AssemblyAISTTProvider:
                 send_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await send_task
-            await session.close()
+            await asyncio.wait_for(session.close(), 10)
 
 
 class _AssemblyAISession:
     def __init__(self, api_key: str) -> None:
         self._api_key = api_key
-        self._queue: asyncio.Queue[STTTranscriptChunk | None] = asyncio.Queue()
+        self._queue: asyncio.Queue[STTTranscriptChunk | ProviderError | None] = asyncio.Queue()
         self._client: Any = None
         self._connected = False
 
@@ -168,13 +171,9 @@ class _AssemblyAISession:
 
         async def on_error(_client: Any, event: Any) -> None:
             message = getattr(event, "error", None) or "provider error"
-            await self._queue.put(None)
-            raise ProviderError(
-                code=ProviderErrorCode.PROVIDER,
-                message=str(message),
-                provider_key=_ASSEMBLYAI_PROVIDER_KEY,
-                retryable=False,
-            )
+            # SDK callbacks run in their own task. Queue the error so the
+            # runtime consumer receives it instead of silently ending STT.
+            await self._queue.put(_normalize_assemblyai_error(Exception(str(message))))
 
         self._client.on(RealTimeEvents.Turn, on_turn)
         self._client.on(RealTimeEvents.Error, on_error)
@@ -207,6 +206,8 @@ class _AssemblyAISession:
             chunk = await self._queue.get()
             if chunk is None:
                 return
+            if isinstance(chunk, ProviderError):
+                raise chunk
             yield chunk
 
     async def close(self) -> None:
@@ -252,14 +253,14 @@ def _normalize_assemblyai_error(exc: Exception) -> ProviderError:
             provider_key=_ASSEMBLYAI_PROVIDER_KEY,
             retryable=False,
         )
-    if "429" in message or "rate limit" in message:
+    if "429" in message or "rate limit" in message or "too many concurrent" in message:
         return ProviderError(
             code=ProviderErrorCode.RATE_LIMIT,
             message="rate limit exceeded",
             provider_key=_ASSEMBLYAI_PROVIDER_KEY,
             retryable=True,
         )
-    if "timeout" in message or "connection" in message:
+    if isinstance(exc, TimeoutError) or "timeout" in message or "connection" in message:
         return ProviderError(
             code=ProviderErrorCode.TIMEOUT,
             message="connection failed",
@@ -268,7 +269,7 @@ def _normalize_assemblyai_error(exc: Exception) -> ProviderError:
         )
     return ProviderError(
         code=ProviderErrorCode.UNKNOWN,
-        message=str(exc),
+        message="Speech recognition provider failed",
         provider_key=_ASSEMBLYAI_PROVIDER_KEY,
         retryable=False,
     )

@@ -61,7 +61,7 @@ from xymphony_runtime import (
     STTRuntimeConfig,
     TTSRuntimeConfig,
 )
-from xymphony_runtime.rag_config import Retriever
+from xymphony_runtime.rag_config import RAGRuntimeConfig, Retriever
 from xymphony_runtime.workflow_engine import WorkflowRunStore
 from xymphony_tools import (
     ToolRegistry,
@@ -421,6 +421,7 @@ def build_voice_worker(
         summary_repository=summary_repository,
         tool_registry=resolved_tool_registry,
         retriever=retriever,
+        rag_config=RAGRuntimeConfig(timeout_seconds=15.0),
         workflow_graph=workflow_graph,
         workflow_version_id=session.workflow_version_id,
         workflow_run_store=workflow_run_store,

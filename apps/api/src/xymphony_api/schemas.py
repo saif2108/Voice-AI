@@ -221,14 +221,23 @@ class KnowledgeBaseCreateRequest(BaseModel):
 
 
 class DocumentCreateRequest(BaseModel):
-    name: str
-    content: str
+    name: str = Field(min_length=1, max_length=255)
+    content: str = Field(min_length=1, max_length=1_000_000)
+
+    @field_validator("name", "content")
+    @classmethod
+    def require_document_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Document name and content must not be blank")
+        return value.strip()
 
 
 class KnowledgeBaseDocumentResponse(BaseModel):
     id: UUID
     name: str
     created_at: datetime
+    indexed: bool = False
+    chunk_count: int = 0
 
 
 class KnowledgeBaseDocumentListResponse(BaseModel):

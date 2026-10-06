@@ -1,0 +1,167 @@
+"""Opt-in real provider audio loop. Synthetic speech replaces a physical microphone.
+
+No transport/STT/LLM/TTS mocks are used. Requires configured provider credentials.
+"""
+
+import asyncio
+import os
+from uuid import UUID
+
+import pytest
+from sqlalchemy import select
+
+from tests.integration.test_document_upload import FACTS
+from xymphony_api.models import ExecutionOperationRow, WorkerAssignmentRow
+from xymphony_contracts.media_transport import MediaTransportConfig, TransportAudioOutputFrame
+from xymphony_contracts.tts import TTSRequest
+from xymphony_providers.registry import create_tts_provider
+from xymphony_realtime import LiveKitMediaTransport
+from xymphony_runtime.cancellation import EventCancellationToken
+from xymphony_runtime_worker.main import run_worker
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    os.getenv("LIVE_RAG_VOICE_INTEGRATION") != "1",
+    reason="Set LIVE_RAG_VOICE_INTEGRATION=1 for paid real-provider verification",
+)
+async def test_real_audio_stt_rag_groq_tts_and_cleanup(client, project_id, db_session):
+    agent = client.post(
+        f"/v1/projects/{project_id}/agents", json={"name": "Live audio audit"}
+    ).json()
+    versions = f"/v1/projects/{project_id}/agents/{agent['id']}/versions"
+    version = client.post(
+        versions,
+        json={
+            "instructions": "Answer concisely using retrieved knowledge. Say if it has no answer.",
+            "llm": {"provider_key": "groq", "model": "openai/gpt-oss-20b", "params": {}},
+            "stt": {"provider_key": "assemblyai", "model": "universal-streaming", "params": {}},
+            "tts": {"provider_key": "elevenlabs", "voice_ref": "voice_default", "params": {}},
+        },
+    ).json()
+    kb = client.post(
+        f"/v1/projects/{project_id}/knowledge-bases", json={"name": "Live facts"}
+    ).json()
+    upload = client.post(
+        f"/v1/knowledge-bases/{kb['id']}/documents/upload",
+        files={"file": ("facts.txt", FACTS.encode(), "text/plain")},
+    )
+    assert upload.status_code == 201
+    assert (
+        client.post(
+            versions + f"/{version['id']}/knowledge-bases", json={"knowledge_base_id": kb["id"]}
+        ).status_code
+        == 201
+    )
+    assert client.post(versions + f"/{version['id']}/publish").status_code == 200
+    session = client.post(
+        f"/v1/projects/{project_id}/sessions",
+        json={
+            "agent_id": agent["id"],
+            "agent_version_id": version["id"],
+            "channel": "playground",
+        },
+    ).json()
+    session_id = UUID(session["id"])
+    path = f"/v1/projects/{project_id}/sessions/{session_id}"
+    question_provider = create_tts_provider("elevenlabs", voice_ref="voice_default")
+    pcm = bytearray()
+    async for chunk in question_provider.stream(
+        TTSRequest(
+            provider_key="elevenlabs",
+            voice_ref="voice_default",
+            text="What is the project code mentioned in your knowledge base?",
+        ),
+        cancel=EventCancellationToken(),
+    ):
+        if not chunk.is_final:
+            audio = question_provider.resolve_output_audio(chunk.audio_ref)
+            assert audio is not None and audio.sample_rate_hz == 16000
+            pcm.extend(audio.data)
+    assert len(pcm) > 3200
+
+    for cycle in range(2):
+        credentials = client.post(path + "/voice-token").json()
+        browser = LiveKitMediaTransport()
+        received = []
+        browser.on_audio_frame(lambda frame, frames=received: frames.append(frame))
+        task = asyncio.create_task(
+            run_worker(
+                room=credentials["room_name"],
+                identity="xymphony-worker-live-audit",
+                session_id=session_id,
+                idle_seconds=30,
+            )
+        )
+        try:
+            await asyncio.wait_for(
+                browser.connect(
+                    MediaTransportConfig(
+                        url=credentials["url"],
+                        token=credentials["token"],
+                        room_name=credentials["room_name"],
+                        participant_identity=credentials["identity"],
+                    )
+                ),
+                30,
+            )
+            for _ in range(150):
+                if browser.room.remote_participants:
+                    break
+                if task.done():
+                    task.result()
+                    pytest.fail("Worker ended before joining the room")
+                await asyncio.sleep(0.1)
+            assert browser.room.remote_participants
+            # Give track subscription time to finish before transmitting the utterance.
+            await asyncio.sleep(1)
+            utterance = bytes(pcm) + bytes(32000)  # One second of silence exercises VAD.
+            for index, offset in enumerate(range(0, len(utterance), 640)):
+                data = utterance[offset : offset + 640].ljust(640, b"\x00")
+                await browser.publish_audio_output(
+                    TransportAudioOutputFrame(
+                        data=data,
+                        sample_rate_hz=16000,
+                        channels=1,
+                        duration_ms=20,
+                        room_name=credentials["room_name"],
+                        chunk_index=index,
+                        is_final=False,
+                    )
+                )
+            for _ in range(300):
+                history = client.get(path + "/messages").json()["items"]
+                if len(history) >= 2 * (cycle + 1) and received:
+                    break
+                await asyncio.sleep(0.1)
+            assert len(history) >= 2 * (cycle + 1), "No persisted real voice exchange"
+            user_text = history[-2]["parts"][0]["payload"]["text"]
+            answer = history[-1]["parts"][0]["payload"]["text"]
+            assert "project code" in user_text.lower()
+            assert "zx" in answer.lower() and "4821" in answer
+            assert received and any(frame.data for frame in received), (
+                "No remote TTS audio received"
+            )
+            db_session.expire_all()
+            rag = list(
+                db_session.scalars(
+                    select(ExecutionOperationRow).where(
+                        ExecutionOperationRow.session_id == session_id,
+                        ExecutionOperationRow.kind == "rag.retrieve",
+                    )
+                )
+            )
+            assert rag and rag[-1].status == "ok" and rag[-1].attributes["chunk_count"] > 0
+            assert client.post(path + "/stop").status_code == 200
+            await asyncio.wait_for(task, 15)
+            db_session.expire_all()
+            assert db_session.get(WorkerAssignmentRow, session_id) is None
+        finally:
+            await browser.disconnect()
+            if not task.done():
+                client.post(path + "/stop")
+                try:
+                    await asyncio.wait_for(task, 15)
+                except TimeoutError:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)

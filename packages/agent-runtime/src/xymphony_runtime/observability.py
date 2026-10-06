@@ -63,6 +63,7 @@ class ObservationOutcome:
     """Allow a recovered operation failure to be reflected in its trace."""
 
     error_code: str | None = None
+    attributes: dict[str, str | int | float | bool] = field(default_factory=dict)
 
     def fail(self, code: str) -> None:
         self.error_code = code
@@ -113,6 +114,7 @@ def observe(
                     logger.warning("otel_record_exception_failed", exc_info=True)
             raise
     finally:
+        safe_attributes.update(outcome.attributes)
         if outcome.error_code is not None and status != "error":
             status = "error"
             error_code = outcome.error_code

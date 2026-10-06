@@ -15,6 +15,8 @@ from sqlalchemy import select
 from xymphony_api.config import Settings
 from xymphony_api.db import get_session_factory
 from xymphony_api.models import SessionRow, WorkerAssignmentRow, WorkflowRunRow
+from xymphony_api.repositories import AgentVersionKnowledgeBaseRepository
+from xymphony_api.text_turn import _embedding_provider
 from xymphony_api.worker_coordination import WorkerCoordinator
 from xymphony_contracts.enums import SessionStatus
 from xymphony_contracts.media_transport import (
@@ -101,6 +103,12 @@ async def run_worker(
         assigned_session = sql.get(SessionRow, session_id)
         if assigned_session is None:
             raise ValueError("Session not found")
+        if AgentVersionKnowledgeBaseRepository(sql).list_for_version(
+            agent_version_id=assigned_session.agent_version_id
+        ):
+            # Model initialization must not block the dispatcher or consume
+            # the 15-second assignment lease before heartbeat can start.
+            await asyncio.wait_for(asyncio.to_thread(_embedding_provider), timeout=45)
         worker_id = coordinator.register(
             organization_id=assigned_session.organization_id,
             project_id=assigned_session.project_id,

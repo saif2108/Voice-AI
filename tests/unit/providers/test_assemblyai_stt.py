@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 
 import pytest
 
@@ -76,6 +78,7 @@ async def test_assemblyai_adapter_normalizes_transcript_chunks() -> None:
     assert session.sent[0].duration_ms == 100
     assert session.sent[0].data == b"\x00\x01" * 10
 
+
 @pytest.mark.asyncio
 async def test_assemblyai_adapter_does_not_send_chunks_below_minimum() -> None:
     session = _MockSession()
@@ -101,6 +104,7 @@ async def test_assemblyai_adapter_does_not_send_chunks_below_minimum() -> None:
 
     assert session.sent == []
 
+
 def test_normalize_auth_error_does_not_leak_key() -> None:
     normalized = _normalize_assemblyai_error(Exception(f"401 unauthorized {_SECRET}"))
     assert normalized.code == ProviderErrorCode.AUTH
@@ -116,3 +120,75 @@ def test_normalize_rate_limit_error() -> None:
 def test_provider_requires_api_key() -> None:
     with pytest.raises(ValueError, match="ASSEMBLYAI_API_KEY"):
         AssemblyAISTTProvider(api_key="", model="universal-streaming")
+
+
+@pytest.mark.asyncio
+async def test_sdk_callback_error_reaches_runtime_and_closes_stream(monkeypatch) -> None:
+    from assemblyai.streaming.v3 import RealTimeEvents
+
+    from xymphony_contracts.provider import ProviderError
+
+    clients = []
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            self.handlers = {}
+            self.closed = False
+            clients.append(self)
+
+        def on(self, event, callback):
+            self.handlers[event] = callback
+
+        async def connect(self, params):
+            await self.handlers[RealTimeEvents.Error](
+                self, SimpleNamespace(error=f"Too many concurrent sessions {_SECRET}")
+            )
+
+        async def stream(self, data):
+            pass
+
+        async def disconnect(self, *, terminate):
+            self.closed = True
+
+    monkeypatch.setattr("assemblyai.streaming.v3.AsyncRealTimeTranscriber", Client)
+    provider = AssemblyAISTTProvider(api_key=_SECRET, model="universal-streaming")
+    for _ in range(2):
+        with pytest.raises(ProviderError) as error:
+            async for _chunk in provider.transcribe(
+                STTRequest(provider_key="assemblyai", model="universal-streaming"),
+                _audio(),
+                cancel=EventCancellationToken(),
+            ):
+                pass
+        assert error.value.code == ProviderErrorCode.RATE_LIMIT
+        assert _SECRET not in error.value.message
+    assert len(clients) == 2 and all(client.closed for client in clients)
+
+
+@pytest.mark.asyncio
+async def test_stt_connect_timeout_closes_the_session(monkeypatch):
+    from xymphony_contracts.provider import ProviderError
+
+    class StalledSession(_MockSession):
+        closed = False
+
+        async def start(self, **kwargs):
+            await asyncio.Event().wait()
+
+        async def close(self):
+            self.closed = True
+
+    session = StalledSession()
+    monkeypatch.setattr("xymphony_providers.assemblyai_stt._CONNECT_TIMEOUT_SECONDS", 0.01)
+    provider = AssemblyAISTTProvider(
+        api_key=_SECRET, model="universal-streaming", session_factory=lambda _key: session
+    )
+    with pytest.raises(ProviderError) as error:
+        async for _chunk in provider.transcribe(
+            STTRequest(provider_key="assemblyai", model="universal-streaming"),
+            _audio(),
+            cancel=EventCancellationToken(),
+        ):
+            pass
+    assert error.value.code == ProviderErrorCode.TIMEOUT
+    assert session.closed

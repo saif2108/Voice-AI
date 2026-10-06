@@ -29,6 +29,7 @@ from xymphony_contracts.media_transport import (
 from xymphony_realtime.activity_detector import AudioActivityDetector
 
 logger = logging.getLogger(__name__)
+_CONNECT_TIMEOUT_SECONDS = 30.0
 
 
 class LiveKitMediaTransport:
@@ -79,9 +80,12 @@ class LiveKitMediaTransport:
         self._register_room_handlers()
         await self._set_state(TransportConnectionState.CONNECTING)
         try:
-            await self._room.connect(config.url, config.token)
+            await asyncio.wait_for(
+                self._room.connect(config.url, config.token), timeout=_CONNECT_TIMEOUT_SECONDS
+            )
         except Exception as exc:
-            await self._emit_error("connect_failed", str(exc), retryable=True)
+            message = "LiveKit connection timed out" if isinstance(exc, TimeoutError) else str(exc)
+            await self._emit_error("connect_failed", message, retryable=True)
             await self._set_state(TransportConnectionState.FAILED)
             raise
         await self._set_state(TransportConnectionState.CONNECTED)

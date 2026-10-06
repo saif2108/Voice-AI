@@ -206,8 +206,7 @@ class RuntimeMediaBridge:
         }:
             return
         if event.type == EventType.TRANSCRIPT_FRAME and (
-            not isinstance(event.payload, TranscriptFramePayload)
-            or not event.payload.is_final
+            not isinstance(event.payload, TranscriptFramePayload) or not event.payload.is_final
         ):
             return
         turn_id = str(event.turn_id) if event.turn_id else ""
@@ -228,20 +227,24 @@ class RuntimeMediaBridge:
         try:
             result = publish(payload)
             if asyncio.iscoroutine(result):
-                async def send() -> None:
-                    try:
-                        await result
-                    except Exception:
+                # The task owns the actual coroutine even if teardown cancels
+                # it before it starts; a wrapper would leave it unawaited.
+                task = self._track_task(asyncio.create_task(result))
+
+                def completed(send_task: asyncio.Task[None]) -> None:
+                    if not send_task.cancelled() and send_task.exception() is not None:
+                        exception = send_task.exception()
+                        assert exception is not None
                         logger.warning(
                             "bridge_client_event_publish_failed",
                             extra={
                                 "session_id": str(event.session_id),
                                 "event_type": event.type.value,
                             },
-                            exc_info=True,
+                            exc_info=(type(exception), exception, exception.__traceback__),
                         )
 
-                self._track_task(asyncio.create_task(send()))
+                task.add_done_callback(completed)
         except Exception:
             logger.warning(
                 "bridge_client_event_publish_failed",

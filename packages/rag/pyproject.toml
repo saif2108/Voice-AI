@@ -5,6 +5,8 @@ description = "Knowledge retrieval and RAG components for Xymphony Voice"
 requires-python = ">=3.12"
 dependencies = [
     "sentence-transformers>=6.0.1",
+    # The 1.9 Windows wheel fails DLL initialization on the supported local host.
+    "scikit-learn>=1.7.2,<1.8; sys_platform == 'win32'",
 ]
 
 [build-system]

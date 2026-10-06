@@ -110,6 +110,16 @@ export default function VoiceSession({
   async function stop() {
     setPhase("disconnecting");
     await disconnect();
+    try {
+      const projectId = getProjectId();
+      const response = await fetch(`${API_BASE_URL}/v1/projects/${projectId}/sessions/${sessionId}/stop`, {
+        method: "POST", signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) throw await responseError(response);
+      onSessionChangedRef.current?.();
+    } catch (caught) {
+      if (mounted.current) setError(caught instanceof Error ? caught.message : "Could not stop the voice worker.");
+    }
     onConversationChangedRef.current();
     if (mounted.current) setPhase("idle");
   }
@@ -121,12 +131,17 @@ export default function VoiceSession({
     setTranscript("");
     const attempt = ++generation.current;
     let stage: "token" | "connect" | "microphone" = "token";
+    workerTimer.current = setTimeout(() => {
+      if (generation.current !== attempt) return;
+      setError("Voice startup timed out. Check that the runtime worker service is running and can connect to LiveKit.");
+      void disconnect().then(() => { if (mounted.current) setPhase("error"); });
+    }, 60_000);
     try {
       const projectId = getProjectId();
       if (!projectId) throw new Error("No project is selected. Sign in again to continue.");
       const response = await fetch(
         `${API_BASE_URL}/v1/projects/${projectId}/sessions/${sessionId}/voice-token`,
-        { method: "POST" },
+        { method: "POST", signal: AbortSignal.timeout(15_000) },
       );
       if (!response.ok) throw await responseError(response);
       const credentials: VoiceToken = await response.json();
@@ -207,29 +222,33 @@ export default function VoiceSession({
       room.on(RoomEvent.Disconnected, () => {
         if (generation.current === attempt && mounted.current) {
           setError("Voice connection ended. Start voice again to reconnect.");
-          setPhase("error");
+          void disconnect().then(() => { if (mounted.current) setPhase("error"); });
         }
       });
-      room.on(RoomEvent.Reconnecting, () => { if (generation.current === attempt) setPhase("connecting"); });
+      room.on(RoomEvent.Reconnecting, () => {
+        if (generation.current !== attempt) return;
+        setPhase("connecting");
+        clearWorkerTimer();
+        workerTimer.current = setTimeout(() => {
+          if (generation.current !== attempt) return;
+          setError("LiveKit reconnection timed out. Check your network and start voice again.");
+          void disconnect().then(() => { if (mounted.current) setPhase("error"); });
+        }, 30_000);
+      });
       room.on(RoomEvent.Reconnected, () => ready());
 
       stage = "connect";
-      await room.connect(credentials.url, credentials.token);
+      await room.connect(credentials.url, credentials.token, {
+        websocketTimeout: 15_000, peerConnectionTimeout: 20_000,
+      });
       if (generation.current !== attempt) { await room.disconnect(); return; }
       room.remoteParticipants.forEach((participant) => handleWorker(participant.identity));
-      workerTimer.current = setTimeout(() => {
-        if (generation.current === attempt && !workerPresent) {
-          setError("The voice worker did not join this session. Check that the voice worker service is running.");
-          void disconnect().then(() => { if (mounted.current) setPhase("error"); });
-        }
-      }, 60_000);
-
       sessionStatusTimer.current = setInterval(() => {
         if (generation.current !== attempt) return;
         void fetch(`${API_BASE_URL}/v1/projects/${projectId}/sessions/${sessionId}`)
           .then(async (statusResponse) => {
             if (!statusResponse.ok || generation.current !== attempt) return;
-            const session: { status?: string } = await statusResponse.json();
+            const session: { status?: string; error_code?: string } = await statusResponse.json();
             if (session.status !== "failed" && session.status !== "completed" && session.status !== "terminated" && session.status !== "paused") return;
             clearWorkerTimer();
             await disconnect();
@@ -237,6 +256,7 @@ export default function VoiceSession({
             if (mounted.current) {
               setError(session.status === "failed"
                 ? "The voice worker could not start. Check the published agent's provider credentials and model settings."
+                : session.error_code === "voice_worker_failed" ? "The voice worker failed to start. Check the worker logs and provider configuration."
                 : session.status === "paused" ? "This session is paused. Start voice again to resume it." : "This session has ended. Create a new session to continue.");
               setPhase("error");
             }
@@ -273,6 +293,7 @@ export default function VoiceSession({
       microphoneReady = true;
       ready();
     } catch (caught) {
+      if (generation.current !== attempt) return;
       const message = stage === "microphone"
         ? microphoneError(caught)
         : caught instanceof Error ? caught.message : "Voice could not connect.";

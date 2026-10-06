@@ -721,6 +721,9 @@ class AgentRuntime:
             )
             return None
 
+        outcome.attributes["chunk_count"] = len(results)
+        if results:
+            outcome.attributes["top_score"] = results[0].score
         if not results:
             return None
 

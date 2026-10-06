@@ -572,6 +572,9 @@ class DocumentChunkRepository:
                 KnowledgeBaseRow.project_id == AgentVersionRow.project_id,
                 KnowledgeBaseRow.organization_id == AgentVersionRow.organization_id,
                 DocumentChunkRow.embedding.is_not(None),
+                # BGE-small similarities below 0.5 are weak matches. Retain
+                # lexical matches for exact identifiers and rare terms.
+                (semantic_score >= 0.5) | (lexical_score > 0),
             )
             .order_by(combined_score.desc())
             .limit(limit)

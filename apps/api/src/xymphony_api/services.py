@@ -66,7 +66,6 @@ from xymphony_contracts.workflow import WorkflowGraph, WorkflowNodeType
 from xymphony_providers.groq_llm import groq_model_available
 from xymphony_providers.registry import normalize_llm_provider_key
 from xymphony_rag.chunking import chunk_text
-from xymphony_rag.embeddings import LocalEmbeddingProvider
 
 logger = get_logger(__name__)
 
@@ -1073,7 +1072,6 @@ class DocumentIngestionService:
     def __init__(self, session: Session) -> None:
         self._documents = DocumentRepository(session)
         self._chunks = DocumentChunkRepository(session)
-        self._embeddings = LocalEmbeddingProvider()
 
     def ingest_document(
         self,
@@ -1091,9 +1089,17 @@ class DocumentIngestionService:
         chunks = chunk_text(document.content)
 
         if not chunks:
-            return document
+            raise AppError(code="document_empty", message="Document must contain readable text.",
+                           status_code=422)
 
-        embeddings = self._embeddings.embed_many(chunks)
+        from xymphony_api.text_turn import _embedding_provider
+
+        try:
+            embeddings = _embedding_provider().embed_many(chunks)
+        except Exception as exc:
+            raise AppError(code="embedding_unavailable", status_code=503,
+                           message="Document indexing failed: the embedding model is unavailable. "
+                                   "Check the API embedding environment and model cache.") from exc
 
         chunk_data = [
             (index, content, embedding)

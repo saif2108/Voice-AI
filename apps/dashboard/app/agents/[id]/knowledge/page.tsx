@@ -7,15 +7,16 @@ import { BookOpen, Database, FileText, LoaderCircle, Plus, RefreshCw } from "luc
 import { API_BASE_URL, getProjectId, responseError } from "../../../lib/api";
 
 type KnowledgeBase = { id: string; project_id: string; name: string; description: string; created_at: string };
-type Document = { id: string; name: string; created_at: string };
+type Document = { id: string; name: string; created_at: string; indexed?: boolean; chunk_count?: number };
 type Version = { id: string; version_n: number; status: string };
-type PendingAction = "create-base" | "ingest-document" | "association" | null;
+type PendingAction = "create-base" | "ingest-document" | "upload-document" | "association" | null;
 
 const MAX_UPLOAD_SIZE = 10 * 1024 * 1024;
 const SUPPORTED_FILE_TYPES: Record<string, string[]> = {
   pdf: ["application/pdf"],
   docx: ["application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
   txt: ["text/plain"],
+  md: ["text/plain", "text/markdown"],
 };
 
 function formatDate(value: string) {
@@ -218,7 +219,7 @@ export default function KnowledgePage() {
     const allowedMimeTypes = SUPPORTED_FILE_TYPES[extension];
     if (!allowedMimeTypes || (file.type && !allowedMimeTypes.includes(file.type))) {
       setUploadFile(null);
-      setUploadError("Choose a PDF, DOCX, or TXT file.");
+      setUploadError("Choose a PDF, DOCX, TXT, or MD file.");
       return;
     }
     if (file.size > MAX_UPLOAD_SIZE) {
@@ -232,6 +233,26 @@ export default function KnowledgePage() {
       return;
     }
     setUploadFile(file);
+  }
+
+  async function uploadDocument() {
+    if (!uploadFile || !selectedBase || pending) return;
+    const knowledgeBaseId = selectedBase;
+    setPending("upload-document"); setUploadError(""); setNotice("");
+    try {
+      const body = new FormData();
+      body.append("file", uploadFile);
+      const response = await fetch(`${API_BASE_URL}/v1/knowledge-bases/${knowledgeBaseId}/documents/upload`, {
+        method: "POST", body,
+      });
+      if (!response.ok) throw await responseError(response);
+      const created = await response.json() as Document;
+      setUploadFile(null);
+      await loadDocuments(knowledgeBaseId);
+      setNotice(`“${created.name}” was uploaded and indexed in this knowledge base.`);
+    } catch (error) {
+      setUploadError(messageFor(error, "Document upload or indexing failed."));
+    } finally { setPending(null); }
   }
 
   function handleFileInput(event: ChangeEvent<HTMLInputElement>) {
@@ -315,12 +336,12 @@ export default function KnowledgePage() {
           <form onSubmit={ingestDocument} className="mt-4 space-y-3">
             <label className="block text-xs font-medium text-neutral-700">Document name<input required value={documentName} onChange={(event) => setDocumentName(event.target.value)} disabled={pending !== null || documentsLoading} className="mt-1.5 h-10 w-full rounded-md border border-neutral-300 px-3 text-sm font-normal disabled:bg-neutral-50" /></label>
             <label className="block text-xs font-medium text-neutral-700">Text content<textarea required value={content} onChange={(event) => setContent(event.target.value)} rows={7} disabled={pending !== null || documentsLoading} placeholder="Paste the text you want the agent to retrieve…" className="mt-1.5 min-h-36 w-full resize-y rounded-md border border-neutral-300 px-3 py-2 text-sm font-normal leading-6 disabled:bg-neutral-50" /></label>
-            <p className="text-[11px] leading-5 text-neutral-400">This API accepts pasted text, not file uploads. Ingestion status is not separately exposed.</p>
+            <p className="text-[11px] leading-5 text-neutral-400">Documents are chunked and indexed before the API reports success.</p>
             <button type="submit" disabled={!documentName.trim() || !content.trim() || pending !== null || documentsLoading} className="inline-flex h-9 items-center gap-2 rounded-md bg-neutral-950 px-3 text-sm font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50">{pending === "ingest-document" ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}{pending === "ingest-document" ? "Indexing…" : "Add and index text"}</button>
           </form>
           <div className="mt-5 border-t border-neutral-100 pt-5">
             <h3 className="text-sm font-semibold">Upload Document</h3>
-            <p className="mt-1 text-xs leading-5 text-neutral-500">Choose a PDF, DOCX, or TXT file (up to 10 MB). File upload is not connected to the document API yet.</p>
+            <p className="mt-1 text-xs leading-5 text-neutral-500">Choose a text-based PDF, DOCX, TXT, or MD file (up to 10 MB). Scanned PDFs require OCR.</p>
             <div
               onDragEnter={(event) => { event.preventDefault(); setIsDraggingFile(true); }}
               onDragOver={(event) => { event.preventDefault(); setIsDraggingFile(true); }}
@@ -328,7 +349,7 @@ export default function KnowledgePage() {
               onDrop={handleFileDrop}
               className={`mt-3 rounded-lg border border-dashed p-4 transition-colors sm:p-5 ${isDraggingFile ? "border-neutral-900 bg-neutral-100" : "border-neutral-300 bg-neutral-50"}`}
             >
-              <input ref={fileInput} id="document-file-input" type="file" accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain" onChange={handleFileInput} className="sr-only" aria-label="Choose a PDF, DOCX, or TXT document" />
+              <input ref={fileInput} id="document-file-input" type="file" accept=".pdf,.docx,.txt,.md" onChange={handleFileInput} disabled={pending !== null} className="sr-only" aria-label="Choose a PDF, DOCX, TXT, or MD document" />
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div className="min-w-0">
                   {uploadFile ? <>
@@ -336,7 +357,7 @@ export default function KnowledgePage() {
                     <p className="mt-1 text-xs text-neutral-500">{uploadFile.type || `${uploadFile.name.split(".").pop()?.toUpperCase()} file`} · {formatFileSize(uploadFile.size)}</p>
                   </> : <>
                     <p className="text-sm font-medium text-neutral-800">Drag a file here</p>
-                    <p className="mt-1 text-xs text-neutral-500">PDF, DOCX, or TXT · Maximum 10 MB</p>
+                    <p className="mt-1 text-xs text-neutral-500">PDF, DOCX, TXT, or MD · Maximum 10 MB</p>
                   </>}
                 </div>
                 <div className="flex shrink-0 flex-wrap gap-2">
@@ -346,18 +367,14 @@ export default function KnowledgePage() {
               </div>
             </div>
             {uploadError && <p role="alert" className="mt-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">{uploadError}</p>}
-            <div className="mt-3 rounded-md border border-amber-200 bg-amber-50 p-3">
-              <p role="status" className="text-sm font-medium text-amber-900">File upload isn’t available yet.</p>
-              <p className="mt-1 text-xs leading-5 text-amber-900">The document upload interface is ready, but this backend does not currently expose a file-upload endpoint. Your selected file has not been sent. Use the pasted-text form above to add a document.</p>
-            </div>
-            <button type="button" disabled className="mt-3 h-9 cursor-not-allowed rounded-md bg-neutral-200 px-3 text-sm font-medium text-neutral-500" title="Waiting for backend file-upload support">Upload unavailable</button>
+            <button type="button" onClick={() => void uploadDocument()} disabled={!uploadFile || pending !== null} className="mt-3 inline-flex h-9 items-center gap-2 rounded-md bg-neutral-900 px-3 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-50">{pending === "upload-document" && <LoaderCircle className="h-4 w-4 animate-spin" />}{pending === "upload-document" ? "Uploading and indexing…" : "Upload and index"}</button>
           </div>
           <div className="mt-7 border-t border-neutral-100 pt-5">
             <div className="flex flex-wrap items-center justify-between gap-3"><h3 className="text-sm font-semibold">Stored documents</h3><button type="button" onClick={() => void loadDocuments(selectedBase)} disabled={documentsLoading || pending !== null} className="rounded-md border border-neutral-200 px-2.5 py-1.5 text-xs text-neutral-700 hover:bg-neutral-50 disabled:opacity-50">{documentsLoading ? "Loading…" : "Refresh"}</button></div>
             {documentsLoading && <p role="status" className="mt-3 text-sm text-neutral-500"><LoaderCircle className="mr-2 inline h-4 w-4 animate-spin" />Loading documents…</p>}
             {documentsError && <div className="mt-3 rounded-md border border-red-200 bg-red-50 p-3"><p role="alert" className="text-sm text-red-800">{documentsError}</p><button type="button" disabled={documentsLoading} onClick={() => void loadDocuments(selectedBase)} className="mt-2 rounded border border-red-300 px-2.5 py-1.5 text-xs text-red-900 hover:bg-red-100 disabled:opacity-50">Retry</button></div>}
             {!documentsLoading && !documentsError && documents.length === 0 && <p className="mt-3 rounded-md bg-neutral-50 p-4 text-sm text-neutral-600">No documents in this knowledge base yet. Add text above to begin.</p>}
-            {documents.length > 0 && <ul className="mt-3 max-h-80 divide-y divide-neutral-100 overflow-y-auto rounded-md border border-neutral-100" aria-label="Stored documents">{documents.map((document) => <li key={document.id} className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-3"><span className="flex min-w-0 items-center gap-2 text-sm font-medium text-neutral-800"><FileText className="h-4 w-4 shrink-0 text-neutral-400" /><span className="break-all">{document.name}</span></span><time dateTime={document.created_at} className="text-xs text-neutral-400">{formatDate(document.created_at)}</time></li>)}</ul>}
+            {documents.length > 0 && <ul className="mt-3 max-h-80 divide-y divide-neutral-100 overflow-y-auto rounded-md border border-neutral-100" aria-label="Stored documents">{documents.map((document) => <li key={document.id} className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-3"><span className="flex min-w-0 items-center gap-2 text-sm font-medium text-neutral-800"><FileText className="h-4 w-4 shrink-0 text-neutral-400" /><span className="break-all">{document.name}</span><span className="shrink-0 text-xs font-normal text-neutral-500">{document.indexed ? `Indexed · ${document.chunk_count} chunks` : "Indexing not confirmed"}</span></span><time dateTime={document.created_at} className="text-xs text-neutral-400">{formatDate(document.created_at)}</time></li>)}</ul>}
           </div>
         </> : <p className="mt-4 rounded-md bg-neutral-50 p-4 text-sm text-neutral-600">Create and select a knowledge base before adding documents.</p>}
       </div>
