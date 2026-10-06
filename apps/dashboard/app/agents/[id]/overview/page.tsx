@@ -1,14 +1,12 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 "use client";
 
-import { getProjectId } from "../../../lib/api";
+import { API_BASE_URL, getProjectId, responseError } from "../../../lib/api";
 
 import Link from "next/link";
-import { ArrowLeft, CheckCircle2, Loader2, Play, Rocket, Sparkles } from "lucide-react";
+import { AlertCircle, ArrowLeft, CheckCircle2, Loader2, Play, RefreshCw, Rocket, Sparkles } from "lucide-react";
 import { useParams } from "next/navigation";
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
-
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 const DEFAULT_FORM = {
   name: "",
@@ -89,6 +87,8 @@ export default function AgentOverviewPage() {
   const [form, setForm] = useState(DEFAULT_FORM);
   const [tagInput, setTagInput] = useState("");
   const [savedFormSnapshot, setSavedFormSnapshot] = useState("");
+  const loadRequest = useRef(0);
+  const loadedAgentId = useRef("");
 
   const draftVersion = useMemo(
     () => versions.find((version) => version.status === "draft") ?? null,
@@ -96,6 +96,7 @@ export default function AgentOverviewPage() {
   );
 
   const loadAgentData = useCallback(async () => {
+    const request = ++loadRequest.current;
     if (!agentId) {
       setError("Missing agent id.");
       setLoading(false);
@@ -103,27 +104,28 @@ export default function AgentOverviewPage() {
     }
 
     try {
-      setLoading(true);
+      if (loadedAgentId.current !== agentId) setLoading(true);
       setError("");
+      const projectId = getProjectId();
+      if (!projectId) throw new Error("No project is selected. Sign in again to continue.");
+      const projectPath = `/v1/projects/${encodeURIComponent(projectId)}`;
+      const encodedAgentId = encodeURIComponent(agentId);
 
       const [agentResponse, versionsResponse] = await Promise.all([
-        fetch(`${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}`),
-        fetch(`${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}/versions`),
+        fetch(`${API_BASE_URL}${projectPath}/agents/${encodedAgentId}`),
+        fetch(`${API_BASE_URL}${projectPath}/agents/${encodedAgentId}/versions`),
       ]);
 
-      if (!agentResponse.ok) {
-        throw new Error(`Unable to load agent (${agentResponse.status}).`);
-      }
-
-      if (!versionsResponse.ok) {
-        throw new Error(`Unable to load agent versions (${versionsResponse.status}).`);
-      }
+      if (!agentResponse.ok) throw await responseError(agentResponse);
+      if (!versionsResponse.ok) throw await responseError(versionsResponse);
 
       const agentData: Agent = await agentResponse.json();
       const versionsData: { items?: AgentVersion[] } = await versionsResponse.json();
+      if (request !== loadRequest.current) return;
+      if (!Array.isArray(versionsData.items)) throw new Error("Agent versions could not be read. Please retry.");
 
-      const latestVersion = versionsData.items?.find((item) => item.status === "draft")
-        ?? versionsData.items?.[0]
+      const latestVersion = versionsData.items.find((item) => item.status === "draft")
+        ?? versionsData.items[0]
         ?? null;
 
       const loadedForm = {
@@ -142,20 +144,22 @@ export default function AgentOverviewPage() {
       };
 
       setAgent(agentData);
-      setVersions(versionsData.items ?? []);
+      setVersions(versionsData.items);
       setForm(loadedForm);
       setSavedFormSnapshot(JSON.stringify(loadedForm));
+      loadedAgentId.current = agentId;
     } catch (caughtError) {
-      setError(
-        caughtError instanceof Error ? caughtError.message : "Unable to load agent.",
-      );
+      if (request === loadRequest.current) {
+        setError(caughtError instanceof Error ? caughtError.message : "Unable to load agent.");
+      }
     } finally {
-      setLoading(false);
+      if (request === loadRequest.current) setLoading(false);
     }
   }, [agentId]);
 
   useEffect(() => {
     void loadAgentData();
+    return () => { loadRequest.current += 1; };
   }, [loadAgentData]);
 
   const hasUnsavedChanges = Boolean(savedFormSnapshot) && JSON.stringify(form) !== savedFormSnapshot;
@@ -364,17 +368,17 @@ export default function AgentOverviewPage() {
   }
 
   return (
-    <div className="mx-auto max-w-[1100px] px-8 py-10">
-      <div className="mb-8 flex items-center justify-between gap-4">
+    <div className="mx-auto max-w-[1100px] px-4 py-6 sm:px-6 sm:py-8 lg:px-8">
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-3 sm:mb-8">
         <Link
           href="/agents"
-          className="inline-flex items-center gap-2 text-[12px] text-neutral-500 transition-colors hover:text-neutral-900"
+          className="inline-flex items-center gap-2 rounded text-xs text-neutral-500 transition-colors hover:text-neutral-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900"
         >
           <ArrowLeft className="h-4 w-4" />
           Back to agents
         </Link>
 
-        <div className="flex items-center gap-2 text-[11px] text-neutral-500">
+        <div className="flex flex-wrap items-center gap-2 text-[11px] text-neutral-600" aria-live="polite">
           <Sparkles className="h-3.5 w-3.5" strokeWidth={1.8} />
           {draftVersion ? `Draft v${draftVersion.version_n}` : "No draft"}
           {hasUnsavedChanges && <span className="rounded-full bg-amber-100 px-2 py-0.5 font-medium text-amber-900">Unsaved changes</span>}
@@ -382,64 +386,76 @@ export default function AgentOverviewPage() {
       </div>
 
       {loading && (
-        <div className="rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-10 text-center text-[12px] text-neutral-500">
-          Loading agent builder...
+        <div role="status" className="flex items-center justify-center gap-2 rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-10 text-sm text-neutral-500">
+          <Loader2 className="h-4 w-4 animate-spin" />Loading agent configuration…
         </div>
       )}
 
       {!loading && error && (
-        <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-[12px] text-red-700">
-          {error}
+        <div role="alert" className="flex flex-col gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 sm:flex-row sm:items-center sm:justify-between">
+          <span className="flex min-w-0 items-start gap-2 break-words"><AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />{error}</span>
+          <button type="button" onClick={() => void loadAgentData()} disabled={loading} className="inline-flex shrink-0 items-center gap-2 self-start rounded-md px-2 py-1 text-xs font-medium underline underline-offset-2 hover:bg-red-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-900 disabled:opacity-50 sm:self-auto">
+            <RefreshCw className="h-3.5 w-3.5" />Retry loading
+          </button>
         </div>
       )}
 
       {!loading && !error && agent && (
-        <form onSubmit={handleSubmit} className="space-y-6">
-          <div className="rounded-xl border border-neutral-200 bg-white p-6 sm:p-8">
-            <div className="mb-6 flex items-start justify-between gap-4 border-b border-neutral-200 pb-5">
-              <div>
+        <form onSubmit={handleSubmit} className="space-y-4 sm:space-y-6">
+          <div className="rounded-xl border border-neutral-200 bg-white p-4 sm:p-6 lg:p-8">
+            <div className="mb-5 flex flex-col gap-3 border-b border-neutral-200 pb-5 sm:mb-6 sm:flex-row sm:items-start sm:justify-between">
+              <div className="min-w-0">
                 <p className="text-[11px] font-medium uppercase tracking-[0.12em] text-neutral-400">
                   Agent overview
                 </p>
-                <h1 className="mt-2 text-[28px] font-semibold tracking-[-0.04em]">
-                  {agent.name}
+                <h1 className="mt-2 break-words text-2xl font-semibold tracking-[-0.04em] sm:text-[28px]">
+                  {agent.name || "Unnamed agent"}
                 </h1>
+                <p className="mt-1 break-words text-sm text-neutral-500">{agent.description?.trim() || "No description yet."}</p>
               </div>
 
-              <div className="rounded-full border border-neutral-200 px-2.5 py-1 text-[10px] font-medium text-neutral-600">
-                {agent.status ?? "draft"}
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <span className="rounded-full border border-neutral-200 px-2.5 py-1 text-[10px] font-medium capitalize text-neutral-700">
+                  {agent.status || "Status unavailable"}
+                </span>
+                {draftVersion && <span className="rounded-full border border-amber-200 bg-amber-50 px-2.5 py-1 text-[10px] font-medium text-amber-900">Draft v{draftVersion.version_n}</span>}
               </div>
             </div>
 
-            <div className="grid gap-6 lg:grid-cols-[1.3fr_0.7fr]">
+            <div className="grid min-w-0 gap-5 lg:grid-cols-[1.3fr_0.7fr] lg:gap-6">
               <div className="space-y-6">
                 <div>
-                  <label className="mb-2 block text-[12px] font-medium text-neutral-700">
+                  <label htmlFor="agent-name" className="mb-2 block text-[12px] font-medium text-neutral-700">
                     Agent name
                   </label>
                   <input
                     value={form.name}
+                    id="agent-name"
+                    required
+                    maxLength={120}
                     onChange={(event) => updateForm("name", event.target.value)}
-                    className="h-10 w-full rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
+                    className="h-10 w-full min-w-0 rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus-visible:border-neutral-500 focus-visible:ring-2 focus-visible:ring-neutral-100"
                   />
                 </div>
 
                 <div>
-                  <label className="mb-2 block text-[12px] font-medium text-neutral-700">
+                  <label htmlFor="agent-description" className="mb-2 block text-[12px] font-medium text-neutral-700">
                     Description
                   </label>
                   <textarea
                     value={form.description}
+                    id="agent-description"
+                    maxLength={2000}
                     onChange={(event) => updateForm("description", event.target.value)}
                     rows={4}
-                    className="w-full resize-none rounded-lg border border-neutral-300 bg-white px-3 py-2.5 text-[13px] leading-6 outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
+                    className="w-full min-w-0 resize-y rounded-lg border border-neutral-300 bg-white px-3 py-2.5 text-[13px] leading-6 outline-none focus-visible:border-neutral-500 focus-visible:ring-2 focus-visible:ring-neutral-100"
                   />
                 </div>
 
                 <div>
-                  <label className="mb-2 block text-[12px] font-medium text-neutral-700">
+                  <span className="mb-2 block text-[12px] font-medium text-neutral-700">
                     Tags
-                  </label>
+                  </span>
                   <div className="rounded-lg border border-neutral-300 px-2 py-2">
                     <div className="flex flex-wrap items-center gap-2">
                       {form.tags.map((tag) => (
@@ -451,7 +467,8 @@ export default function AgentOverviewPage() {
                           <button
                             type="button"
                             onClick={() => removeTag(tag)}
-                            className="text-neutral-500 transition-colors hover:text-neutral-900"
+                            aria-label={`Remove tag ${tag}`}
+                            className="rounded text-neutral-500 transition-colors hover:text-neutral-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900"
                           >
                             ×
                           </button>
@@ -460,6 +477,7 @@ export default function AgentOverviewPage() {
 
                       <input
                         value={tagInput}
+                        aria-label="Add agent tag"
                         onChange={(event) => setTagInput(event.target.value)}
                         onKeyDown={(event) => {
                           if (event.key === "Enter" || event.key === ",") {
@@ -481,7 +499,7 @@ export default function AgentOverviewPage() {
                   Summary
                 </p>
 
-                <dl className="mt-4 space-y-3 text-[12px] text-neutral-600">
+                <dl className="mt-4 space-y-3 break-words text-[12px] text-neutral-600">
                   <div>
                     <dt className="text-neutral-400">Created</dt>
                     <dd className="mt-1 font-medium text-neutral-700">
@@ -499,15 +517,19 @@ export default function AgentOverviewPage() {
                   <div>
                     <dt className="text-neutral-400">Version</dt>
                     <dd className="mt-1 font-medium text-neutral-700">
-                      {draftVersion ? `Draft (${draftVersion.status})` : "Not created yet"}
+                      {draftVersion ? `Draft v${draftVersion.version_n} · not published` : versions.find((version) => version.status === "published") ? `Published v${versions.find((version) => version.status === "published")?.version_n}` : "No version created"}
                     </dd>
+                  </div>
+                  <div>
+                    <dt className="text-neutral-400">Tags</dt>
+                    <dd className="mt-1 font-medium text-neutral-700">{agent.tags?.length ? agent.tags.join(", ") : "None"}</dd>
                   </div>
                 </dl>
               </div>
             </div>
           </div>
 
-          <div className="rounded-xl border border-neutral-200 bg-white p-6 sm:p-8">
+          <div className="rounded-xl border border-neutral-200 bg-white p-4 sm:p-6 lg:p-8">
             <div className="mb-5">
               <p className="text-[11px] font-medium uppercase tracking-[0.12em] text-neutral-400">
                 Behavior
@@ -517,52 +539,56 @@ export default function AgentOverviewPage() {
               </h2>
             </div>
 
-            <div className="grid gap-6 lg:grid-cols-2">
+            <div className="grid min-w-0 gap-5 lg:grid-cols-2 lg:gap-6">
               <div>
-                <label className="mb-2 block text-[12px] font-medium text-neutral-700">
+                <label htmlFor="agent-instructions" className="mb-2 block text-[12px] font-medium text-neutral-700">
                   Instructions
                 </label>
                 <textarea
                   value={form.instructions}
+                  id="agent-instructions"
                   onChange={(event) => updateForm("instructions", event.target.value)}
                   rows={6}
-                  className="w-full resize-none rounded-lg border border-neutral-300 bg-white px-3 py-2.5 text-[13px] leading-6 outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
+                  className="w-full min-w-0 resize-y rounded-lg border border-neutral-300 bg-white px-3 py-2.5 text-[13px] leading-6 outline-none focus-visible:border-neutral-500 focus-visible:ring-2 focus-visible:ring-neutral-100"
                 />
               </div>
 
               <div>
-                <label className="mb-2 block text-[12px] font-medium text-neutral-700">
+                <label htmlFor="agent-personality" className="mb-2 block text-[12px] font-medium text-neutral-700">
                   Personality
                 </label>
                 <textarea
                   value={form.personality}
+                  id="agent-personality"
                   onChange={(event) => updateForm("personality", event.target.value)}
                   rows={6}
-                  className="w-full resize-none rounded-lg border border-neutral-300 bg-white px-3 py-2.5 text-[13px] leading-6 outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
+                  className="w-full min-w-0 resize-y rounded-lg border border-neutral-300 bg-white px-3 py-2.5 text-[13px] leading-6 outline-none focus-visible:border-neutral-500 focus-visible:ring-2 focus-visible:ring-neutral-100"
                 />
               </div>
             </div>
 
-            <div className="mt-6 grid gap-6 lg:grid-cols-3">
+            <div className="mt-6 grid min-w-0 gap-5 sm:grid-cols-2 lg:grid-cols-3 lg:gap-6">
               <div>
-                <label className="mb-2 block text-[12px] font-medium text-neutral-700">
+                <label htmlFor="agent-locale" className="mb-2 block text-[12px] font-medium text-neutral-700">
                   Locale
                 </label>
                 <input
                   value={form.locale}
+                  id="agent-locale"
                   onChange={(event) => updateForm("locale", event.target.value)}
-                  className="h-10 w-full rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
+                  className="h-10 w-full min-w-0 rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus-visible:border-neutral-500 focus-visible:ring-2 focus-visible:ring-neutral-100"
                 />
               </div>
 
               <div>
-                <label className="mb-2 block text-[12px] font-medium text-neutral-700">
+                <label htmlFor="agent-llm-provider" className="mb-2 block text-[12px] font-medium text-neutral-700">
                   LLM provider
                 </label>
                 <select
                   value={form.llmProvider}
+                  id="agent-llm-provider"
                   onChange={(event) => updateForm("llmProvider", event.target.value)}
-                  className="h-10 w-full rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
+                  className="h-10 w-full min-w-0 rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus-visible:border-neutral-500 focus-visible:ring-2 focus-visible:ring-neutral-100"
                 >
                   <option value="openai">OpenAI</option>
                   <option value="groq">Groq</option>
@@ -570,68 +596,73 @@ export default function AgentOverviewPage() {
               </div>
 
               <div>
-                <label className="mb-2 block text-[12px] font-medium text-neutral-700">
+                <label htmlFor="agent-llm-model" className="mb-2 block text-[12px] font-medium text-neutral-700">
                   LLM model
                 </label>
                 <input
                   value={form.llmModel}
+                  id="agent-llm-model"
                   onChange={(event) => updateForm("llmModel", event.target.value)}
-                  className="h-10 w-full rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
+                  className="h-10 w-full min-w-0 rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus-visible:border-neutral-500 focus-visible:ring-2 focus-visible:ring-neutral-100"
                 />
               </div>
 
               <div>
-                <label className="mb-2 block text-[12px] font-medium text-neutral-700">
+                <label htmlFor="agent-stt-provider" className="mb-2 block text-[12px] font-medium text-neutral-700">
                   STT provider
                 </label>
                 <select
                   value={form.sttProvider}
+                  id="agent-stt-provider"
                   onChange={(event) => updateForm("sttProvider", event.target.value)}
-                  className="h-10 w-full rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
+                  className="h-10 w-full min-w-0 rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus-visible:border-neutral-500 focus-visible:ring-2 focus-visible:ring-neutral-100"
                 >
                   <option value="assemblyai">AssemblyAI</option>
                 </select>
               </div>
 
               <div>
-                <label className="mb-2 block text-[12px] font-medium text-neutral-700">
+                <label htmlFor="agent-stt-model" className="mb-2 block text-[12px] font-medium text-neutral-700">
                   STT model
                 </label>
                 <input
                   value={form.sttModel}
+                  id="agent-stt-model"
                   onChange={(event) => updateForm("sttModel", event.target.value)}
-                  className="h-10 w-full rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
+                  className="h-10 w-full min-w-0 rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus-visible:border-neutral-500 focus-visible:ring-2 focus-visible:ring-neutral-100"
                 />
               </div>
 
               <div>
-                <label className="mb-2 block text-[12px] font-medium text-neutral-700">
+                <label htmlFor="agent-tts-provider" className="mb-2 block text-[12px] font-medium text-neutral-700">
                   TTS provider
                 </label>
                 <select
                   value={form.ttsProvider}
+                  id="agent-tts-provider"
                   onChange={(event) => updateForm("ttsProvider", event.target.value)}
-                  className="h-10 w-full rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
+                  className="h-10 w-full min-w-0 rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus-visible:border-neutral-500 focus-visible:ring-2 focus-visible:ring-neutral-100"
                 >
                   <option value="elevenlabs">ElevenLabs</option>
                 </select>
               </div>
 
               <div className="lg:col-span-2">
-                <label className="mb-2 block text-[12px] font-medium text-neutral-700">
+                <label htmlFor="agent-tts-voice" className="mb-2 block text-[12px] font-medium text-neutral-700">
                   TTS voice reference
                 </label>
                 <input
                   value={form.ttsVoice}
+                  id="agent-tts-voice"
                   onChange={(event) => updateForm("ttsVoice", event.target.value)}
-                  className="h-10 w-full rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
+                  className="h-10 w-full min-w-0 rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus-visible:border-neutral-500 focus-visible:ring-2 focus-visible:ring-neutral-100"
                 />
               </div>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-neutral-200 bg-white p-4">
-            <div className="text-[12px] text-neutral-500">
+          <div className="flex flex-col gap-4 rounded-xl border border-neutral-200 bg-white p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0 text-[12px] text-neutral-600" aria-live="polite">
               {hasUnsavedChanges && (
                 <span className="mr-3 text-amber-800">Save your changes before publishing.</span>
               )}
@@ -643,10 +674,10 @@ export default function AgentOverviewPage() {
               )}
             </div>
 
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2 sm:gap-3">
               <Link
                 href={`/agents/${agentId}/playground`}
-                className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-neutral-200 bg-white px-3.5 text-[12px] font-medium text-neutral-700 transition-colors hover:bg-neutral-50 hover:text-neutral-950"
+                className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-neutral-200 bg-white px-3.5 text-[12px] font-medium text-neutral-700 transition-colors hover:bg-neutral-50 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900"
               >
                 <Play className="h-3.5 w-3.5 fill-current" />
                 Playground
@@ -658,7 +689,7 @@ export default function AgentOverviewPage() {
                   onClick={handlePublish}
                   disabled={publishing || saving || hasUnsavedChanges}
                   title={hasUnsavedChanges ? "Save draft changes before publishing" : undefined}
-                  className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-3.5 text-[12px] font-medium text-neutral-800 transition-colors hover:bg-neutral-50 disabled:cursor-not-allowed disabled:text-neutral-400"
+                  className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-neutral-300 bg-white px-3.5 text-[12px] font-medium text-neutral-800 transition-colors hover:bg-neutral-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900 disabled:cursor-not-allowed disabled:text-neutral-400"
                 >
                   {publishing ? (
                     <>
@@ -676,8 +707,8 @@ export default function AgentOverviewPage() {
 
               <button
                 type="submit"
-                disabled={saving || !form.name.trim()}
-                className="inline-flex h-10 items-center gap-2 rounded-lg bg-neutral-950 px-4 text-[12px] font-medium text-white transition-colors hover:bg-neutral-800 disabled:cursor-not-allowed disabled:bg-neutral-300"
+                disabled={saving || publishing || !form.name.trim()}
+                className="inline-flex h-10 items-center gap-2 rounded-lg bg-neutral-950 px-4 text-[12px] font-medium text-white transition-colors hover:bg-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900 disabled:cursor-not-allowed disabled:bg-neutral-300"
               >
                 {saving ? (
                   <>
