@@ -5,7 +5,7 @@ import { AlertCircle, Loader2, Mic, MicOff, Volume2 } from "lucide-react";
 import type { Room as LiveKitRoom, RemoteTrack } from "livekit-client";
 import { API_BASE_URL, getProjectId, responseError } from "../lib/api";
 
-type VoicePhase = "idle" | "connecting" | "listening" | "processing" | "speaking" | "disconnecting" | "error";
+type VoicePhase = "idle" | "connecting" | "listening" | "processing" | "speaking" | "disconnecting" | "error" | "unavailable";
 type VoiceToken = { url: string; room_name: string; identity: string; token: string };
 type RuntimeNotice = { type: string; session_id: string; text?: string; code?: string };
 
@@ -17,6 +17,7 @@ const labels: Record<VoicePhase, string> = {
   speaking: "Agent is speaking…",
   disconnecting: "Stopping voice…",
   error: "Voice disconnected",
+  unavailable: "Voice is unavailable",
 };
 
 function microphoneError(error: unknown): string {
@@ -117,6 +118,11 @@ export default function VoiceSession({
         `${API_BASE_URL}/v1/projects/${projectId}/sessions/${sessionId}/voice-token`,
         { method: "POST" },
       );
+      if (response.status === 404) {
+        setError("Voice setup is unavailable because this API does not provide a voice token for the session.");
+        setPhase("unavailable");
+        return;
+      }
       if (!response.ok) throw await responseError(response);
       const credentials: VoiceToken = await response.json();
       if (generation.current !== attempt) return;
@@ -249,7 +255,7 @@ export default function VoiceSession({
     }
   }
 
-  const active = phase !== "idle" && phase !== "error";
+  const active = phase !== "idle" && phase !== "error" && phase !== "unavailable";
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-5 rounded-xl border bg-neutral-50 px-5 py-10 text-center">
       <div className={`flex h-20 w-20 items-center justify-center rounded-full border-2 ${active ? "border-neutral-900 bg-neutral-950 text-white" : "border-neutral-200 bg-white text-neutral-800"}`}>
@@ -258,7 +264,7 @@ export default function VoiceSession({
       <div aria-live="polite">
         <p className="font-semibold text-neutral-900">{labels[phase]}</p>
         <p className="mt-1 text-sm text-neutral-500">
-          {sessionId ? "Voice uses this session's published agent version and saves the conversation." : "Create or select a session to use voice."}
+          {phase === "unavailable" ? "Text Playground remains available; voice can be tried again when the API supports session voice tokens." : sessionId ? "Voice uses this session's published agent version and saves the conversation." : "Create or select a session to use voice."}
         </p>
       </div>
       {transcript && <p className="max-w-lg rounded-lg border bg-white px-4 py-3 text-sm text-neutral-700">You said: {transcript}</p>}
@@ -268,8 +274,8 @@ export default function VoiceSession({
           {phase === "disconnecting" ? <Loader2 className="h-4 w-4 animate-spin" /> : <MicOff className="h-4 w-4" />}Stop voice
         </button>
       ) : (
-        <button type="button" onClick={() => void start()} disabled={!sessionId} className="flex h-11 items-center gap-2 rounded-lg bg-neutral-950 px-5 text-sm font-medium text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900 disabled:opacity-50">
-          <Mic className="h-4 w-4" />{phase === "error" ? "Try voice again" : "Start voice"}
+        <button type="button" onClick={() => void start()} disabled={!sessionId || phase === "unavailable"} className="flex h-11 items-center gap-2 rounded-lg bg-neutral-950 px-5 text-sm font-medium text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900 disabled:cursor-not-allowed disabled:bg-neutral-300">
+          <Mic className="h-4 w-4" />{phase === "unavailable" ? "Unavailable" : phase === "error" ? "Try voice again" : "Start voice"}
         </button>
       )}
     </div>
