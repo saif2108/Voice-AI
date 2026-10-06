@@ -13,6 +13,8 @@ import {
   Sparkles,
   Users,
   LogOut,
+  Server,
+  FlaskConical,
 } from "lucide-react";
 import { usePathname, useRouter } from "next/navigation";
 
@@ -21,6 +23,9 @@ const navigation = [
   { label: "Agents", href: "/agents", icon: Sparkles },
   { label: "Sessions", href: "/sessions", icon: MessageSquare },
   { label: "Workflows", href: "/workflows", icon: GitBranch },
+  { label: "Deployments", href: "/deployments", icon: Server },
+  { label: "Execution", href: "/execution", icon: Activity },
+  { label: "Evaluations", href: "/evaluations", icon: FlaskConical },
 ];
 
 type DashboardShellProps = {

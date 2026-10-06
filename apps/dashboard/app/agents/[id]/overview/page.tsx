@@ -393,7 +393,7 @@ export default function AgentOverviewPage() {
         </div>
       )}
 
-      {!loading && !error && agent && (
+      {!loading && agent && (
         <form onSubmit={handleSubmit} className="space-y-6">
           <div className="rounded-xl border border-neutral-200 bg-white p-6 sm:p-8">
             <div className="mb-6 flex items-start justify-between gap-4 border-b border-neutral-200 pb-5">
