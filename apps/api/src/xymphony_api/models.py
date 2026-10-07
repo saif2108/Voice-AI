@@ -291,6 +291,20 @@ class DeploymentRevisionRow(Base):
     )
 
 
+class WorkerProcessRow(Base):
+    __tablename__ = "worker_processes"
+
+    id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True, default=uuid4)
+    identity: Mapped[str] = mapped_column(String(128), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    capacity: Mapped[int] = mapped_column(Integer, nullable=False)
+    heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    lease_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 class WorkerRow(Base):
     __tablename__ = "runtime_workers"
 
@@ -303,6 +317,9 @@ class WorkerRow(Base):
         index=True,
     )
     identity: Mapped[str] = mapped_column(String(128), nullable=False)
+    process_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("worker_processes.id", ondelete="CASCADE"), index=True
+    )
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     capacity: Mapped[int] = mapped_column(Integer, nullable=False)
     heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -326,6 +343,7 @@ class WorkerAssignmentRow(Base):
     )
     project_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False, index=True)
     lease_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    generation: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     assigned_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

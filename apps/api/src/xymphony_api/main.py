@@ -1,4 +1,6 @@
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from uuid import uuid4
 
 from dotenv import load_dotenv
@@ -9,6 +11,7 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.responses import Response
 
 from xymphony_api.config import get_settings
+from xymphony_api.db import get_engine, reset_engine
 from xymphony_api.errors import register_exception_handlers
 from xymphony_api.logging import configure_logging
 from xymphony_api.routes.agents import router as agents_router
@@ -61,15 +64,19 @@ def create_app() -> FastAPI:
     load_dotenv()
     settings = get_settings()
     configure_logging(settings.log_level)
-    app = FastAPI(title="Xymphony Voice API", version="0.1.0")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        get_engine(settings)
+        try:
+            yield
+        finally:
+            reset_engine()
+
+    app = FastAPI(title="Xymphony Voice API", version="0.1.0", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://localhost:3000",
-            "http://127.0.0.1:3000",
-            "http://localhost:3001",
-            "http://127.0.0.1:3001",
-        ],
+        allow_origins=settings.cors_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],

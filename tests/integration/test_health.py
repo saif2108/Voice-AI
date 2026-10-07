@@ -6,7 +6,7 @@ def test_health_ok(client: TestClient) -> None:
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "ok"
-    assert body["database"] == "connected"
+    assert body["database"] == "not_checked"
     assert "x-request-id" in response.headers
 
 

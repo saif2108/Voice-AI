@@ -23,11 +23,18 @@ class FrozenModel(BaseModel):
 
 
 def _reject_secret_params(params: dict[str, JsonValue]) -> dict[str, JsonValue]:
-    for key in params:
-        normalized = key.lower().replace("-", "_")
-        if normalized in _SECRET_PARAM_NAMES:
-            msg = "provider params must not contain credentials"
-            raise ValueError(msg)
+    def check(value: JsonValue) -> None:
+        if isinstance(value, dict):
+            for key, child in value.items():
+                normalized = key.lower().replace("-", "_")
+                if normalized in _SECRET_PARAM_NAMES:
+                    raise ValueError("provider params must not contain credentials")
+                check(child)
+        elif isinstance(value, list):
+            for child in value:
+                check(child)
+
+    check(params)
     return params
 
 
@@ -85,4 +92,3 @@ class AgentToolBinding(FrozenModel):
     @classmethod
     def params_must_not_hold_secrets(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return _reject_secret_params(value)
-

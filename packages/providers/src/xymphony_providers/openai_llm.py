@@ -261,7 +261,7 @@ def _normalize_openai_error(exc: Exception) -> ProviderError:
         )
     return ProviderError(
         code=ProviderErrorCode.UNKNOWN,
-        message=str(exc),
+        message="provider request failed",
         provider_key=_OPENAI_PROVIDER_KEY,
         retryable=False,
     )

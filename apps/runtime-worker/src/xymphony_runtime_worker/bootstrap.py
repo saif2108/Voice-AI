@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import cast
 from uuid import UUID
@@ -17,21 +17,24 @@ from xymphony_api.mapping import session_to_contract, version_to_contract
 from xymphony_api.models import SessionRow, WorkflowVersionRow
 from xymphony_api.observability import PostgresOperationRecorder
 from xymphony_api.persistence.postgres import (
-    PostgresConversationRepository,
-    PostgresConversationSummaryRepository,
     PostgresSessionRepository,
+)
+from xymphony_api.persistence.scoped import (
+    Guard,
+    ScopedConversationRepository,
+    ScopedSessionRepository,
+    ScopedSummaryRepository,
 )
 from xymphony_api.repositories import (
     AgentVersionKnowledgeBaseRepository,
     AgentVersionRepository,
     AgentVersionToolRepository,
 )
-from xymphony_api.repositories import ConversationRepository as SqlConversationRepository
-from xymphony_api.repositories import ConversationSummaryRepository as SqlSummaryRepository
 from xymphony_api.repositories import SessionRepository as SqlSessionRepository
 from xymphony_api.text_turn import _embedding_provider, _SessionIsolatedRetriever
 from xymphony_api.workflow_store import PostgresWorkflowRunStore
 from xymphony_contracts import AgentToolBinding, AgentVersion
+from xymphony_contracts.enums import AgentVersionStatus
 from xymphony_contracts.llm import LLMProvider
 from xymphony_contracts.media_transport import MediaTransport
 from xymphony_contracts.persistence import (
@@ -182,8 +185,15 @@ def load_session_bundle(
     if version_row is None:
         msg = f"agent version not found: {session.agent_version_id}"
         raise LookupError(msg)
-    if version_row.id != session.agent_version_id:
-        msg = "session agent_version_id mismatch"
+    if (
+        version_row.id != session.agent_version_id
+        or version_row.agent_id != session.agent_id
+        or version_row.project_id != session.project_id
+        or version_row.organization_id != session.organization_id
+        or version_row.config_hash != session.config_hash
+        or version_row.status != AgentVersionStatus.PUBLISHED.value
+    ):
+        msg = "session execution configuration mismatch"
         raise LookupError(msg)
 
     agent_version = version_to_contract(version_row)
@@ -378,6 +388,7 @@ def build_voice_worker(
     retriever: Retriever | None = None,
     workflow_graph: WorkflowGraph | None = None,
     workflow_run_store: WorkflowRunStore | None = None,
+    execution_guard: Callable[[], Awaitable[None]] | None = None,
 ) -> VoiceWorkerComponents:
     if session.agent_version_id != agent_version.id:
         msg = "session is not pinned to the supplied agent version"
@@ -426,6 +437,7 @@ def build_voice_worker(
         workflow_version_id=session.workflow_version_id,
         workflow_run_store=workflow_run_store,
         operation_recorder=PostgresOperationRecorder(get_session_factory(get_settings())),
+        execution_guard=execution_guard,
     )
 
     resolved_transport = transport or LiveKitMediaTransport()
@@ -463,29 +475,21 @@ def build_voice_worker_from_db(
     stt_provider: STTProvider | None = None,
     tts_provider: TTSProvider | None = None,
     tool_registry: ToolRegistry | None = None,
+    guard: Guard | None = None,
+    execution_guard: Callable[[], Awaitable[None]] | None = None,
 ) -> VoiceWorkerComponents:
     session, agent_version = load_session_bundle(sql, session_id)
     session_repo = cast(
         SessionRepository,
-        _CommittingSessionRepository(
-            PostgresSessionRepository(SqlSessionRepository(sql)),
-            sql,
-            assigned_room=session.livekit_room,
-        ),
+        ScopedSessionRepository(get_session_factory(get_settings()), guard),
     )
     conversation_repo = cast(
         ConversationRepository,
-        _CommittingConversationRepository(
-            PostgresConversationRepository(SqlConversationRepository(sql)),
-            sql,
-        ),
+        ScopedConversationRepository(get_session_factory(get_settings()), guard),
     )
     summary_repo = cast(
         ConversationSummaryRepository,
-        _CommittingConversationSummaryRepository(
-            PostgresConversationSummaryRepository(SqlSummaryRepository(sql)),
-            sql,
-        ),
+        ScopedSummaryRepository(get_session_factory(get_settings()), guard),
     )
     catalog = tool_registry
     if catalog is None and any(b.enabled for b in agent_version.tools):
@@ -518,8 +522,10 @@ def build_voice_worker_from_db(
             get_session_factory(get_settings()),
             organization_id=session.organization_id,
             project_id=session.project_id,
+            guard=guard,
         )
 
+    sql.commit()
     return build_voice_worker(
         session=session,
         agent_version=agent_version,
@@ -534,4 +540,5 @@ def build_voice_worker_from_db(
         retriever=retriever,
         workflow_graph=workflow_graph,
         workflow_run_store=workflow_store,
+        execution_guard=execution_guard,
     )

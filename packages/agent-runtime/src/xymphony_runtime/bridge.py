@@ -315,6 +315,7 @@ class RuntimeMediaBridge:
                 "duration_ms": audio.duration_ms,
             },
         )
+        await self._runtime.assert_execution_owner()
         try:
             await self._transport.publish_audio_output(output_frame)
         except asyncio.CancelledError:

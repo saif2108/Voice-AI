@@ -6,11 +6,13 @@ import argparse
 import asyncio
 import logging
 import os
+import signal
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from dotenv import load_dotenv
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session as SqlSession
 
 from xymphony_api.config import Settings
 from xymphony_api.db import get_session_factory
@@ -92,33 +94,61 @@ def parse_session_id(raw: str | None) -> UUID:
 
 
 async def run_worker(
-    *, room: str | None, identity: str, session_id: UUID, idle_seconds: float | None = None
+    *,
+    room: str | None,
+    identity: str,
+    session_id: UUID,
+    idle_seconds: float | None = None,
+    process_id: UUID | None = None,
 ) -> None:
     settings = Settings()
     factory = get_session_factory(settings)
     coordinator = WorkerCoordinator(factory)
     worker_id: UUID | None = None
+    generation: int | None = None
     sql = factory()
     try:
         assigned_session = sql.get(SessionRow, session_id)
         if assigned_session is None:
             raise ValueError("Session not found")
-        if AgentVersionKnowledgeBaseRepository(sql).list_for_version(
-            agent_version_id=assigned_session.agent_version_id
-        ):
+        has_knowledge = bool(
+            AgentVersionKnowledgeBaseRepository(sql).list_for_version(
+                agent_version_id=assigned_session.agent_version_id
+            )
+        )
+        organization_id, project_id = assigned_session.organization_id, assigned_session.project_id
+        sql.commit()
+        if has_knowledge:
             # Model initialization must not block the dispatcher or consume
             # the 15-second assignment lease before heartbeat can start.
             await asyncio.wait_for(asyncio.to_thread(_embedding_provider), timeout=45)
         worker_id = coordinator.register(
-            organization_id=assigned_session.organization_id,
-            project_id=assigned_session.project_id,
+            organization_id=organization_id,
+            project_id=project_id,
             identity=f"{identity}-{uuid4().hex[:8]}",
+            process_id=process_id,
+            capacity=Settings().voice_worker_capacity,
         )
         if not coordinator.claim(worker_id, session_id):
             logger.info("voice_session_already_claimed", extra={"session_id": str(session_id)})
             return
+        generation = coordinator.generation(worker_id, session_id)
+
+        def guard(write_sql: SqlSession) -> None:
+            assert worker_id is not None and generation is not None
+            coordinator.assert_owner(write_sql, worker_id, session_id, generation)
+
+        async def execution_guard() -> None:
+            def verify() -> None:
+                with factory.begin() as check_sql:
+                    guard(check_sql)
+
+            await asyncio.to_thread(verify)
+
         transport = LiveKitMediaTransport()
-        components = build_voice_worker_from_db(sql, session_id, transport=transport)
+        components = build_voice_worker_from_db(
+            sql, session_id, transport=transport, guard=guard, execution_guard=execution_guard
+        )
         resolved_room = room or components.session.livekit_room or "xymphony-dev"
         config = build_transport_config(room=resolved_room, identity=identity)
         worker = LiveKitVoiceChannelAdapter(components.bridge)
@@ -165,7 +195,9 @@ async def run_worker(
             while True:
                 await asyncio.sleep(5)
                 assert worker_id is not None
-                if not await asyncio.to_thread(coordinator.heartbeat, worker_id, session_id):
+                if not await asyncio.to_thread(
+                    coordinator.heartbeat, worker_id, session_id, generation
+                ):
                     await worker.shutdown()
                     return
                 with factory() as check_sql:
@@ -195,20 +227,33 @@ async def run_worker(
             },
         )
         try:
-            await worker.run(config)
+            session_task = asyncio.create_task(worker.run(config))
+            done, _ = await asyncio.wait(
+                {session_task, assignment_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if assignment_task in done:
+                await asyncio.wait_for(worker.shutdown(), timeout=10)
+                assignment_task.result()
+                await asyncio.wait_for(session_task, timeout=10)
+            else:
+                session_task.result()
         finally:
+            if "session_task" in locals() and not session_task.done():
+                session_task.cancel()
+                await asyncio.gather(session_task, return_exceptions=True)
             if idle_task is not None:
                 idle_task.cancel()
             if assignment_task is not None:
                 assignment_task.cancel()
                 await asyncio.gather(assignment_task, return_exceptions=True)
-            current = sql.get(SessionRow, session_id, populate_existing=True)
+            current = sql.get(SessionRow, session_id, populate_existing=True, with_for_update=True)
             if (
                 current is not None
                 and current.livekit_room == resolved_room
                 and worker_id is not None
-                and coordinator.owns(worker_id, session_id)
+                and coordinator.owns(worker_id, session_id, generation)
             ):
+                guard(sql)
                 current.livekit_room = None
                 if current.status in {SessionStatus.ACTIVE.value, SessionStatus.INITIALIZING.value}:
                     current.status = SessionStatus.PAUSED.value
@@ -220,27 +265,32 @@ async def run_worker(
     finally:
         sql.close()
         if worker_id is not None:
-            coordinator.release(worker_id, session_id)
+            coordinator.release(worker_id, session_id, generation)
     logger.info(
         "worker_stopped",
         extra={"session_id": str(session_id)},
     )
 
 
-def pending_voice_sessions() -> list[tuple[UUID, str]]:
+def pending_voice_sessions(limit: int = 10) -> list[tuple[UUID, str]]:
     factory = get_session_factory(Settings())
     with factory() as sql:
         rows = sql.execute(
-            select(SessionRow.id, SessionRow.livekit_room).where(
+            select(SessionRow.id, SessionRow.livekit_room)
+            .where(
                 SessionRow.livekit_room.is_not(None),
                 SessionRow.status.in_(
                     [SessionStatus.INITIALIZING.value, SessionStatus.ACTIVE.value]
                 ),
-                ~select(WorkerAssignmentRow.session_id).where(
+                ~select(WorkerAssignmentRow.session_id)
+                .where(
                     WorkerAssignmentRow.session_id == SessionRow.id,
-                    WorkerAssignmentRow.lease_expires_at > datetime.now(UTC),
-                ).exists(),
+                    WorkerAssignmentRow.lease_expires_at > func.clock_timestamp(),
+                )
+                .exists(),
             )
+            .order_by(SessionRow.updated_at, SessionRow.id)
+            .limit(limit)
         ).all()
     return [(session_id, room) for session_id, room in rows if room]
 
@@ -289,24 +339,58 @@ def mark_worker_failed(session_id: UUID, room: str) -> None:
 async def serve_voice_sessions(*, poll_seconds: float = 2.0, idle_seconds: float = 120.0) -> None:
     """Dispatch one runtime worker for each session requesting voice."""
     tasks: dict[UUID, asyncio.Task[None]] = {}
-    completed: dict[UUID, str] = {}
     rooms: dict[UUID, str] = {}
+    settings = Settings()
+    coordinator = WorkerCoordinator(get_session_factory(settings))
+    process_id = await asyncio.to_thread(
+        coordinator.register_process,
+        identity=f"voice-{uuid4().hex[:12]}",
+        capacity=settings.voice_worker_capacity,
+    )
+    draining = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    previous_signals = {}
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, draining.set)
+        except NotImplementedError:
+            previous_signals[sig] = signal.getsignal(sig)
+            signal.signal(sig, lambda *_: loop.call_soon_threadsafe(draining.set))
+
+    async def process_heartbeat() -> None:
+        while not draining.is_set():
+            await asyncio.sleep(5)
+            if not await asyncio.to_thread(coordinator.heartbeat_process, process_id):
+                raise RuntimeError("process ownership lost")
+
+    heartbeat_task = asyncio.create_task(process_heartbeat())
     try:
-        while True:
+        while not draining.is_set():
+            if heartbeat_task.done():
+                heartbeat_task.result()
             for session_id, task in list(tasks.items()):
                 if not task.done():
                     continue
                 del tasks[session_id]
                 room = rooms.pop(session_id)
-                completed[session_id] = room
                 try:
                     task.result()
                 except Exception:
                     logger.exception("voice_worker_failed", extra={"session_id": str(session_id)})
-                    mark_worker_failed(session_id, room)
+                    await asyncio.to_thread(mark_worker_failed, session_id, room)
 
-            for session_id, room in pending_voice_sessions():
-                if session_id in tasks or completed.get(session_id) == room:
+            available = settings.voice_worker_capacity - len(tasks)
+            if available <= 0:
+                await asyncio.sleep(poll_seconds)
+                continue
+            try:
+                pending = await asyncio.to_thread(pending_voice_sessions, available)
+            except Exception:
+                logger.warning("voice_poll_failed")
+                await asyncio.sleep(min(10, poll_seconds * 2))
+                continue
+            for session_id, room in pending:
+                if session_id in tasks:
                     continue
                 rooms[session_id] = room
                 tasks[session_id] = asyncio.create_task(
@@ -315,16 +399,34 @@ async def serve_voice_sessions(*, poll_seconds: float = 2.0, idle_seconds: float
                         identity=f"xymphony-worker-{session_id.hex[:12]}",
                         session_id=session_id,
                         idle_seconds=idle_seconds,
+                        process_id=process_id,
                     ),
                     name=f"voice-{session_id}",
                 )
                 logger.info("voice_worker_dispatched", extra={"session_id": str(session_id)})
             await asyncio.sleep(poll_seconds)
     finally:
+        heartbeat_task.cancel()
+        await asyncio.gather(heartbeat_task, return_exceptions=True)
+        try:
+            await asyncio.to_thread(coordinator.heartbeat_process, process_id, draining=True)
+        except Exception:
+            logger.warning("process_drain_persist_failed")
+        if tasks:
+            await asyncio.wait(tasks.values(), timeout=settings.worker_drain_seconds)
         for task in tasks.values():
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks.values(), return_exceptions=True)
+        try:
+            await asyncio.to_thread(coordinator.stop_process, process_id)
+        except Exception:
+            logger.warning("process_stop_persist_failed")
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            if sig in previous_signals:
+                signal.signal(sig, previous_signals[sig])
+            else:
+                loop.remove_signal_handler(sig)
 
 
 def main() -> None:

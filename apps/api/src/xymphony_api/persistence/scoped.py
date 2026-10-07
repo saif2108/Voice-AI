@@ -1,0 +1,102 @@
+"""Short database units of work; no session/connection survives a provider await."""
+
+from collections.abc import Callable
+from uuid import UUID
+
+from sqlalchemy.orm import Session as SqlSession
+from sqlalchemy.orm import sessionmaker
+
+from xymphony_api.persistence.postgres import (
+    PostgresConversationRepository,
+    PostgresConversationSummaryRepository,
+    PostgresSessionRepository,
+)
+from xymphony_api.repositories import ConversationRepository, ConversationSummaryRepository
+from xymphony_api.repositories import SessionRepository as SqlSessionRepository
+from xymphony_contracts.persistence import CreateSessionRequest
+from xymphony_contracts.session import Message, Session
+from xymphony_contracts.summary import ConversationSummary
+
+Guard = Callable[[SqlSession], None]
+
+
+class ScopedConversationRepository:
+    def __init__(self, factory: sessionmaker[SqlSession], guard: Guard | None = None) -> None:
+        self.factory = factory
+        self.guard = guard
+
+    def append_exchange(self, messages: tuple[Message, ...]) -> None:
+        with self.factory.begin() as sql:
+            if self.guard:
+                self.guard(sql)
+            repository = PostgresConversationRepository(ConversationRepository(sql))
+            for message in messages:
+                repository.append_message(message)
+
+    def append_message(self, message: Message) -> Message:
+        self.append_exchange((message,))
+        return message
+
+    def list_messages(
+        self, session_id: UUID, *, organization_id: UUID | None = None
+    ) -> tuple[Message, ...]:
+        with self.factory() as sql:
+            return PostgresConversationRepository(ConversationRepository(sql)).list_messages(
+                session_id, organization_id=organization_id
+            )
+
+    def next_sequence(self, session_id: UUID) -> int:
+        with self.factory.begin() as sql:
+            return ConversationRepository(sql).next_sequence(session_id)
+
+
+class ScopedSessionRepository:
+    def __init__(self, factory: sessionmaker[SqlSession], guard: Guard | None = None) -> None:
+        self.factory = factory
+        self.guard = guard
+
+    def create_session(self, request: CreateSessionRequest) -> Session:
+        with self.factory.begin() as sql:
+            if self.guard:
+                self.guard(sql)
+            return PostgresSessionRepository(SqlSessionRepository(sql)).create_session(request)
+
+    def get_session(
+        self,
+        session_id: UUID,
+        *,
+        organization_id: UUID | None = None,
+        project_id: UUID | None = None,
+    ) -> Session | None:
+        with self.factory() as sql:
+            return PostgresSessionRepository(SqlSessionRepository(sql)).get_session(
+                session_id, organization_id=organization_id, project_id=project_id
+            )
+
+    def update_session(self, session: Session) -> Session:
+        with self.factory.begin() as sql:
+            if self.guard:
+                self.guard(sql)
+            return PostgresSessionRepository(SqlSessionRepository(sql)).update_session(session)
+
+
+class ScopedSummaryRepository:
+    def __init__(self, factory: sessionmaker[SqlSession], guard: Guard | None = None) -> None:
+        self.factory = factory
+        self.guard = guard
+
+    def get_latest(
+        self, session_id: UUID, *, organization_id: UUID | None = None
+    ) -> ConversationSummary | None:
+        with self.factory() as sql:
+            return PostgresConversationSummaryRepository(
+                ConversationSummaryRepository(sql)
+            ).get_latest(session_id, organization_id=organization_id)
+
+    def upsert(self, summary: ConversationSummary) -> ConversationSummary:
+        with self.factory.begin() as sql:
+            if self.guard:
+                self.guard(sql)
+            return PostgresConversationSummaryRepository(ConversationSummaryRepository(sql)).upsert(
+                summary
+            )

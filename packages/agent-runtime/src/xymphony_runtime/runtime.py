@@ -7,7 +7,7 @@ import contextlib
 import inspect
 import json
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -118,8 +118,10 @@ class AgentRuntime:
         workflow_version_id: UUID | None = None,
         workflow_run_store: WorkflowRunStore | None = None,
         operation_recorder: OperationRecorder | None = None,
+        execution_guard: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._context = context
+        self._execution_guard = execution_guard
         self._operation_recorder = operation_recorder
         self._output_sink = output_sink
         self._session_repository = session_repository
@@ -174,6 +176,10 @@ class AgentRuntime:
     @property
     def context(self) -> RuntimeContext:
         return self._context
+
+    async def assert_execution_owner(self) -> None:
+        if self._execution_guard is not None:
+            await self._execution_guard()
 
     @property
     def running(self) -> bool:
@@ -431,6 +437,7 @@ class AgentRuntime:
             return format_retrieval_context(results)
 
         async def tool(name: str, arguments: dict[str, JsonValue]) -> JsonValue:
+            await self.assert_execution_owner()
             if self._tool_executor is None:
                 raise WorkflowExecutionError("tool_not_configured", "No tool is attached")
             call = LLMToolCall(id=uuid4().hex, name=name, arguments=json.dumps(arguments))
@@ -944,6 +951,7 @@ class AgentRuntime:
         include_rag: bool = True,
         expose_tools: bool = True,
     ) -> str | None:
+        await self.assert_execution_owner()
         if self._llm_provider is None or self._llm_config is None:
             return None
 
@@ -1201,6 +1209,7 @@ class AgentRuntime:
     async def _execute_tool_call(
         self, call: LLMToolCall, *, cancel: EventCancellationToken, turn_id: UUID
     ) -> ToolResult:
+        await self.assert_execution_owner()
         assert self._tool_executor is not None
         previous = self._context.tool_call_id
         self._context.tool_call_id = call.id
@@ -1246,6 +1255,7 @@ class AgentRuntime:
         text: str,
         cancel: EventCancellationToken,
     ) -> None:
+        await self.assert_execution_owner()
         if self._tts_provider is None or self._tts_config is None:
             return
 
@@ -1355,6 +1365,7 @@ class AgentRuntime:
         queue: asyncio.Queue[STTAudioFrame | None],
         cancel: EventCancellationToken,
     ) -> None:
+        await self.assert_execution_owner()
         if self._stt_provider is None or self._stt_config is None:
             return
 
@@ -1474,8 +1485,12 @@ class AgentRuntime:
             text=assistant_text,
             part_metadata=part_metadata,
         )
-        self._conversation_repository.append_message(user_message)
-        self._conversation_repository.append_message(assistant_message)
+        append_exchange = getattr(self._conversation_repository, "append_exchange", None)
+        if callable(append_exchange):
+            append_exchange((user_message, assistant_message))
+        else:
+            self._conversation_repository.append_message(user_message)
+            self._conversation_repository.append_message(assistant_message)
         logger.info(
             "conversation_turn_persisted",
             extra={

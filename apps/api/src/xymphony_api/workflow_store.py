@@ -12,6 +12,7 @@ from sqlalchemy.orm import sessionmaker
 
 from xymphony_api.errors import ConflictError
 from xymphony_api.models import WorkflowRunRow
+from xymphony_api.persistence.scoped import Guard
 from xymphony_contracts.workflow import WorkflowRun, WorkflowRunStatus
 
 
@@ -43,13 +44,17 @@ class PostgresWorkflowRunStore:
         *,
         organization_id: UUID,
         project_id: UUID,
+        guard: Guard | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._organization_id = organization_id
         self._project_id = project_id
+        self._guard = guard
 
     def active_run(self, session_id: UUID, workflow_version_id: UUID) -> WorkflowRun | None:
         with self._session_factory.begin() as sql:
+            if self._guard:
+                self._guard(sql)
             row = sql.scalar(
                 select(WorkflowRunRow)
                 .where(
@@ -80,6 +85,8 @@ class PostgresWorkflowRunStore:
             raise ValueError("workflow run is outside the configured project")
         try:
             with self._session_factory.begin() as sql:
+                if self._guard:
+                    self._guard(sql)
                 row = sql.get(WorkflowRunRow, run.id, with_for_update=True)
                 if row is None:
                     row = WorkflowRunRow(

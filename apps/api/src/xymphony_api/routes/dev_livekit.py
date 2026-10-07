@@ -11,7 +11,7 @@ router = APIRouter(prefix="/v1/dev", tags=["dev"])
 
 
 def _require_development(settings: Settings) -> None:
-    if settings.xymphony_env != "development":
+    if not settings.development_routes_enabled:
         raise AppError(
             code="not_found",
             message="Not found",

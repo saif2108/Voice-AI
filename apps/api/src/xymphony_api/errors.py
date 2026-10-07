@@ -85,13 +85,9 @@ def register_exception_handlers(app: FastAPI) -> None:
                 details={
                     "errors": [
                         {
-                            **error,
-                            "ctx": {
-                                key: str(value)
-                                for key, value in error.get("ctx", {}).items()
-                            }
-                            if "ctx" in error
-                            else None,
+                            "type": error["type"],
+                            "loc": error["loc"],
+                            "msg": "Invalid value",
                         }
                         for error in exc.errors()
                     ]
@@ -109,5 +105,16 @@ def register_exception_handlers(app: FastAPI) -> None:
                 code="internal",
                 message="A database error occurred",
                 request_id=request_id,
+            ),
+        )
+
+    @app.exception_handler(Exception)
+    async def unexpected_handler(request: Request, exc: Exception) -> JSONResponse:
+        request_id = getattr(request.state, "request_id", "unknown")
+        logger.error("unexpected_error", extra={"request_id": request_id}, exc_info=True)
+        return JSONResponse(
+            status_code=500,
+            content=error_body(
+                code="internal", message="An internal error occurred", request_id=request_id
             ),
         )

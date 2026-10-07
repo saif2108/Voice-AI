@@ -468,7 +468,7 @@ def test_normalize_unknown_error() -> None:
     assert normalized.code == ProviderErrorCode.UNKNOWN
     assert normalized.provider_key == "groq"
     assert normalized.retryable is False
-    assert "something unexpected" in normalized.message
+    assert normalized.message == "provider request failed"
 
 
 @pytest.mark.asyncio

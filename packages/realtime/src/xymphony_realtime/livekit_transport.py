@@ -84,7 +84,11 @@ class LiveKitMediaTransport:
                 self._room.connect(config.url, config.token), timeout=_CONNECT_TIMEOUT_SECONDS
             )
         except Exception as exc:
-            message = "LiveKit connection timed out" if isinstance(exc, TimeoutError) else str(exc)
+            message = (
+                "LiveKit connection timed out"
+                if isinstance(exc, TimeoutError)
+                else "LiveKit connection failed"
+            )
             await self._emit_error("connect_failed", message, retryable=True)
             await self._set_state(TransportConnectionState.FAILED)
             raise
@@ -101,7 +105,7 @@ class LiveKitMediaTransport:
         await self._cancel_audio_tasks()
         await self._teardown_outgoing_audio()
         try:
-            await self._room.disconnect()
+            await asyncio.wait_for(self._room.disconnect(), timeout=10)
         finally:
             await self._set_state(TransportConnectionState.DISCONNECTED)
             self._disconnect_event.set()
@@ -137,10 +141,7 @@ class LiveKitMediaTransport:
                 },
             )
         except Exception as exc:
-            if (
-                self._state != TransportConnectionState.CONNECTED
-                or "InvalidState" in str(exc)
-            ):
+            if self._state != TransportConnectionState.CONNECTED or "InvalidState" in str(exc):
                 logger.debug(
                     "livekit_audio_output_capture_ignored_during_disconnect",
                     extra={"error": str(exc)},
@@ -309,8 +310,10 @@ class LiveKitMediaTransport:
                     )
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
-            await self._emit_error("audio_ingestion_failed", str(exc), retryable=False)
+        except Exception:
+            await self._emit_error(
+                "audio_ingestion_failed", "Audio ingestion failed", retryable=False
+            )
             logger.exception(
                 "livekit_audio_ingestion_failed",
                 extra={"participant": identity, "room": room_name},

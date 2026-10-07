@@ -17,16 +17,13 @@ from xymphony_api.errors import AppError, NotFoundError
 from xymphony_api.mapping import session_to_contract, version_to_contract
 from xymphony_api.models import AgentVersionRow, WorkflowVersionRow
 from xymphony_api.observability import PostgresOperationRecorder
-from xymphony_api.persistence.postgres import PostgresConversationRepository
+from xymphony_api.persistence.scoped import ScopedConversationRepository
 from xymphony_api.repositories import (
     AgentVersionKnowledgeBaseRepository,
     AgentVersionRepository,
     AgentVersionToolRepository,
     DocumentChunkRepository,
     SessionRepository,
-)
-from xymphony_api.repositories import (
-    ConversationRepository as SqlConversationRepository,
 )
 from xymphony_api.retrieval import DatabaseRetriever, ScoredChunkRepository
 from xymphony_api.workflow_store import PostgresWorkflowRunStore
@@ -230,16 +227,21 @@ async def run_text_turn(
             status_code=409,
         ) from exc
 
-    conversation = PostgresConversationRepository(SqlConversationRepository(sql))
+    conversation = ScopedConversationRepository(get_session_factory(get_settings()))
     retriever = None
-    if AgentVersionKnowledgeBaseRepository(sql).list_for_version(agent_version_id=version.id):
+    has_knowledge = bool(
+        AgentVersionKnowledgeBaseRepository(sql).list_for_version(agent_version_id=version.id)
+    )
+    sql.commit()
+    if has_knowledge:
         try:
             await asyncio.wait_for(asyncio.to_thread(_embedding_provider), timeout=60)
         except Exception as exc:
             raise AppError(
-                code="embedding_unavailable", status_code=503,
+                code="embedding_unavailable",
+                status_code=503,
                 message="Knowledge retrieval cannot start: the embedding model is unavailable. "
-                        "Check the API embedding environment and model cache.",
+                "Check the API embedding environment and model cache.",
             ) from exc
         retriever = _SessionIsolatedRetriever(
             session_factory=get_session_factory(get_settings()),

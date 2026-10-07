@@ -43,6 +43,11 @@ def test_dev_token_mints_participant_jwt(dev_client: TestClient) -> None:
 
 def test_dev_token_hidden_in_production(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("XYMPHONY_ENV", "production")
+    monkeypatch.setenv("AUTH_JWT_SECRET", "test-production-signing-key-at-least-32-characters")
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://localhost/test")
+    monkeypatch.setenv("CORS_ORIGINS", '["https://dashboard.test"]')
+    monkeypatch.setenv("VOICE_ENABLED", "false")
+    monkeypatch.setenv("ENABLED_LLM_PROVIDERS", "[]")
     get_settings.cache_clear()
     client = TestClient(create_app())
     response = client.post(

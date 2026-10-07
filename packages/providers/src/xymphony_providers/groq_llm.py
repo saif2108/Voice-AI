@@ -262,7 +262,7 @@ def _normalize_groq_error(exc: Exception) -> ProviderError:
         )
     return ProviderError(
         code=ProviderErrorCode.UNKNOWN,
-        message=str(exc),
+        message="provider request failed",
         provider_key=_GROQ_PROVIDER_KEY,
         retryable=False,
     )
