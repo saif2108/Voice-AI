@@ -9,7 +9,7 @@ import { API_BASE_URL, getProjectId, responseError } from "../../../lib/api";
 type KnowledgeBase = { id: string; project_id: string; name: string; description: string; created_at: string };
 type Document = { id: string; name: string; created_at: string; indexed?: boolean; chunk_count?: number };
 type Version = { id: string; version_n: number; status: string };
-type PendingAction = "create-base" | "ingest-document" | "upload-document" | "association" | null;
+type PendingAction = "create-base" | "delete-base" | "ingest-document" | "upload-document" | "association" | null;
 
 const MAX_UPLOAD_SIZE = 10 * 1024 * 1024;
 const SUPPORTED_FILE_TYPES: Record<string, string[]> = {
@@ -169,6 +169,28 @@ export default function KnowledgePage() {
   // eslint-disable-next-line react-hooks/set-state-in-effect -- Fetch association data when the selected draft changes.
   useEffect(() => { void loadAttachments(draftVersionId); }, [draftVersionId, loadAttachments]);
 
+  async function deleteBase(base: KnowledgeBase) {
+    if (pending !== null || !window.confirm(`Delete knowledge base “${base.name}”? Its documents and indexed knowledge will be permanently removed. Published versions prevent deletion.`)) return;
+    setPending("delete-base"); setActionError(""); setNotice("");
+    try {
+      const projectId = getProjectId();
+      if (!projectId) throw new Error("Sign in again to select your project.");
+      const response = await fetch(`${API_BASE_URL}/v1/projects/${projectId}/knowledge-bases/${base.id}`, { method: "DELETE" });
+      if (!response.ok) throw await responseError(response);
+      setBases((current) => current.filter((item) => item.id !== base.id));
+      setAttachedBaseIds((current) => current.filter((id) => id !== base.id));
+      if (selectedBase === base.id) {
+        ++documentRequestId.current;
+        setSelectedBase(""); setDocuments([]); setDocumentsError("");
+      }
+      setNotice(`Deleted knowledge base “${base.name}”.`);
+      await loadBases();
+      await loadAttachments(draftVersionId);
+    } catch (error) {
+      setActionError(messageFor(error, "Unable to delete the knowledge base."));
+    } finally { setPending(null); }
+  }
+
   async function createBase(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!name.trim() || pending) return;
@@ -322,7 +344,7 @@ export default function KnowledgePage() {
         {basesError && <div className="mt-4 rounded-md border border-red-200 bg-red-50 p-3"><p role="alert" className="text-sm text-red-800">{basesError}</p><button type="button" disabled={basesLoading} onClick={() => void loadBases()} className="mt-2 rounded border border-red-300 px-2.5 py-1.5 text-xs text-red-900 hover:bg-red-100 disabled:opacity-50">Retry</button></div>}
         {!basesLoading && !basesError && bases.length === 0 && <p className="mt-5 rounded-md bg-neutral-50 p-4 text-sm text-neutral-600">No knowledge bases yet. Create one to add and index documents.</p>}
         {bases.length > 0 && <ul className="mt-4 max-h-64 space-y-2 overflow-y-auto" aria-label="Knowledge bases">
-          {bases.map((base) => <li key={base.id}><button type="button" disabled={pending !== null} aria-pressed={selectedBase === base.id} onClick={() => { setSelectedBase(base.id); setNotice(""); setDocumentsError(""); }} className={`w-full rounded-lg border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${selectedBase === base.id ? "border-neutral-800 bg-neutral-50" : "border-neutral-200 hover:bg-neutral-50"}`}><span className="block truncate text-sm font-medium text-neutral-900">{base.name}</span><span className="mt-1 block line-clamp-2 text-xs text-neutral-500">{base.description || "No description"}</span></button></li>)}
+          {bases.map((base) => <li key={base.id} className="flex items-center gap-2"><button type="button" disabled={pending !== null} aria-pressed={selectedBase === base.id} onClick={() => { setSelectedBase(base.id); setNotice(""); setDocumentsError(""); }} className={`min-w-0 flex-1 rounded-lg border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${selectedBase === base.id ? "border-neutral-800 bg-neutral-50" : "border-neutral-200 hover:bg-neutral-50"}`}><span className="block truncate text-sm font-medium text-neutral-900">{base.name}</span><span className="mt-1 block line-clamp-2 text-xs text-neutral-500">{base.description || "No description"}</span></button><button type="button" disabled={pending !== null} aria-label={`Delete knowledge base ${base.name}`} onClick={() => void deleteBase(base)} className="shrink-0 rounded-md border border-red-200 px-2 py-2 text-xs text-red-700 hover:bg-red-50 disabled:opacity-50">Delete</button></li>)}
         </ul>}
         {basesLoaded && bases.length > 0 && <p className="mt-3 text-[11px] text-neutral-400">{bases.length} {bases.length === 1 ? "knowledge base" : "knowledge bases"}</p>}
       </section>

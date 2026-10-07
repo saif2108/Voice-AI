@@ -42,6 +42,14 @@ def test_speech_requires_onset_duration_and_silence_ends_it() -> None:
     assert detector.active is False
 
 
+def test_continuous_audio_has_a_bounded_speech_turn() -> None:
+    detector = AudioActivityDetector(max_speech_ms=100)
+    assert detector.observe(_pcm(1200), duration_ms=40) == (True, False)
+    assert detector.observe(_pcm(1200), duration_ms=100) == (False, True)
+    assert not detector.active
+    assert detector.observe(_pcm(1200), duration_ms=40) == (True, False)
+
+
 def test_quieter_speech_starts_but_a_short_click_does_not() -> None:
     detector = AudioActivityDetector()
     quiet_voice = _pcm(300)

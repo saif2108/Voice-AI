@@ -2,6 +2,7 @@
 "use client";
 
 import { getProjectId } from "../../../lib/api";
+import { CONVERSATION_LANGUAGES } from "../../../lib/languages";
 
 import Link from "next/link";
 import { ArrowLeft, CheckCircle2, Loader2, Play, Rocket, Sparkles } from "lucide-react";
@@ -546,13 +547,16 @@ export default function AgentOverviewPage() {
             <div className="mt-6 grid gap-6 lg:grid-cols-3">
               <div>
                 <label className="mb-2 block text-[12px] font-medium text-neutral-700">
-                  Locale
+                  Conversation language
                 </label>
-                <input
+                <select
                   value={form.locale}
                   onChange={(event) => updateForm("locale", event.target.value)}
                   className="h-10 w-full rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
-                />
+                >
+                  {CONVERSATION_LANGUAGES.map((language) => <option key={language.code} value={language.code}>{language.label}</option>)}
+                  {!CONVERSATION_LANGUAGES.some((language) => language.code === form.locale) && <option value={form.locale}>{form.locale} (existing configuration)</option>}
+                </select>
               </div>
 
               <div>

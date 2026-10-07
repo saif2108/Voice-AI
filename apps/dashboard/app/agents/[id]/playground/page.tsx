@@ -42,6 +42,7 @@ export default function PlaygroundPage() {
   const [sessionAction, setSessionAction] = useState<"stop" | "resume" | "complete" | null>(null);
   const [error, setError] = useState("");
   const [mode, setMode] = useState<"text" | "voice">("text");
+  const [voiceActive, setVoiceActive] = useState(false);
   const historyRequest = useRef(0);
 
   const projectPath = `/v1/projects/${getProjectId()}`;
@@ -319,15 +320,19 @@ export default function PlaygroundPage() {
         <button type="button" aria-pressed={mode === "text"} onClick={() => setMode("text")} className={`flex items-center gap-2 rounded-md px-4 py-2 text-sm font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900 ${mode === "text" ? "bg-white text-neutral-950 shadow-sm" : "text-neutral-500 hover:text-neutral-900"}`}><MessageSquare className="h-4 w-4" />Text</button>
         <button type="button" aria-pressed={mode === "voice"} onClick={() => setMode("voice")} className={`flex items-center gap-2 rounded-md px-4 py-2 text-sm font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900 ${mode === "voice" ? "bg-white text-neutral-950 shadow-sm" : "text-neutral-500 hover:text-neutral-900"}`}><Mic className="h-4 w-4" />Voice</button>
       </div>
-      {mode === "voice" && (sessionEnded ? <p className="rounded border bg-neutral-50 p-4 text-sm">This session has ended. Its conversation remains available below.</p> : <VoiceSession key={sessionId} sessionId={sessionId} onConversationChanged={() => { if (sessionId) void loadHistory(sessionId); }} onSessionChanged={() => { void refreshSession(); }} />)}
-      <div className={`${mode === "voice" ? "mt-3 max-h-48" : "flex-1"} space-y-4 overflow-y-auto rounded-xl border bg-neutral-50 p-5`} aria-label="Conversation history">
+      {mode === "voice" && (sessionEnded ? <p className="rounded border bg-neutral-50 p-4 text-sm">This session has ended. Its conversation remains available below.</p> : <VoiceSession key={sessionId} sessionId={sessionId} onActiveChanged={setVoiceActive} onConversationChanged={() => { if (sessionId) void loadHistory(sessionId); }} onSessionChanged={() => { void refreshSession(); }} />)}
+      <div className={`${mode === "voice" ? "mt-3 h-64 min-h-40 max-h-[60vh] resize-y shrink-0" : "flex-1"} space-y-4 overflow-y-auto rounded-xl border bg-neutral-50 p-5`} aria-label="Conversation history">
         {loading ? <p className="text-sm text-neutral-500">Loading sessions and published versions…</p> : messages.length === 0 ? <div className="flex h-full flex-col items-center justify-center text-center text-neutral-500"><Sparkles className="mb-3 h-7 w-7" /><p className="font-medium">{sessionId ? "This session has no messages yet." : "Create or choose a session to start."}</p></div> : messages.map((message) => <article key={message.id} className={`flex ${message.role === "user" ? "justify-end" : "justify-start"}`}><div className={`max-w-[80%] whitespace-pre-wrap rounded-2xl px-4 py-3 text-sm ${message.role === "user" ? "bg-neutral-950 text-white" : "border bg-white text-neutral-900"}`}><p className="mb-1 text-[10px] font-semibold uppercase opacity-60">{message.role}</p>{message.content}</div></article>)}
         {sending && <div className="flex items-center gap-2 text-sm text-neutral-500"><Loader2 className="h-4 w-4 animate-spin" />Waiting for the agent response…</div>}
       </div>
-      {mode === "text" && <form onSubmit={sendMessage} className="mt-3 flex gap-2">
-        <input value={input} onChange={(event) => setInput(event.target.value)} disabled={!sessionId || sending || sessionPaused || sessionEnded} maxLength={16_000} placeholder={sessionPaused ? "Resume this session to continue" : sessionEnded ? "This session has ended" : sessionId ? "Write a message…" : "Create or select a session first"} className="h-11 flex-1 rounded-lg border px-3 text-sm disabled:bg-neutral-100" />
-        <button type="submit" disabled={!sessionId || !input.trim() || sending || sessionPaused || sessionEnded} className="flex h-11 items-center gap-2 rounded-lg bg-neutral-950 px-4 text-sm text-white disabled:opacity-40"><Send className="h-4 w-4" />Send</button>
-      </form>}
+      <form onSubmit={sendMessage} className="mt-3 flex items-end gap-2">
+        <textarea aria-label="Message" rows={2} value={input} onChange={(event) => setInput(event.target.value)}
+          onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }}
+          disabled={!sessionId || sending || sessionPaused || sessionEnded || (mode === "voice" && voiceActive)} maxLength={16_000}
+          placeholder={mode === "voice" && voiceActive ? "Stop voice to send a typed message" : sessionPaused ? "Resume this session to continue" : sessionEnded ? "This session has ended" : sessionId ? "Write a message… (Shift+Enter for a new line)" : "Create or select a session first"}
+          className="min-h-11 max-h-64 min-w-0 flex-1 resize-y rounded-lg border px-3 py-2 text-sm disabled:bg-neutral-100" />
+        <button type="submit" disabled={!sessionId || !input.trim() || sending || sessionPaused || sessionEnded || (mode === "voice" && voiceActive)} className="flex h-11 shrink-0 items-center gap-2 rounded-lg bg-neutral-950 px-4 text-sm text-white disabled:opacity-40"><Send className="h-4 w-4" />Send</button>
+      </form>
     </section>
   );
 }

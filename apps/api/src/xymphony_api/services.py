@@ -100,6 +100,8 @@ class AgentService:
             updated_at=now,
         )
         self._agents.add(row)
+        if body.initial_version is not None:
+            self.create_version(project_id, row.id, body.initial_version)
         logger.info(
             "agent_created",
             extra={"agent_id": str(row.id), "project_id": str(project.id)},
@@ -305,6 +307,10 @@ class AgentService:
         return version_to_contract(row)
 
     def publish_version(self, project_id: UUID, agent_id: UUID, version_id: UUID) -> AgentVersion:
+        # Serialize publication with KB attachment/deletion in this project.
+        self._session.execute(
+            select(ProjectRow.id).where(ProjectRow.id == project_id).with_for_update()
+        )
         project = self.require_project(project_id)
         row = self._versions.get_for_agent(
             agent_id=agent_id,
@@ -930,6 +936,9 @@ class KnowledgeBaseService:
     def attach_to_version(
         self, project_id: UUID, agent_id: UUID, version_id: UUID, knowledge_base_id: UUID
     ) -> KnowledgeBaseRow:
+        self._session.execute(
+            select(ProjectRow.id).where(ProjectRow.id == project_id).with_for_update()
+        )
         project = self.require_project(project_id)
         agent = self._agents.get_in_project(
             project_id=project.id, organization_id=project.organization_id, agent_id=agent_id
@@ -960,6 +969,52 @@ class KnowledgeBaseService:
             knowledge_base_id=knowledge_base.id,
         )
         return knowledge_base
+
+    def delete_knowledge_base(self, project_id: UUID, knowledge_base_id: UUID) -> None:
+        # The same transaction lock is held by attachment and publication;
+        # a concurrent draft publication cannot race this integrity check.
+        self._session.execute(
+            select(ProjectRow.id).where(ProjectRow.id == project_id).with_for_update()
+        )
+        project = self.require_project(project_id)
+        row = self._session.scalar(
+            select(KnowledgeBaseRow)
+            .where(
+                KnowledgeBaseRow.id == knowledge_base_id,
+                KnowledgeBaseRow.project_id == project.id,
+                KnowledgeBaseRow.organization_id == project.organization_id,
+            )
+            .with_for_update()
+        )
+        if row is None:
+            raise NotFoundError("Knowledge base not found")
+        immutable_reference = self._session.scalar(
+            select(AgentVersionRow.id)
+            .join(
+                AgentVersionKnowledgeBaseRow,
+                AgentVersionKnowledgeBaseRow.agent_version_id == AgentVersionRow.id,
+            )
+            .where(
+                AgentVersionKnowledgeBaseRow.knowledge_base_id == row.id,
+                AgentVersionRow.status != AgentVersionStatus.DRAFT.value,
+            )
+            .limit(1)
+        )
+        if immutable_reference is not None:
+            raise ConflictError(
+                "knowledge_base_in_use",
+                "This knowledge base is used by an immutable published version and cannot "
+                "be deleted. Its knowledge must remain available to pinned sessions.",
+            )
+        self._session.delete(row)
+        self._session.flush()
+        logger.info(
+            "knowledge_base_deleted",
+            extra={
+                "knowledge_base_id": str(knowledge_base_id),
+                "project_id": str(project.id),
+            },
+        )
 
     def list_version_knowledge_bases(
         self, project_id: UUID, agent_id: UUID, version_id: UUID
@@ -1089,17 +1144,23 @@ class DocumentIngestionService:
         chunks = chunk_text(document.content)
 
         if not chunks:
-            raise AppError(code="document_empty", message="Document must contain readable text.",
-                           status_code=422)
+            raise AppError(
+                code="document_empty",
+                message="Document must contain readable text.",
+                status_code=422,
+            )
 
         from xymphony_api.text_turn import _embedding_provider
 
         try:
             embeddings = _embedding_provider().embed_many(chunks)
         except Exception as exc:
-            raise AppError(code="embedding_unavailable", status_code=503,
-                           message="Document indexing failed: the embedding model is unavailable. "
-                                   "Check the API embedding environment and model cache.") from exc
+            raise AppError(
+                code="embedding_unavailable",
+                status_code=503,
+                message="Document indexing failed: the embedding model is unavailable. "
+                "Check the API embedding environment and model cache.",
+            ) from exc
 
         chunk_data = [
             (index, content, embedding)

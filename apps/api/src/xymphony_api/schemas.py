@@ -28,6 +28,7 @@ class AgentCreateRequest(BaseModel):
     description: str = Field(default="", max_length=4000)
     status: AgentStatus = AgentStatus.DRAFT
     tags: list[str] = Field(default_factory=list)
+    initial_version: AgentVersionCreateRequest | None = None
 
 
 class AgentUpdateRequest(BaseModel):

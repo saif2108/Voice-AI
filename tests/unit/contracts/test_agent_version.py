@@ -65,26 +65,31 @@ def test_invalid_config_hash_rejected() -> None:
         make_agent_version(config_hash="not-a-hash")
 
 
-
 def test_compiled_system_prompt_joins_personality_before_instructions() -> None:
     version = make_agent_version(
         instructions="Answer billing questions.",
         personality="Friendly and concise.",
-)
+    )
     assert (
-        version.compiled_system_prompt()
+        version.compiled_system_prompt().split("\n\nConversation language:", 1)[0]
         == "Friendly and concise.\n\nAnswer billing questions."
     )
 
 
 def test_compiled_system_prompt_omits_blank_personality() -> None:
     version = make_agent_version(instructions="Answer billing questions.", personality="")
-    assert version.compiled_system_prompt() == "Answer billing questions."
+    assert (
+        version.compiled_system_prompt().split("\n\nConversation language:", 1)[0]
+        == "Answer billing questions."
+    )
 
 
 def test_compiled_system_prompt_treats_whitespace_personality_as_blank() -> None:
     version = make_agent_version(instructions="Answer billing questions.", personality="   \n  ")
-    assert version.compiled_system_prompt() == "Answer billing questions."
+    assert (
+        version.compiled_system_prompt().split("\n\nConversation language:", 1)[0]
+        == "Answer billing questions."
+    )
 
 
 def test_compiled_system_prompt_strips_surrounding_whitespace() -> None:
@@ -92,7 +97,10 @@ def test_compiled_system_prompt_strips_surrounding_whitespace() -> None:
         instructions="  Answer billing questions.  ",
         personality="  Friendly.  ",
     )
-    assert version.compiled_system_prompt() == "Friendly.\n\nAnswer billing questions."
+    assert (
+        version.compiled_system_prompt().split("\n\nConversation language:", 1)[0]
+        == "Friendly.\n\nAnswer billing questions."
+    )
 
 
 def test_agent_version_default_tools_empty() -> None:
@@ -117,12 +125,8 @@ def test_config_hash_changes_with_tools() -> None:
     from xymphony_contracts import AgentToolBinding
 
     a = make_agent_version()
-    b = make_agent_version(
-        tools=(AgentToolBinding(tool_name="search"),)
-    )
-    c = make_agent_version(
-        tools=(AgentToolBinding(tool_name="search", enabled=False),)
-    )
+    b = make_agent_version(tools=(AgentToolBinding(tool_name="search"),))
+    c = make_agent_version(tools=(AgentToolBinding(tool_name="search", enabled=False),))
     assert a.compute_config_hash() != b.compute_config_hash()
     assert b.compute_config_hash() != c.compute_config_hash()
 
@@ -133,4 +137,3 @@ def test_config_hash_stable_with_tools() -> None:
     a = make_agent_version(tools=(AgentToolBinding(tool_name="search"),))
     b = make_agent_version(tools=(AgentToolBinding(tool_name="search"),))
     assert a.compute_config_hash() == b.compute_config_hash()
-

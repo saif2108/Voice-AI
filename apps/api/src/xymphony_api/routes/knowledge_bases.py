@@ -50,6 +50,16 @@ def list_knowledge_bases(
     )
 
 
+@router.delete("/knowledge-bases/{knowledge_base_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_knowledge_base(
+    project_id: UUID,
+    knowledge_base_id: UUID,
+    service: KnowledgeBaseService = Depends(get_knowledge_base_service),
+) -> Response:
+    service.delete_knowledge_base(project_id, knowledge_base_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @router.get(
     "/agents/{agent_id}/versions/{version_id}/knowledge-bases",
     response_model=AgentVersionKnowledgeBaseListResponse,

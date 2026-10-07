@@ -1,6 +1,7 @@
 "use client";
 
 import { getProjectId } from "../../lib/api";
+import { CONVERSATION_LANGUAGES } from "../../lib/languages";
 
 import { FormEvent, useState } from "react";
 import { ArrowLeft, Plus, X } from "lucide-react";
@@ -14,6 +15,7 @@ export default function NewAgentPage() {
 
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
+  const [language, setLanguage] = useState("en");
   const [tagInput, setTagInput] = useState("");
   const [tags, setTags] = useState<string[]>([]);
   const [isCreating, setIsCreating] = useState(false);
@@ -73,6 +75,14 @@ export default function NewAgentPage() {
             description: description.trim(),
             status: "draft",
             tags,
+            initial_version: {
+              instructions: "You are a helpful and professional voice agent.",
+              personality: "Friendly, clear, and concise.",
+              locale: language,
+              llm: { provider_key: "openai", model: "gpt-4o-mini", params: {} },
+              stt: { provider_key: "assemblyai", model: "universal-streaming", params: {} },
+              tts: { provider_key: "elevenlabs", voice_ref: "voice_default", params: {} },
+            },
           }),
         },
       );
@@ -192,6 +202,19 @@ export default function NewAgentPage() {
                 <div className="mt-2 flex justify-end text-xs text-zinc-400">
                   {description.length}/4000
                 </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="agent-language"
+                  className="mb-2 block text-sm font-medium"
+                >Conversation language</label>
+                <select id="agent-language" value={language} disabled={isCreating}
+                  onChange={(event) => setLanguage(event.target.value)}
+                  className="h-10 w-full rounded-lg border border-zinc-300 bg-white px-3 text-sm">
+                  {CONVERSATION_LANGUAGES.map((item) => <option key={item.code} value={item.code}>{item.label}</option>)}
+                </select>
+                <p className="mt-2 text-xs text-zinc-500">Saved in the draft version. Published sessions keep their selected language.</p>
               </div>
 
               <div>

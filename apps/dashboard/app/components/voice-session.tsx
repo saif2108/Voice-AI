@@ -5,7 +5,7 @@ import { AlertCircle, Loader2, Mic, MicOff, Volume2 } from "lucide-react";
 import type { Room as LiveKitRoom, RemoteTrack } from "livekit-client";
 import { API_BASE_URL, getProjectId, responseError } from "../lib/api";
 
-type VoicePhase = "idle" | "connecting" | "listening" | "processing" | "speaking" | "disconnecting" | "error";
+type VoicePhase = "idle" | "connecting" | "listening" | "transcribing" | "processing" | "speaking" | "disconnecting" | "error";
 type VoiceToken = { url: string; room_name: string; identity: string; token: string };
 type RuntimeNotice = { type: string; session_id: string; text?: string; code?: string };
 
@@ -13,6 +13,7 @@ const labels: Record<VoicePhase, string> = {
   idle: "Microphone off",
   connecting: "Connecting to the voice agent…",
   listening: "Listening — speak naturally",
+  transcribing: "Speech detected — transcribing…",
   processing: "Agent is thinking…",
   speaking: "Agent is speaking…",
   disconnecting: "Stopping voice…",
@@ -47,12 +48,15 @@ export default function VoiceSession({
   sessionId,
   onConversationChanged,
   onSessionChanged,
+  onActiveChanged,
 }: {
   sessionId: string;
   onConversationChanged: () => void;
   onSessionChanged?: () => void;
+  onActiveChanged?: (active: boolean) => void;
 }) {
   const [phase, setPhase] = useState<VoicePhase>("idle");
+  const [listeningHint, setListeningHint] = useState("");
   const [error, setError] = useState("");
   const [transcript, setTranscript] = useState("");
   const roomRef = useRef<LiveKitRoom | null>(null);
@@ -63,6 +67,21 @@ export default function VoiceSession({
   const onConversationChangedRef = useRef(onConversationChanged);
   const onSessionChangedRef = useRef(onSessionChanged);
   const sessionStatusTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+  const turnTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const active = phase !== "idle" && phase !== "error";
+  useEffect(() => { onActiveChanged?.(active); }, [active, onActiveChanged]);
+
+  const clearTurnTimer = useCallback(() => {
+    if (turnTimer.current) clearTimeout(turnTimer.current);
+    turnTimer.current = null;
+  }, []);
+  useEffect(() => {
+    if (phase === "listening" || phase === "idle" || phase === "error") clearTurnTimer();
+    if (phase !== "listening") return;
+    const timer = setTimeout(() => setListeningHint("No speech detected yet. Check your selected microphone, speak near it, or stop and reconnect."), 30_000);
+    return () => clearTimeout(timer);
+  }, [phase, clearTurnTimer]);
 
   useEffect(() => { onConversationChangedRef.current = onConversationChanged; }, [onConversationChanged]);
   useEffect(() => { onSessionChangedRef.current = onSessionChanged; }, [onSessionChanged]);
@@ -80,6 +99,7 @@ export default function VoiceSession({
   const disconnect = useCallback(async () => {
     generation.current += 1;
     clearWorkerTimer();
+    clearTurnTimer();
     clearSessionStatusTimer();
     const room = roomRef.current;
     roomRef.current = null;
@@ -97,7 +117,7 @@ export default function VoiceSession({
       element.remove();
     }
     audioElements.current.clear();
-  }, [clearSessionStatusTimer, clearWorkerTimer]);
+  }, [clearSessionStatusTimer, clearWorkerTimer, clearTurnTimer]);
 
   useEffect(() => {
     mounted.current = true;
@@ -129,6 +149,7 @@ export default function VoiceSession({
     setPhase("connecting");
     setError("");
     setTranscript("");
+    setListeningHint("");
     const attempt = ++generation.current;
     let stage: "token" | "connect" | "microphone" = "token";
     workerTimer.current = setTimeout(() => {
@@ -152,6 +173,18 @@ export default function VoiceSession({
       roomRef.current = room;
       let workerPresent = false;
       let microphoneReady = false;
+      const watchTurn = (stage: string, milliseconds: number) => {
+        clearTurnTimer();
+        turnTimer.current = setTimeout(() => {
+          if (generation.current !== attempt) return;
+          void stop().then(() => {
+            if (mounted.current) {
+              setError(`Voice ${stage} timed out. Start voice again to reconnect; your saved conversation is retained.`);
+              setPhase("error");
+            }
+          });
+        }, milliseconds);
+      };
 
       const ready = () => {
         if (generation.current === attempt && workerPresent && microphoneReady) {
@@ -193,17 +226,27 @@ export default function VoiceSession({
           element.remove();
         }
       });
-      room.on(RoomEvent.DataReceived, (data, _participant, _kind, topic) => {
-        if (topic !== "xymphony.runtime" || generation.current !== attempt) return;
+      room.on(RoomEvent.DataReceived, (data, participant, _kind, topic) => {
+        if (topic !== "xymphony.runtime" || generation.current !== attempt || !participant?.identity.startsWith("xymphony-worker-")) return;
         try {
           const notice = JSON.parse(new TextDecoder().decode(data)) as RuntimeNotice;
           if (notice.session_id !== sessionId) return;
-          if (notice.type === "UserSpeechEnded") setPhase("processing");
-          if (notice.type === "UserSpeechStarted") setPhase("listening");
+          if (notice.type === "UserSpeechEnded") { setPhase("processing"); watchTurn("response", 90_000); }
+          if (notice.type === "UserSpeechStarted") { setError(""); setListeningHint(""); setPhase("transcribing"); watchTurn("transcription", 80_000); }
           if (notice.type === "TranscriptFrame" && notice.text) setTranscript(notice.text);
           if (notice.type === "LLMResponse") onConversationChangedRef.current();
-          if (notice.type === "TTSChunk") setPhase("speaking");
+          if (notice.type === "TTSChunk") { setPhase("speaking"); watchTurn("playback", 120_000); }
           if (notice.type === "Error") {
+            clearTurnTimer();
+            if (notice.code === "audio_ingestion_failed") {
+              void stop().then(() => {
+                if (mounted.current) {
+                  setError("Microphone audio processing stopped. Start voice again to reconnect.");
+                  setPhase("error");
+                }
+              });
+              return;
+            }
             setError(runtimeError(notice.code));
             setPhase("listening");
           }
@@ -305,7 +348,6 @@ export default function VoiceSession({
     }
   }
 
-  const active = phase !== "idle" && phase !== "error";
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-5 rounded-xl border bg-neutral-50 px-5 py-10 text-center">
       <div className={`flex h-20 w-20 items-center justify-center rounded-full border-2 ${active ? "border-neutral-900 bg-neutral-950 text-white" : "border-neutral-200 bg-white text-neutral-800"}`}>
@@ -318,6 +360,7 @@ export default function VoiceSession({
         </p>
       </div>
       {transcript && <p className="max-w-lg rounded-lg border bg-white px-4 py-3 text-sm text-neutral-700">You said: {transcript}</p>}
+      {phase === "listening" && listeningHint && <p role="status" className="max-w-lg text-sm text-neutral-600">{listeningHint}</p>}
       {error && <p role="alert" className="flex max-w-lg items-center gap-2 text-sm text-red-700"><AlertCircle className="h-4 w-4 shrink-0" />{error}</p>}
       {active ? (
         <button type="button" onClick={() => void stop()} disabled={phase === "disconnecting"} className="flex h-11 items-center gap-2 rounded-lg border border-neutral-300 bg-white px-5 text-sm font-medium text-neutral-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900 disabled:opacity-50">

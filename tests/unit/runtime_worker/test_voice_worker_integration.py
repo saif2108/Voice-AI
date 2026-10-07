@@ -114,19 +114,26 @@ def test_runtime_configs_use_pinned_version_instructions() -> None:
     version = make_agent_version(instructions="Speak briefly.")
     version = make_agent_version(instructions="Speak briefly.", personality="")
     llm_config, _, _ = runtime_configs_from_version(version)
-    assert llm_config.system_instructions == "Speak briefly."
+    assert (
+        llm_config.system_instructions.split("\n\nConversation language:", 1)[0] == "Speak briefly."
+    )
 
 
 def test_runtime_configs_join_personality_and_instructions() -> None:
     version = make_agent_version(instructions="Speak briefly.", personality="Warm and upbeat.")
     llm_config, _, _ = runtime_configs_from_version(version)
-    assert llm_config.system_instructions == "Warm and upbeat.\n\nSpeak briefly."
+    assert (
+        llm_config.system_instructions.split("\n\nConversation language:", 1)[0]
+        == "Warm and upbeat.\n\nSpeak briefly."
+    )
 
 
 def test_runtime_configs_omit_blank_personality() -> None:
     version = make_agent_version(instructions="Speak briefly.", personality="   ")
     llm_config, _, _ = runtime_configs_from_version(version)
-    assert llm_config.system_instructions == "Speak briefly."
+    assert (
+        llm_config.system_instructions.split("\n\nConversation language:", 1)[0] == "Speak briefly."
+    )
 
 
 def test_llm_max_input_tokens_helper_absent_returns_none() -> None:
@@ -304,13 +311,12 @@ async def test_fake_voice_path_end_to_end() -> None:
     await asyncio.sleep(0)
 
     transcript_events = [
-        event for event in components.bridge.runtime_events
+        event
+        for event in components.bridge.runtime_events
         if event.type == EventType.TRANSCRIPT_FRAME
     ]
     assert transcript_events
-    assert any(
-        event.type == EventType.LLM_RESPONSE for event in components.bridge.runtime_events
-    )
+    assert any(event.type == EventType.LLM_RESPONSE for event in components.bridge.runtime_events)
     assert len(components.bridge.published_output_frames) >= 1
 
     await components.bridge.shutdown()
@@ -343,6 +349,7 @@ async def test_multiple_conversational_turns() -> None:
     await components.bridge.shutdown()
     await run_task
 
+
 @pytest.mark.asyncio
 async def test_personality_reaches_llm_through_real_turn() -> None:
     """End-to-end: AgentVersion.personality must reach the LLM system prompt
@@ -372,7 +379,10 @@ async def test_personality_reaches_llm_through_real_turn() -> None:
     await components.runtime.stop()
 
     assert llm.requests
-    assert llm.requests[-1].system == "Warm and upbeat.\n\nAnswer billing questions."
+    assert (
+        llm.requests[-1].system.split("\n\nConversation language:", 1)[0]
+        == "Warm and upbeat.\n\nAnswer billing questions."
+    )
 
 
 @pytest.mark.asyncio
@@ -393,11 +403,16 @@ async def test_agent_version_max_input_tokens_activates_context_budgeting() -> N
     # Remaining budget for history = 2 tokens.
     # Suffix selected newest first: assistant 'a' (1) + user 'u2' (1) = 2 tokens.
     # Older history ('u1', 'a') is dropped.
+    from xymphony_runtime.token_estimate import approximate_token_count
+
+    language_overhead = approximate_token_count(
+        make_agent_version(instructions="sys", personality="").compiled_system_prompt()
+    ) - approximate_token_count("sys")
     version = make_agent_version(
         id=seeded.agent_version_id,
         instructions="sys",
         personality="",
-        llm=llm_binding(params={"max_input_tokens": 4}),
+        llm=llm_binding(params={"max_input_tokens": 4 + language_overhead}),
     )
     llm = FakeLLMProvider(chunks=["a"])
     components = build_voice_worker(
@@ -412,7 +427,7 @@ async def test_agent_version_max_input_tokens_activates_context_budgeting() -> N
     )
 
     # Verify the runtime config received the configured max_input_tokens
-    assert components.runtime._llm_config.max_input_tokens == 4  # noqa: SLF001
+    assert components.runtime._llm_config.max_input_tokens == 4 + language_overhead  # noqa: SLF001
 
     await components.runtime.start()
 
@@ -434,7 +449,7 @@ async def test_agent_version_max_input_tokens_activates_context_budgeting() -> N
     last_request = llm.requests[-1]
 
     # Verify system prompt remains intact
-    assert last_request.system == "sys"
+    assert last_request.system == version.compiled_system_prompt()
 
     # Verify messages in last request:
     # older history ('u1', 'a' from turn 1) dropped by context budgeting policy
@@ -487,6 +502,7 @@ async def test_agent_version_generation_parameters_reach_llm_request() -> None:
     assert last_req.temperature == 0.4
     assert last_req.top_p == 0.85
     assert last_req.max_output_tokens == 128
+
 
 @pytest.mark.asyncio
 async def test_conversation_history_reaches_llm() -> None:
@@ -558,9 +574,7 @@ async def test_barge_in_cancels_stale_output() -> None:
 
     assert active_turn.state.value == "cancelled"
     frames_for_turn = [
-        frame
-        for frame in transport.published_output_frames
-        if frame.turn_id == str(active_turn.id)
+        frame for frame in transport.published_output_frames if frame.turn_id == str(active_turn.id)
     ]
     assert len(frames_for_turn) <= 2
 
@@ -651,8 +665,7 @@ async def test_provider_failure_does_not_complete_turn_as_success() -> None:
     turn = components.runtime.turns[0]
     assert turn.state.value == "failed"
     llm_responses = [
-        event for event in components.bridge.runtime_events
-        if event.type == EventType.LLM_RESPONSE
+        event for event in components.bridge.runtime_events if event.type == EventType.LLM_RESPONSE
     ]
     assert not llm_responses
 
@@ -839,4 +852,3 @@ def test_voice_worker_no_tools_preserves_none_registry() -> None:
     )
     assert components.runtime._tool_registry is None
     assert components.runtime._tool_executor is None
-

@@ -63,27 +63,38 @@ def test_provider_requires_api_key() -> None:
         ElevenLabsTTSProvider(api_key="", default_voice_ref="voice_default")
 
 
-def test_default_stream_factory_requests_clearer_speech(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.asyncio
+async def test_default_stream_factory_requests_clearer_speech(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     captured: dict[str, object] = {}
 
     class FakeTextToSpeech:
-        def stream(self, **kwargs: object) -> list[bytes]:
+        async def stream(self, **kwargs: object):
             captured.update(kwargs)
-            return [b"pcm"]
+            yield b"pcm"
 
     class FakeElevenLabs:
-        def __init__(self, *, api_key: str) -> None:
+        def __init__(self, *, api_key: str, timeout: float, httpx_client) -> None:
             assert api_key == _SECRET
+            assert timeout == 20
+            captured["http_client"] = httpx_client
             self.text_to_speech = FakeTextToSpeech()
 
-    monkeypatch.setattr("elevenlabs.client.ElevenLabs", FakeElevenLabs)
+    monkeypatch.setattr("elevenlabs.client.AsyncElevenLabs", FakeElevenLabs)
     request = TTSRequest(
         provider_key="elevenlabs",
         voice_ref="voice-id",
         text="hello",
-        params={"speed": 0.85},
+        params={"speed": 0.85, "language_code": "hi"},
     )
 
-    assert list(_default_stream_factory(_SECRET, request)) == [b"pcm"]
+    assert [data async for data in _default_stream_factory(_SECRET, request)] == [b"pcm"]
     voice_settings = captured["voice_settings"]
-    assert getattr(voice_settings, "speed") == 0.85
+    assert voice_settings.speed == 0.85
+    assert captured["language_code"] == "hi"
+    assert captured["http_client"].is_closed
+    stream = _default_stream_factory(_SECRET, request)
+    assert await anext(stream) == b"pcm"
+    await stream.aclose()
+    assert captured["http_client"].is_closed

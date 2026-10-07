@@ -15,6 +15,7 @@ _ASSEMBLYAI_MIN_CHUNK_MS = 50
 _ASSEMBLYAI_TARGET_CHUNK_MS = 100
 _CONNECT_TIMEOUT_SECONDS = 15.0
 
+
 class _StreamingSession(Protocol):
     async def start(self, *, model: str, sample_rate_hz: int) -> None: ...
 
@@ -57,6 +58,8 @@ class AssemblyAISTTProvider:
     ) -> AsyncIterator[STTTranscriptChunk]:
         model = request.model or self._model
         session = self._session_factory(self._api_key)
+        if isinstance(session, _AssemblyAISession):
+            session.language = request.language.split("-")[0].lower()
         sample_rate_hz = 16_000
         send_task: asyncio.Task[None] | None = None
         send_error: BaseException | None = None
@@ -138,6 +141,7 @@ class _AssemblyAISession:
         self._queue: asyncio.Queue[STTTranscriptChunk | ProviderError | None] = asyncio.Queue()
         self._client: Any = None
         self._connected = False
+        self.language = ""
 
     async def start(self, *, model: str, sample_rate_hz: int) -> None:
         from assemblyai.streaming.v3 import (
@@ -181,6 +185,7 @@ class _AssemblyAISession:
             RealTimeParameters(
                 speech_model=speech_model,
                 sample_rate=sample_rate_hz,
+                language_codes=[self.language] if self.language else None,
             )
         )
         self._connected = True
@@ -211,9 +216,12 @@ class _AssemblyAISession:
             yield chunk
 
     async def close(self) -> None:
-        if self._client is not None and self._connected:
-            await self._client.disconnect(terminate=True)
-            self._connected = False
+        client = self._client
+        self._client = None
+        if client is not None:
+            # SDK disconnect also releases its HTTP pool after a failed connect.
+            await client.disconnect(terminate=self._connected)
+        self._connected = False
 
 
 def _default_session_factory(api_key: str) -> _StreamingSession:

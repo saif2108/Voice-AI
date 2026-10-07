@@ -77,7 +77,6 @@ class AgentVersion(BaseModel):
             seen.add(name)
         return value
 
-
     @field_validator("config_hash")
     @classmethod
     def config_hash_is_sha256_hex(cls, value: str | None) -> str | None:
@@ -102,22 +101,20 @@ class AgentVersion(BaseModel):
         return self
 
     def compiled_system_prompt(self) -> str:
-         """Join snapshot fields into the LLM system prompt.
-
-         Per docs/runtime-design.md #13 ("Prompt compilation"): system =
-         join(personality, instructions, goals, constraints, guardrails).
-         Only ``personality`` and ``instructions`` exist on this P1 snapshot;
-         goals/constraints/guardrails are future fields and are omitted here.
-         A blank ``personality`` (the default) contributes nothing, so existing
-         versions with no personality set behave exactly as before.
-         """
-         personality = self.personality.strip()
-         instructions = self.instructions.strip()
-         if not personality:
-             return instructions
-         if not instructions:
-             return personality
-         return f"{personality}\n\n{instructions}"
+        """Compile behavior and the pinned conversation language into one prompt."""
+        personality = self.personality.strip()
+        instructions = self.instructions.strip()
+        language = {"en": "English", "hi": "Hindi"}.get(
+            self.locale.split("-")[0].lower(), self.locale
+        )
+        language_instruction = (
+            f"Conversation language: {language} ({self.locale}). Respond in {language} "
+            "throughout this session, even when the user speaks another language. "
+            "Preserve technical identifiers, URLs, and quoted names exactly."
+        )
+        return "\n\n".join(
+            part for part in (personality, instructions, language_instruction) if part
+        )
 
     def compute_config_hash(self) -> str:
         """SHA-256 of canonical config fields (no secrets, no timestamps)."""

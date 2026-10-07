@@ -79,6 +79,19 @@ def _build_components(
     InMemoryConversationSummaryRepository,
     RecordingPhase3LLM,
 ]:
+    from xymphony_runtime.token_estimate import approximate_token_count
+
+    # Retain the original history budget after the mandatory language directive.
+    if "max_input_tokens" in version_params:
+        base = "\n\n".join(part for part in (personality.strip(), instructions.strip()) if part)
+        compiled = make_agent_version(
+            personality=personality, instructions=instructions
+        ).compiled_system_prompt()
+        overhead = approximate_token_count(compiled) - approximate_token_count(base)
+        version_params = {
+            **version_params,
+            "max_input_tokens": int(version_params["max_input_tokens"]) + overhead,
+        }
     version = make_agent_version(
         id=uuid4(),
         personality=personality,
@@ -161,7 +174,7 @@ async def test_agent_version_configuration_reaches_budgeted_llm_request() -> Non
     request = _assistant_requests(provider)[0]
     assert request.provider_key == "openai"
     assert request.model == "gpt-4o-mini"
-    assert request.system == "Warm.\n\nBe concise."
+    assert request.system.split("\n\nConversation language:", 1)[0] == "Warm.\n\nBe concise."
     assert request.temperature == 0.4
     assert request.top_p == 0.85
     assert request.max_output_tokens == 128
@@ -289,5 +302,8 @@ async def test_active_worker_uses_the_session_pinned_version_not_a_newer_snapsho
 
     request = _assistant_requests(provider)[0]
     assert components.runtime.context.agent_version_id == components.session.agent_version_id
-    assert request.system == "Pinned personality.\n\nPinned instructions."
+    assert (
+        request.system.split("\n\nConversation language:", 1)[0]
+        == "Pinned personality.\n\nPinned instructions."
+    )
     assert request.model == "gpt-4o-mini"

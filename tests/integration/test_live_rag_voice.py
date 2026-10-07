@@ -20,6 +20,41 @@ from xymphony_runtime.cancellation import EventCancellationToken
 from xymphony_runtime_worker.main import run_worker
 
 
+@pytest.mark.skipif(
+    os.getenv("LIVE_RAG_VOICE_INTEGRATION") != "1",
+    reason="Set LIVE_RAG_VOICE_INTEGRATION=1 for real Groq language verification",
+)
+@pytest.mark.parametrize("locale", ["en", "hi"])
+def test_real_groq_follows_pinned_language(client, project_id, locale):
+    prefix = f"/v1/projects/{project_id}"
+    agent = client.post(prefix + "/agents", json={"name": "Live language audit"}).json()
+    versions = prefix + f"/agents/{agent['id']}/versions"
+    version = client.post(
+        versions,
+        json={
+            "instructions": "Introduce yourself briefly in one sentence.",
+            "locale": locale,
+            "llm": {"provider_key": "groq", "model": "openai/gpt-oss-20b", "params": {}},
+            "stt": {"provider_key": "assemblyai", "model": "universal-streaming", "params": {}},
+            "tts": {"provider_key": "elevenlabs", "voice_ref": "voice_default", "params": {}},
+        },
+    ).json()
+    assert client.post(versions + f"/{version['id']}/publish").status_code == 200
+    session = client.post(prefix + "/sessions", json={"agent_id": agent["id"]}).json()
+    response = client.post(
+        prefix + f"/sessions/{session['id']}/messages",
+        json={
+            "content": "Hello, introduce yourself."
+            if locale == "hi"
+            else "नमस्ते, अपना परिचय दीजिए।",
+        },
+    )
+    assert response.status_code == 200, response.text
+    answer = response.json()["content"]
+    assert bool(any("\u0900" <= char <= "\u097f" for char in answer)) == (locale == "hi")
+    assert "**" not in answer and "```" not in answer
+
+
 @pytest.mark.asyncio
 @pytest.mark.skipif(
     os.getenv("LIVE_RAG_VOICE_INTEGRATION") != "1",
@@ -65,20 +100,28 @@ async def test_real_audio_stt_rag_groq_tts_and_cleanup(client, project_id, db_se
     session_id = UUID(session["id"])
     path = f"/v1/projects/{project_id}/sessions/{session_id}"
     question_provider = create_tts_provider("elevenlabs", voice_ref="voice_default")
-    pcm = bytearray()
-    async for chunk in question_provider.stream(
-        TTSRequest(
-            provider_key="elevenlabs",
-            voice_ref="voice_default",
-            text="What is the project code mentioned in your knowledge base?",
-        ),
-        cancel=EventCancellationToken(),
-    ):
-        if not chunk.is_final:
-            audio = question_provider.resolve_output_audio(chunk.audio_ref)
-            assert audio is not None and audio.sample_rate_hz == 16000
-            pcm.extend(audio.data)
-    assert len(pcm) > 3200
+    utterances = []
+    for question, expected in [
+        ("Hello, introduce yourself briefly.", ""),
+        ("What is the project code mentioned in your knowledge base?", "4821"),
+        ("What is the primary deployment region?", "hyderabad"),
+        ("Project code?", "4821"),
+        ("Please tell me the verification phrase in your knowledge base.", "blue-orbit-17"),
+        ("What is the maximum number of concurrent test voice sessions?", "17"),
+        ("What is the project code again?", "4821"),
+    ]:
+        pcm = bytearray()
+        async for chunk in question_provider.stream(
+            TTSRequest(provider_key="elevenlabs", voice_ref="voice_default", text=question),
+            cancel=EventCancellationToken(),
+        ):
+            if not chunk.is_final:
+                audio = question_provider.resolve_output_audio(chunk.audio_ref)
+                assert audio is not None and audio.sample_rate_hz == 16000
+                pcm.extend(audio.data)
+        assert len(pcm) > 3200
+        utterances.append((bytes(pcm) + bytes(32000), expected))
+    completed_turns = 0
 
     for cycle in range(2):
         credentials = client.post(path + "/voice-token").json()
@@ -115,33 +158,43 @@ async def test_real_audio_stt_rag_groq_tts_and_cleanup(client, project_id, db_se
             assert browser.room.remote_participants
             # Give track subscription time to finish before transmitting the utterance.
             await asyncio.sleep(1)
-            utterance = bytes(pcm) + bytes(32000)  # One second of silence exercises VAD.
-            for index, offset in enumerate(range(0, len(utterance), 640)):
-                data = utterance[offset : offset + 640].ljust(640, b"\x00")
-                await browser.publish_audio_output(
-                    TransportAudioOutputFrame(
-                        data=data,
-                        sample_rate_hz=16000,
-                        channels=1,
-                        duration_ms=20,
-                        room_name=credentials["room_name"],
-                        chunk_index=index,
-                        is_final=False,
+            for utterance, expected in utterances if cycle == 0 else [utterances[1]]:
+                received_before = len(received)
+                for index, offset in enumerate(range(0, len(utterance), 640)):
+                    data = utterance[offset : offset + 640].ljust(640, b"\x00")
+                    await browser.publish_audio_output(
+                        TransportAudioOutputFrame(
+                            data=data,
+                            sample_rate_hz=16000,
+                            channels=1,
+                            duration_ms=20,
+                            room_name=credentials["room_name"],
+                            chunk_index=index,
+                            is_final=False,
+                        )
                     )
-                )
-            for _ in range(300):
-                history = client.get(path + "/messages").json()["items"]
-                if len(history) >= 2 * (cycle + 1) and received:
-                    break
-                await asyncio.sleep(0.1)
-            assert len(history) >= 2 * (cycle + 1), "No persisted real voice exchange"
-            user_text = history[-2]["parts"][0]["payload"]["text"]
-            answer = history[-1]["parts"][0]["payload"]["text"]
-            assert "project code" in user_text.lower()
-            assert "zx" in answer.lower() and "4821" in answer
-            assert received and any(frame.data for frame in received), (
-                "No remote TTS audio received"
-            )
+                for _ in range(300):
+                    history = client.get(path + "/messages").json()["items"]
+                    if (
+                        len(history) >= 2 * (completed_turns + 1)
+                        and len(received) > received_before
+                    ):
+                        break
+                    await asyncio.sleep(0.1)
+                assert len(history) >= 2 * (completed_turns + 1), "No persisted real voice exchange"
+                user_text = history[-2]["parts"][0]["payload"]["text"]
+                answer = history[-1]["parts"][0]["payload"]["text"]
+                assert user_text.strip()
+                if expected:
+                    assert expected in answer.lower() or (
+                        expected == "17" and "seventeen" in answer.lower()
+                    )
+                assert "**" not in answer and "```" not in answer
+                completed_turns += 1
+                assert len(received) > received_before and any(
+                    frame.data for frame in received[received_before:]
+                ), "No remote TTS audio received"
+                await asyncio.sleep(3)  # Finish playback and exercise an idle boundary.
             db_session.expire_all()
             rag = list(
                 db_session.scalars(

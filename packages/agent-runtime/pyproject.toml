@@ -7,6 +7,7 @@ dependencies = [
     "xymphony-contracts",
     "xymphony-tools",
     "opentelemetry-api>=1.29",
+    "markdown-it-py>=3",
 ]
 
 [tool.uv.sources]

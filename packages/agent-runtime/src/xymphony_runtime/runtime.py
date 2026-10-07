@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -67,6 +68,7 @@ from xymphony_runtime.rag_config import (
     Retriever,
     format_retrieval_context,
 )
+from xymphony_runtime.response_text import normalize_response
 from xymphony_runtime.streaming import IncrementalOutputSink, RuntimeStreamChunk
 from xymphony_runtime.stt_config import STTRuntimeConfig
 from xymphony_runtime.summarization import ConversationSummarizer
@@ -81,6 +83,10 @@ from xymphony_tools import ToolExecutor, ToolRegistry
 from xymphony_tools.domain import ToolExecutionContext
 
 logger = logging.getLogger(__name__)
+_LLM_STAGE_TIMEOUT_SECONDS = 60.0
+_TTS_STAGE_TIMEOUT_SECONDS = 45.0
+_STT_STREAM_TIMEOUT_SECONDS = 60.0
+_STT_FINALIZE_TIMEOUT_SECONDS = 15.0
 
 EventListener = Callable[[Event], None]
 
@@ -314,23 +320,69 @@ class AgentRuntime:
         cancel_token = EventCancellationToken()
         self._llm_cancel_tokens[turn.id] = cancel_token
         self._tts_cancel_tokens[turn.id] = cancel_token
+        stage = "llm"
         try:
-            if self._workflow_graph is not None:
-                assistant_text = await self._run_workflow(turn, user_text, cancel_token)
-            else:
-                assistant_text = await self._run_llm_stream(turn, user_text, cancel_token)
+            async with asyncio.timeout(_LLM_STAGE_TIMEOUT_SECONDS):
+                if self._workflow_graph is not None:
+                    assistant_text = await self._run_workflow(turn, user_text, cancel_token)
+                else:
+                    assistant_text = await self._run_llm_stream(turn, user_text, cancel_token)
             if assistant_text is None or turn.state.is_terminal:
                 return
             if self._tts_provider is not None and self._tts_config is not None:
-                await self._run_tts_stream(turn, assistant_text, cancel_token)
+                stage = "tts"
+                async with asyncio.timeout(_TTS_STAGE_TIMEOUT_SECONDS):
+                    await self._run_tts_stream(turn, assistant_text, cancel_token)
             if turn.state.is_terminal:
                 return
             self._persist_turn_exchange(turn, user_text, assistant_text)
             await self._complete_turn(turn)
+        except TimeoutError:
+            cancel_token.cancel()
+            self._fail_provider_turn(turn, stage=stage, category="timeout")
+        except Exception:
+            cancel_token.cancel()
+            logger.exception(
+                "assistant_pipeline_failed",
+                extra={
+                    "session_id": str(self._context.session_id),
+                    "turn_id": str(turn.id),
+                    "stage": stage,
+                },
+            )
+            self._fail_provider_turn(turn, stage=stage, category="unexpected_error")
         finally:
             self._llm_cancel_tokens.pop(turn.id, None)
             self._tts_cancel_tokens.pop(turn.id, None)
             self._tool_exchanges.pop(turn.id, None)
+            if turn.state.is_terminal and self._current_turn_id == turn.id:
+                self._current_turn_id = None
+
+    def _fail_provider_turn(self, turn: RuntimeTurn, *, stage: str, category: str) -> None:
+        if not turn.state.is_terminal:
+            turn.fail(error_code=f"{stage}_{category}")
+            self.admit_event(
+                error_event(
+                    self._context,
+                    turn_id=turn.id,
+                    code=f"{stage}_{category}",
+                    message=f"The {stage.upper()} stage failed. Please try another turn.",
+                    retryable=True,
+                )
+            )
+        if self._current_turn_id == turn.id:
+            self._current_turn_id = None
+        logger.warning(
+            "voice_turn_failed",
+            extra={
+                "session_id": str(self._context.session_id),
+                "turn_id": str(turn.id),
+                "stage": stage,
+                "failure_category": category,
+                "voice_state": "listening",
+                "duration_ms": int((datetime.now(UTC) - turn.started_at).total_seconds() * 1000),
+            },
+        )
 
     async def _run_workflow(
         self, turn: RuntimeTurn, user_text: str, cancel: EventCancellationToken
@@ -338,9 +390,7 @@ class AgentRuntime:
         assert self._workflow_graph is not None
         assert self._workflow_version_id is not None
         assert self._workflow_run_store is not None
-        explicit_rag = any(
-            node.type == WorkflowNodeType.RAG for node in self._workflow_graph.nodes
-        )
+        explicit_rag = any(node.type == WorkflowNodeType.RAG for node in self._workflow_graph.nodes)
         explicit_tool = any(
             node.type == WorkflowNodeType.TOOL for node in self._workflow_graph.nodes
         )
@@ -449,6 +499,7 @@ class AgentRuntime:
                 )
             )
             return None
+        answer = normalize_response(answer)
         self.admit_event(
             llm_response_event(self._context, turn_id=turn.id, text=answer, finish_reason="stop")
         )
@@ -472,7 +523,11 @@ class AgentRuntime:
     async def _handle_user_speech_ended(self) -> None:
         turn = self.current_turn
         if turn is None or turn.state.is_terminal:
-            raise InvalidRuntimeInputError("user speech ended without an active turn")
+            # STT may finalize before local VAD observes silence. A late end
+            # event must not terminate the transport's microphone subscription.
+            if self._stt_provider is None:
+                raise InvalidRuntimeInputError("user speech ended without an active turn")
+            return
         await self._finalize_speech_turn(turn)
 
     async def _finalize_speech_turn(self, turn: RuntimeTurn) -> None:
@@ -494,7 +549,17 @@ class AgentRuntime:
 
             task = self._stt_tasks.get(turn.id)
             if task is not None and task is not asyncio.current_task():
-                await task
+                try:
+                    await asyncio.wait_for(task, timeout=_STT_FINALIZE_TIMEOUT_SECONDS)
+                except asyncio.CancelledError:
+                    if self._context.is_turn_cancelled(turn.id):
+                        return
+                    raise
+                except TimeoutError:
+                    token = self._stt_cancel_tokens.get(turn.id)
+                    if token is not None:
+                        token.cancel()
+                    self._fail_provider_turn(turn, stage="stt", category="timeout")
 
             self._cleanup_stt_turn(turn.id)
             if turn.state.is_terminal:
@@ -524,6 +589,7 @@ class AgentRuntime:
             await self._complete_turn(turn)
         finally:
             self._finalizing_turns.discard(turn.id)
+            self._speech_ended_turn_ids.discard(turn.id)
 
     async def _handle_audio_frame(self, runtime_input: RuntimeInput) -> None:
         if runtime_input.audio_data is None:
@@ -627,6 +693,24 @@ class AgentRuntime:
         self.admit_event(agent_interrupted_event(self._context, turn_id=turn_id))
         if self._current_turn_id == turn_id:
             self._current_turn_id = None
+        stt_task = self._stt_tasks.get(turn_id)
+        if stt_task is not None and stt_task is not asyncio.current_task():
+            # A cooperative flag cannot wake a stream waiting on queue.get().
+            # Close the old provider stream before a barge-in opens a new one.
+            stt_task.cancel()
+            try:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait_for(stt_task, timeout=12)
+            except TimeoutError:
+                logger.warning(
+                    "stt_cancellation_cleanup_timeout",
+                    extra={
+                        "session_id": str(self._context.session_id),
+                        "turn_id": str(turn_id),
+                        "stage": "stt_cleanup",
+                    },
+                )
+            self._cleanup_stt_turn(turn_id)
         logger.info(
             "turn_cancelled",
             extra={
@@ -842,8 +926,12 @@ class AgentRuntime:
             },
         ):
             return await self._run_llm_stream_impl(
-                turn, text, cancel, emit_response=emit_response,
-                include_rag=include_rag, expose_tools=expose_tools,
+                turn,
+                text,
+                cancel,
+                emit_response=emit_response,
+                include_rag=include_rag,
+                expose_tools=expose_tools,
             )
 
     async def _run_llm_stream_impl(
@@ -960,7 +1048,9 @@ class AgentRuntime:
                 self._context.provider_call_id = uuid4().hex
                 try:
                     with observe(
-                        self._context, "llm.provider", recorder=self._operation_recorder,
+                        self._context,
+                        "llm.provider",
+                        recorder=self._operation_recorder,
                         turn_id=turn.id,
                         attributes={"provider": request.provider_key, "model": request.model},
                     ):
@@ -1010,7 +1100,7 @@ class AgentRuntime:
                 return None
 
             if not accumulated_tool_calls:
-                full_text = "".join(full_text_parts)
+                full_text = normalize_response("".join(full_text_parts))
                 if emit_response:
                     self.admit_event(
                         llm_response_event(
@@ -1048,9 +1138,7 @@ class AgentRuntime:
                     return None
 
                 if self._tool_executor is not None:
-                    res = await self._execute_tool_call(
-                        tool_call, cancel=cancel, turn_id=turn.id
-                    )
+                    res = await self._execute_tool_call(tool_call, cancel=cancel, turn_id=turn.id)
                 else:
                     res = ToolResult.failure_result(
                         tool_call_id=tool_call.id,
@@ -1118,8 +1206,11 @@ class AgentRuntime:
         self._context.tool_call_id = call.id
         try:
             with observe(
-                self._context, "tool.execute", recorder=self._operation_recorder,
-                turn_id=turn_id, attributes={"tool_name": call.name},
+                self._context,
+                "tool.execute",
+                recorder=self._operation_recorder,
+                turn_id=turn_id,
+                attributes={"tool_name": call.name},
             ):
                 return await self._tool_executor.execute(
                     call,
@@ -1141,11 +1232,11 @@ class AgentRuntime:
         cancel: EventCancellationToken,
     ) -> None:
         with observe(
-            self._context, "tts.synthesize", recorder=self._operation_recorder,
+            self._context,
+            "tts.synthesize",
+            recorder=self._operation_recorder,
             turn_id=turn.id,
-            attributes={
-                "provider": self._tts_config.provider_key if self._tts_config else "none"
-            },
+            attributes={"provider": self._tts_config.provider_key if self._tts_config else "none"},
         ):
             await self._run_tts_stream_impl(turn, text, cancel)
 
@@ -1242,8 +1333,6 @@ class AgentRuntime:
         self._stt_audio_queues.pop(turn_id, None)
         self._stt_tasks.pop(turn_id, None)
         self._stt_cancel_tokens.pop(turn_id, None)
-        self._finalizing_turns.discard(turn_id)
-        self._speech_ended_turn_ids.discard(turn_id)
 
     async def _run_stt_stream(
         self,
@@ -1252,11 +1341,11 @@ class AgentRuntime:
         cancel: EventCancellationToken,
     ) -> None:
         with observe(
-            self._context, "stt.transcribe", recorder=self._operation_recorder,
+            self._context,
+            "stt.transcribe",
+            recorder=self._operation_recorder,
             turn_id=turn.id,
-            attributes={
-                "provider": self._stt_config.provider_key if self._stt_config else "none"
-            },
+            attributes={"provider": self._stt_config.provider_key if self._stt_config else "none"},
         ):
             await self._run_stt_stream_impl(turn, queue, cancel)
 
@@ -1278,20 +1367,21 @@ class AgentRuntime:
 
         try:
             audio = self._audio_from_queue(queue, cancel)
-            async for chunk in self._stt_provider.transcribe(request, audio, cancel=cancel):
-                if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
-                    return
-                self.admit_event(
-                    transcript_frame_event(
-                        self._context,
-                        turn_id=turn.id,
-                        text=chunk.text,
-                        is_final=chunk.is_final,
-                        start_ms=chunk.start_ms,
-                        end_ms=chunk.end_ms,
-                        confidence=chunk.confidence,
+            async with asyncio.timeout(_STT_STREAM_TIMEOUT_SECONDS):
+                async for chunk in self._stt_provider.transcribe(request, audio, cancel=cancel):
+                    if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
+                        return
+                    self.admit_event(
+                        transcript_frame_event(
+                            self._context,
+                            turn_id=turn.id,
+                            text=chunk.text,
+                            is_final=chunk.is_final,
+                            start_ms=chunk.start_ms,
+                            end_ms=chunk.end_ms,
+                            confidence=chunk.confidence,
+                        )
                     )
-                )
             if not cancel.cancelled and not self._context.is_turn_cancelled(turn.id):
                 await self._finalize_speech_turn(turn)
         except ProviderError as exc:
@@ -1318,6 +1408,22 @@ class AgentRuntime:
                     "provider_key": exc.provider_key,
                 },
             )
+        except TimeoutError:
+            cancel.cancel()
+            self._fail_provider_turn(turn, stage="stt", category="timeout")
+        except Exception:
+            cancel.cancel()
+            logger.exception(
+                "stt_stream_failed",
+                extra={
+                    "session_id": str(self._context.session_id),
+                    "turn_id": str(turn.id),
+                    "stage": "stt",
+                },
+            )
+            self._fail_provider_turn(turn, stage="stt", category="unexpected_error")
+        finally:
+            self._cleanup_stt_turn(turn.id)
 
     def _final_transcript_for_turn(self, turn_id: UUID) -> str | None:
         final_text: list[str] = []

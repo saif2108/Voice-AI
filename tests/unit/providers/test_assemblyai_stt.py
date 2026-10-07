@@ -123,7 +123,8 @@ def test_provider_requires_api_key() -> None:
 
 
 @pytest.mark.asyncio
-async def test_sdk_callback_error_reaches_runtime_and_closes_stream(monkeypatch) -> None:
+@pytest.mark.parametrize("language", ["en", "hi"])
+async def test_sdk_callback_error_reaches_runtime_and_closes_stream(monkeypatch, language) -> None:
     from assemblyai.streaming.v3 import RealTimeEvents
 
     from xymphony_contracts.provider import ProviderError
@@ -140,6 +141,7 @@ async def test_sdk_callback_error_reaches_runtime_and_closes_stream(monkeypatch)
             self.handlers[event] = callback
 
         async def connect(self, params):
+            self.language_codes = params.language_codes
             await self.handlers[RealTimeEvents.Error](
                 self, SimpleNamespace(error=f"Too many concurrent sessions {_SECRET}")
             )
@@ -155,7 +157,9 @@ async def test_sdk_callback_error_reaches_runtime_and_closes_stream(monkeypatch)
     for _ in range(2):
         with pytest.raises(ProviderError) as error:
             async for _chunk in provider.transcribe(
-                STTRequest(provider_key="assemblyai", model="universal-streaming"),
+                STTRequest(
+                    provider_key="assemblyai", model="universal-streaming", language=language
+                ),
                 _audio(),
                 cancel=EventCancellationToken(),
             ):
@@ -163,6 +167,7 @@ async def test_sdk_callback_error_reaches_runtime_and_closes_stream(monkeypatch)
         assert error.value.code == ProviderErrorCode.RATE_LIMIT
         assert _SECRET not in error.value.message
     assert len(clients) == 2 and all(client.closed for client in clients)
+    assert all(client.language_codes == [language] for client in clients)
 
 
 @pytest.mark.asyncio

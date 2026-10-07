@@ -326,7 +326,7 @@ def runtime_configs_from_version(
         TTSRuntimeConfig(
             provider_key=version.tts.provider_key,
             voice_ref=version.tts.voice_ref,
-            params=dict(version.tts.params),
+            params={**version.tts.params, "language_code": version.locale.split("-")[0].lower()},
         ),
     )
 

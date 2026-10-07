@@ -3171,6 +3171,7 @@ name = "xymphony-agent-runtime"
 version = "0.1.0"
 source = { editable = "packages/agent-runtime" }
 dependencies = [
+    { name = "markdown-it-py" },
     { name = "opentelemetry-api" },
     { name = "xymphony-contracts" },
     { name = "xymphony-tools" },
@@ -3178,6 +3179,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "markdown-it-py", specifier = ">=3" },
     { name = "opentelemetry-api", specifier = ">=1.29" },
     { name = "xymphony-contracts", editable = "packages/contracts" },
     { name = "xymphony-tools", editable = "packages/tools" },
@@ -3250,6 +3252,7 @@ source = { editable = "packages/providers" }
 dependencies = [
     { name = "assemblyai" },
     { name = "elevenlabs" },
+    { name = "httpx" },
     { name = "openai" },
     { name = "xymphony-contracts" },
 ]
@@ -3258,6 +3261,7 @@ dependencies = [
 requires-dist = [
     { name = "assemblyai", specifier = ">=0.40" },
     { name = "elevenlabs", specifier = ">=1.0" },
+    { name = "httpx", specifier = ">=0.27" },
     { name = "openai", specifier = ">=1.60" },
     { name = "xymphony-contracts", editable = "packages/contracts" },
 ]

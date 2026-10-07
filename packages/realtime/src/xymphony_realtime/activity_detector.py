@@ -17,10 +17,13 @@ class AudioActivityDetector:
         threshold_rms: float = 250.0,
         speech_start_ms: int = 40,
         silence_end_ms: int = 700,
+        max_speech_ms: int = 45_000,
     ) -> None:
         self._threshold_rms = threshold_rms
         self._speech_start_ms = speech_start_ms
         self._silence_end_ms = silence_end_ms
+        self._max_speech_ms = max_speech_ms
+        self._active_ms = 0
         self._speech_ms = 0
         self._silence_ms = 0
         self.active = False
@@ -37,9 +40,11 @@ class AudioActivityDetector:
         ended = False
 
         if self.active:
+            self._active_ms += duration_ms
             self._silence_ms = 0 if speech else self._silence_ms + duration_ms
-            if self._silence_ms >= self._silence_end_ms:
+            if self._silence_ms >= self._silence_end_ms or self._active_ms >= self._max_speech_ms:
                 self.active = False
+                self._active_ms = 0
                 self._speech_ms = 0
                 self._silence_ms = 0
                 ended = True
@@ -47,6 +52,7 @@ class AudioActivityDetector:
             self._speech_ms += duration_ms
             if self._speech_ms >= self._speech_start_ms:
                 self.active = True
+                self._active_ms = 0
                 self._speech_ms = 0
                 started = True
         else:
@@ -60,7 +66,6 @@ def _rms(data: bytes) -> float:
     if sample_bytes == 0:
         return 0.0
     squared_sum = sum(
-        sample * sample
-        for (sample,) in struct.iter_unpack("<h", data[:sample_bytes])
+        sample * sample for (sample,) in struct.iter_unpack("<h", data[:sample_bytes])
     )
     return math.sqrt(squared_sum / (sample_bytes // 2))

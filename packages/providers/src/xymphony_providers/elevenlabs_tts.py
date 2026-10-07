@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Callable, Iterable
+from contextlib import aclosing
 from typing import Any
+
+import httpx
 
 from xymphony_contracts.provider import CancellationToken, ProviderError, ProviderErrorCode
 from xymphony_contracts.tts import TTSOutputAudioFrame, TTSRequest, TTSStreamChunk
@@ -28,7 +32,7 @@ class ElevenLabsTTSProvider:
             raise ValueError("ELEVENLABS_API_KEY is required for ElevenLabs TTS provider")
         self._api_key = api_key
         self._default_voice_ref = default_voice_ref
-        self._stream_factory = stream_factory or _default_stream_factory
+        self._stream_factory = stream_factory
         self._chunk_audio: dict[str, bytes] = {}
 
     @property
@@ -61,19 +65,16 @@ class ElevenLabsTTSProvider:
         )
         try:
             resolved_request = request.model_copy(update={"voice_ref": voice_ref})
-            audio_stream = self._stream_factory(self._api_key, resolved_request)
             last_index = -1
-            for index, chunk_bytes in enumerate(audio_stream):
-                if cancel.cancelled:
-                    return
-                audio_ref = f"elevenlabs:{voice_ref}:{index}"
-                self._chunk_audio[audio_ref] = chunk_bytes
-                last_index = index
-                yield TTSStreamChunk(
-                    audio_ref=audio_ref,
-                    index=index,
-                    is_final=False,
-                )
+            async with aclosing(self._audio_chunks(resolved_request)) as audio_stream:
+                async for chunk_bytes in audio_stream:
+                    if cancel.cancelled:
+                        return
+                    index = last_index + 1
+                    audio_ref = f"elevenlabs:{voice_ref}:{index}"
+                    self._chunk_audio[audio_ref] = chunk_bytes
+                    last_index = index
+                    yield TTSStreamChunk(audio_ref=audio_ref, index=index, is_final=False)
             if cancel.cancelled:
                 return
             final_index = max(last_index, 0)
@@ -92,9 +93,25 @@ class ElevenLabsTTSProvider:
         except Exception as exc:
             raise _normalize_elevenlabs_error(exc) from exc
 
+    async def _audio_chunks(self, request: TTSRequest) -> AsyncIterator[bytes]:
+        if self._stream_factory is None:
+            async with aclosing(_default_stream_factory(self._api_key, request)) as stream:
+                async for data in stream:
+                    yield data
+            return
+        # Keep the existing synchronous factory injection compatible, off loop.
+        stream = iter(await asyncio.to_thread(self._stream_factory, self._api_key, request))
+        try:
+            while (data := await asyncio.to_thread(next, stream, None)) is not None:
+                yield data
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                await asyncio.to_thread(close)
 
-def _default_stream_factory(api_key: str, request: TTSRequest) -> Iterable[bytes]:
-    from elevenlabs.client import ElevenLabs
+
+async def _default_stream_factory(api_key: str, request: TTSRequest) -> AsyncIterator[bytes]:
+    from elevenlabs.client import AsyncElevenLabs
     from elevenlabs.types import VoiceSettings
 
     voice_ref = request.voice_ref
@@ -107,12 +124,18 @@ def _default_stream_factory(api_key: str, request: TTSRequest) -> Iterable[bytes
     }
     if isinstance(model_id, str) and model_id:
         kwargs["model_id"] = model_id
+    language_code = request.params.get("language_code")
+    if isinstance(language_code, str) and language_code:
+        kwargs["language_code"] = language_code
     speed = request.params.get("speed", 0.85)
     if isinstance(speed, int | float) and not isinstance(speed, bool):
         kwargs["voice_settings"] = VoiceSettings(speed=float(speed))
-    client = ElevenLabs(api_key=api_key)
-    stream: Iterable[bytes] = client.text_to_speech.stream(**kwargs)
-    return stream
+    # Owning the HTTP client gives cancellation/timeout an explicit cleanup path.
+    async with httpx.AsyncClient(timeout=20) as http_client:
+        client = AsyncElevenLabs(api_key=api_key, timeout=20, httpx_client=http_client)
+        async with aclosing(client.text_to_speech.stream(**kwargs)) as stream:
+            async for data in stream:
+                yield data
 
 
 def _normalize_elevenlabs_error(exc: Exception) -> ProviderError:
@@ -140,7 +163,7 @@ def _normalize_elevenlabs_error(exc: Exception) -> ProviderError:
         )
     return ProviderError(
         code=ProviderErrorCode.UNKNOWN,
-        message=str(exc),
+        message="Speech synthesis provider failed",
         provider_key=_ELEVENLABS_PROVIDER_KEY,
         retryable=False,
     )
