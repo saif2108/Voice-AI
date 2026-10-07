@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import DashboardShell from "../components/dashboard-shell";
-import { projectRequest } from "../lib/api";
+import { projectPagedRequest, projectRequest } from "../lib/api";
 import { useProjectWriteAccess } from "../lib/m3";
 
 type Agent = { id: string; name: string };
@@ -44,9 +44,9 @@ export default function DeploymentsPage() {
     setError("");
     try {
       const [agentData, deploymentData, workerData] = await Promise.all([
-        projectRequest<{ items: Agent[] }>("/agents"),
-        projectRequest<{ items: Deployment[] }>("/deployments"),
-        projectRequest<{ items: Worker[] }>("/workers"),
+        projectPagedRequest<Agent>("/agents"),
+        projectPagedRequest<Deployment>("/deployments"),
+        projectPagedRequest<Worker>("/workers"),
       ]);
       setAgents(agentData.items);
       setDeployments(deploymentData.items);
@@ -64,7 +64,7 @@ export default function DeploymentsPage() {
   useEffect(() => {
     if (!agentId) return;
     let active = true;
-    projectRequest<{ items: Version[] }>(`/agents/${agentId}/versions`)
+    projectPagedRequest<Version>(`/agents/${agentId}/versions`)
       .then((data) => {
         if (!active) return;
         const published = data.items.filter((item) => item.status === "published");
@@ -79,7 +79,7 @@ export default function DeploymentsPage() {
     if (!selectedId) return;
     let active = true;
     Promise.all([
-      projectRequest<{ items: Revision[] }>(`/deployments/${selectedId}/history`),
+      projectPagedRequest<Revision>(`/deployments/${selectedId}/history`),
       projectRequest<DeploymentStatus>(`/deployments/${selectedId}/status`),
     ]).then(([revisions, details]) => {
       if (active) { setHistory(revisions.items); setStatus(details); }

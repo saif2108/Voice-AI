@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 from uuid import UUID
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session as SqlSession
 from sqlalchemy.orm import sessionmaker
@@ -23,7 +23,7 @@ class WorkerCoordinator:
         if capacity < 1:
             raise ValueError("worker capacity must be positive")
         with self.factory.begin() as sql:
-            now = sql.scalar(select(func.clock_timestamp()))
+            now = sql.execute(select(func.clock_timestamp())).scalar_one()
             row = WorkerProcessRow(
                 identity=identity[:128],
                 capacity=capacity,
@@ -37,8 +37,8 @@ class WorkerCoordinator:
 
     def heartbeat_process(self, process_id: UUID, *, draining: bool = False) -> bool:
         with self.factory.begin() as sql:
-            now = sql.scalar(select(func.clock_timestamp()))
             row = sql.get(WorkerProcessRow, process_id, with_for_update=True)
+            now = sql.execute(select(func.clock_timestamp())).scalar_one()
             if row is None or row.lease_expires_at <= now or row.status == "stopped":
                 return False
             row.status = "draining" if draining else "active"
@@ -65,7 +65,7 @@ class WorkerCoordinator:
     def assert_owner(sql: SqlSession, worker_id: UUID, session_id: UUID, generation: int) -> None:
         # Lock and validate in the SAME transaction as the protected write.
         row = sql.get(WorkerAssignmentRow, session_id, with_for_update=True, populate_existing=True)
-        now = sql.scalar(select(func.clock_timestamp()))
+        now = sql.execute(select(func.clock_timestamp())).scalar_one()
         if (
             row is None
             or row.worker_id != worker_id
@@ -73,6 +73,13 @@ class WorkerCoordinator:
             or row.lease_expires_at <= now
         ):
             raise RuntimeError("assignment ownership lost")
+        worker = sql.get(WorkerRow, worker_id, populate_existing=True)
+        if worker is None or worker.status != "active" or worker.lease_expires_at <= now:
+            raise RuntimeError("worker ownership lost")
+        if worker.process_id is not None:
+            process = sql.get(WorkerProcessRow, worker.process_id, populate_existing=True)
+            if process is None or process.status == "stopped" or process.lease_expires_at <= now:
+                raise RuntimeError("process ownership lost")
 
     def register(
         self,
@@ -86,9 +93,10 @@ class WorkerCoordinator:
         if capacity < 1:
             raise ValueError("worker capacity must be positive")
         with self.factory.begin() as sql:
-            now = sql.scalar(select(func.clock_timestamp()))
+            now = sql.execute(select(func.clock_timestamp())).scalar_one()
             if process_id is not None:
                 process = sql.get(WorkerProcessRow, process_id, with_for_update=True)
+                now = sql.execute(select(func.clock_timestamp())).scalar_one()
                 if process is None or process.status != "active" or process.lease_expires_at <= now:
                     raise RuntimeError("process ownership lost")
                 existing = sql.scalar(
@@ -117,9 +125,12 @@ class WorkerCoordinator:
 
     def claim(self, worker_id: UUID, session_id: UUID) -> bool:
         with self.factory.begin() as sql:
-            now = sql.scalar(select(func.clock_timestamp()))
+            worker = sql.get(WorkerRow, worker_id)
+            if worker is not None and worker.process_id is not None:
+                sql.get(WorkerProcessRow, worker.process_id, with_for_update=True)
+            worker = sql.get(WorkerRow, worker_id, with_for_update=True, populate_existing=True)
+            now = sql.execute(select(func.clock_timestamp())).scalar_one()
             expires = now + timedelta(seconds=LEASE_SECONDS)
-            worker = sql.get(WorkerRow, worker_id, with_for_update=True)
             if worker is None or worker.status != "active" or worker.lease_expires_at <= now:
                 return False
             if worker.process_id is not None:
@@ -154,6 +165,10 @@ class WorkerCoordinator:
             )
             if int(occupied or 0) >= worker.capacity:
                 return False
+            sql.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": str(session_id)},
+            )
             statement = insert(WorkerAssignmentRow).values(
                 session_id=session_id,
                 worker_id=worker_id,
@@ -175,11 +190,19 @@ class WorkerCoordinator:
 
     def heartbeat(self, worker_id: UUID, session_id: UUID, generation: int | None = None) -> bool:
         with self.factory.begin() as sql:
-            now = sql.scalar(select(func.clock_timestamp()))
+            now = sql.execute(select(func.clock_timestamp())).scalar_one()
             expires = now + timedelta(seconds=LEASE_SECONDS)
             worker = sql.get(WorkerRow, worker_id)
             if worker is None or worker.status != "active" or worker.lease_expires_at <= now:
                 return False
+            if worker.process_id is not None:
+                process = sql.get(WorkerProcessRow, worker.process_id, populate_existing=True)
+                if (
+                    process is None
+                    or process.status == "stopped"
+                    or process.lease_expires_at <= now
+                ):
+                    return False
             updated = sql.scalar(
                 update(WorkerAssignmentRow)
                 .where(
@@ -220,7 +243,7 @@ class WorkerCoordinator:
             worker = sql.get(WorkerRow, worker_id)
             if worker is not None and worker.process_id is None:
                 worker.status = "stopped"
-                worker.lease_expires_at = sql.scalar(select(func.clock_timestamp()))
+                worker.lease_expires_at = sql.execute(select(func.clock_timestamp())).scalar_one()
 
     def owns(self, worker_id: UUID, session_id: UUID, generation: int | None = None) -> bool:
         with self.factory() as sql:
@@ -229,5 +252,5 @@ class WorkerCoordinator:
                 row is not None
                 and row.worker_id == worker_id
                 and (generation is None or row.generation == generation)
-                and row.lease_expires_at > sql.scalar(select(func.clock_timestamp()))
+                and row.lease_expires_at > sql.execute(select(func.clock_timestamp())).scalar_one()
             )

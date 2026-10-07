@@ -34,6 +34,67 @@ class DelayedFirstFrameTransport(FakeMediaTransport):
 
 
 @pytest.mark.asyncio
+async def test_audio_transport_failure_fails_turn_and_next_turn_can_succeed():
+    class FailingOnceTransport(EventTransport):
+        fail = True
+
+        async def publish_audio_output(self, frame):
+            if self.fail:
+                self.fail = False
+                raise OSError("injected transport failure")
+            await super().publish_audio_output(frame)
+
+    transport = FailingOnceTransport()
+    bridge = make_bridge(
+        transport=transport,
+        runtime=make_voice_runtime(
+            tts_provider=FakeTTSProvider(chunks=["out"], chunk_audio={"out": bytes(640)}),
+            llm_chunks=["answer"],
+        ),
+    )
+    run = asyncio.create_task(bridge.run(bridge_transport_config()))
+    await asyncio.sleep(0)
+    try:
+        await bridge.handle_input(RuntimeInput.text_input("first"))
+        assert bridge.runtime.turns[-1].state == RuntimeTurnLifecycleState.FAILED
+        assert not transport.published_output_frames
+        assert any(event["type"] == "Error" for event in transport.client_events)
+        await bridge.handle_input(RuntimeInput.text_input("second"))
+        assert bridge.runtime.turns[-1].state == RuntimeTurnLifecycleState.COMPLETED
+        assert len(transport.published_output_frames) == 1
+    finally:
+        await bridge.shutdown()
+        await run
+
+
+@pytest.mark.asyncio
+async def test_burst_tts_stream_applies_backpressure_without_exhausting_tasks():
+    chunks = [f"chunk-{index}" for index in range(300)]
+    transport = DelayedFirstFrameTransport()
+    bridge = make_bridge(
+        transport=transport,
+        runtime=make_voice_runtime(
+            tts_provider=FakeTTSProvider(
+                chunks=chunks, chunk_audio={chunk: bytes(640) for chunk in chunks}
+            ),
+            llm_chunks=["A burst response"],
+        ),
+    )
+    task = asyncio.create_task(bridge.run(bridge_transport_config()))
+    await asyncio.sleep(0)
+    try:
+        await bridge.handle_input(RuntimeInput.text_input("hello"))
+        assert len(transport.published_output_frames) == 300
+        assert [frame.chunk_index for frame in transport.published_output_frames] == list(
+            range(300)
+        )
+        assert len(bridge._background_tasks) < 128
+    finally:
+        await bridge.shutdown()
+        await task
+
+
+@pytest.mark.asyncio
 async def test_bridge_publishes_voice_status_without_token_stream() -> None:
     transport = EventTransport()
     bridge = make_bridge(
@@ -210,7 +271,11 @@ async def test_livekit_tts_writes_are_serialized_even_when_a_frame_is_delayed() 
     await asyncio.sleep(0.05)
 
     assert [frame.chunk_index for frame in transport.published_output_frames] == [0, 1, 2]
-    assert [frame.data for frame in transport.published_output_frames] == [b"\x01", b"\x02", b"\x03"]
+    assert [frame.data for frame in transport.published_output_frames] == [
+        b"\x01",
+        b"\x02",
+        b"\x03",
+    ]
 
     await bridge.shutdown()
     await run_task
@@ -272,13 +337,16 @@ async def test_stale_tts_event_is_not_published_to_transport() -> None:
     assert cancelled_turn_id is not None
     await bridge.handle_input(RuntimeInput.cancel_turn())
 
-    assert bridge.runtime.admit_event(
-        tts_chunk_event(
-            bridge.runtime.context,
-            turn_id=cancelled_turn_id,
-            audio_ref="stale",
+    assert (
+        bridge.runtime.admit_event(
+            tts_chunk_event(
+                bridge.runtime.context,
+                turn_id=cancelled_turn_id,
+                audio_ref="stale",
+            )
         )
-    ) is False
+        is False
+    )
     await asyncio.sleep(0)
     assert transport.published_output_frames == []
 

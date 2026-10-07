@@ -39,7 +39,9 @@ class PostgresTurnBoundary:
     def completed_response(self) -> str | None:
         if self.request_key is None:
             return None
-        with self.factory() as sql:
+        expired = False
+        with self.factory.begin() as sql:
+            sql.get(SessionRow, self.session_id, with_for_update=True)
             row = sql.scalar(
                 select(TurnReceiptRow).where(
                     TurnReceiptRow.session_id == self.session_id,
@@ -55,7 +57,18 @@ class PostgresTurnBoundary:
                 )
             if row.status == "completed":
                 return row.response
-            raise ConflictError("turn_" + row.status, "This request has already been accepted")
+            status = row.status
+            if row.status in {"accepted", "running"} and row.lease_expires_at <= sql.execute(
+                select(func.clock_timestamp())
+            ).scalar_one():
+                row.status = status = "uncertain"
+                row.error_category = "execution_lease_expired"
+                expired = True
+        if expired:
+            raise ConflictError(
+                "turn_uncertain", "The previous execution requires review; it was not replayed"
+            )
+        raise ConflictError("turn_" + status, "This request has already been accepted")
 
     def begin(self, turn_id: UUID) -> None:
         conflict = False
@@ -65,7 +78,7 @@ class PostgresTurnBoundary:
             session = sql.get(SessionRow, self.session_id, with_for_update=True)
             if session is None or session.project_id != self.project_id:
                 raise NotFoundError("Session not found")
-            now = sql.scalar(select(func.clock_timestamp()))
+            now = sql.execute(select(func.clock_timestamp())).scalar_one()
             active = sql.scalar(
                 select(TurnReceiptRow)
                 .where(
@@ -116,11 +129,11 @@ class PostgresTurnBoundary:
                 raise ConflictError("turn_unavailable", "Turn cannot execute")
             row.input_hash = input_hash(text)
             row.status = "running"
-            row.updated_at = sql.scalar(select(func.clock_timestamp()))
+            row.updated_at = sql.execute(select(func.clock_timestamp())).scalar_one()
 
     def complete(self, sql: Session, assistant: Message) -> None:
         row = sql.get(TurnReceiptRow, assistant.turn_id, with_for_update=True)
-        now = sql.scalar(select(func.clock_timestamp()))
+        now = sql.execute(select(func.clock_timestamp())).scalar_one()
         if row is None or row.status != "running" or row.lease_expires_at <= now:
             raise ConflictError("turn_ownership_lost", "Turn no longer owns its execution")
         row.status = "completed"
@@ -140,4 +153,4 @@ class PostgresTurnBoundary:
                     else ("cancelled" if cancelled else "failed")
                 )
                 row.error_category = "interrupted_execution"
-                row.updated_at = sql.scalar(select(func.clock_timestamp()))
+                row.updated_at = sql.execute(select(func.clock_timestamp())).scalar_one()

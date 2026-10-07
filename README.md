@@ -12,7 +12,7 @@ This repository is **not** an insurance-agent app and **not** a single-vendor vo
 
 | Item | State |
 | --- | --- |
-| **Phase** | **Phase 3 complete — context / memory foundation** |
+| **Phase** | **M4 production reliability implementation; acceptance evidence in docs/m4-implementation-progress.md** |
 | **Application code** | Contracts, control-plane API, runtime worker, provider adapters, realtime transport, and dashboard. |
 | **Remote** | `https://github.com/saif2108/Xymphony-Voice.git` |
 
@@ -67,8 +67,8 @@ ASCII diagrams and failure behavior: [docs/architecture.md](docs/architecture.md
 | Realtime media | LiveKit |
 | Agent orchestration | Xymphony Agent Runtime; LangGraph only inside workflows later ([ADR-008](docs/decisions/ADR-008-langgraph-scope.md)) |
 | DB | PostgreSQL + pgvector ([ADR-003](docs/decisions/ADR-003-postgres-pgvector.md)) |
-| Cache / jobs | Redis; ARQ ([ADR-007](docs/decisions/ADR-007-async-jobs.md)) |
-| Objects | S3-compatible / MinIO |
+| Durable jobs | PostgreSQL ledger + dedicated consumer ([ADR-007](docs/decisions/ADR-007-async-jobs.md)) |
+| Document storage | Extracted text and immutable index generations in PostgreSQL |
 | Observability | OpenTelemetry |
 | Containers | Docker Compose (not Kubernetes initially) |
 | Tests | pytest, Playwright, realtime tests |
@@ -87,16 +87,28 @@ Monorepo: [ADR-005](docs/decisions/ADR-005-monorepo.md). Do not add empty direct
 
 ## Local development
 
-Python 3.12+. From the repo root:
+Python 3.12+, uv, Node.js and Docker. See [operations](docs/operations.md) for exact
+Windows commands, ports and required provider configuration. The existing local
+PostgreSQL/pgvector service uses host port 5433; API 8000; dashboard 3000.
 
-```
-py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e packages/contracts -e apps/api pytest ruff mypy httpx
-copy .env.example .env
+```powershell
+uv sync --frozen
 docker compose up -d postgres
-.\.venv\Scripts\python.exe -m alembic -c apps/api/alembic.ini upgrade head
-.\.venv\Scripts\python.exe -m uvicorn xymphony_api.main:app --app-dir apps/api/src --reload --port 8000
+uv run --no-sync python -m xymphony_api.migrate
+uv run --no-sync uvicorn xymphony_api.main:app --reload --port 8000
+# Separate terminals, repository root:
+uv run --no-sync python -m xymphony_runtime_worker.main --serve
+uv run --no-sync python -m xymphony_runtime_worker.background
+# Dashboard terminal:
+Set-Location apps/dashboard
+npm ci
+npm run dev -- --webpack
 ```
+
+Production: [architecture](docs/production-architecture.md),
+[deployment](docs/deployment.md), [worker reliability](docs/worker-reliability.md),
+[failure recovery](docs/failure-recovery.md), [backup/restore](docs/backup-restore.md).
+
 
 Health check: `GET http://localhost:8000/v1/health`
 
@@ -111,7 +123,7 @@ Example:
 POST /v1/projects/00000000-0000-4000-8000-000000000002/agents
 ```
 
-Tests (integration tests need Postgres on localhost:5432 and create a separate `xymphony_test` database):
+Tests (integration tests need isolated Docker PostgreSQL on localhost:5433 and create a separate `xymphony_test` database):
 
 ```
 .\.venv\Scripts\python.exe -m pytest tests

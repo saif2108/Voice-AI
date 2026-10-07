@@ -21,13 +21,13 @@ class Retriever(Protocol):
         *,
         query: str,
         limit: int = 5,
-    ) -> list[RetrievalResult]:
-        ...
+    ) -> list[RetrievalResult]: ...
 
 
 @dataclass(frozen=True)
 class RAGRuntimeConfig:
     enabled: bool = True
+    required: bool = False
     limit: int = 5
     timeout_seconds: float = 2.0
 

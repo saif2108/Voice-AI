@@ -3,9 +3,12 @@
 from collections.abc import Callable
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session as SqlSession
 from sqlalchemy.orm import sessionmaker
 
+from xymphony_api.mapping import message_to_contract
+from xymphony_api.models import ConversationMessageRow
 from xymphony_api.persistence.postgres import (
     PostgresConversationRepository,
     PostgresConversationSummaryRepository,
@@ -49,9 +52,16 @@ class ScopedConversationRepository:
         self, session_id: UUID, *, organization_id: UUID | None = None
     ) -> tuple[Message, ...]:
         with self.factory() as sql:
-            return PostgresConversationRepository(ConversationRepository(sql)).list_messages(
-                session_id, organization_id=organization_id
+            query = (
+                select(ConversationMessageRow)
+                .where(ConversationMessageRow.session_id == session_id)
+                .order_by(ConversationMessageRow.sequence.desc())
+                .limit(200)
             )
+            if organization_id is not None:
+                query = query.where(ConversationMessageRow.organization_id == organization_id)
+            rows = list(sql.scalars(query))
+            return tuple(message_to_contract(row) for row in reversed(rows))
 
     def next_sequence(self, session_id: UUID) -> int:
         with self.factory.begin() as sql:

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import cast
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from xymphony_contracts import (
     Agent,
@@ -50,6 +51,7 @@ class AgentVersionCreateRequest(BaseModel):
 
     instructions: str = Field(min_length=1, max_length=32_000)
     personality: str = Field(default="", max_length=8_000)
+    require_knowledge: bool = False
     locale: str = Field(default="en", min_length=2, max_length=16)
     llm: LLMBinding
     stt: STTBinding
@@ -74,6 +76,7 @@ class AgentVersionUpdateRequest(BaseModel):
 
     instructions: str | None = Field(default=None, min_length=1, max_length=32_000)
     personality: str | None = Field(default=None, max_length=8_000)
+    require_knowledge: bool | None = None
     locale: str | None = Field(default=None, min_length=2, max_length=16)
     llm: LLMBinding | None = None
     stt: STTBinding | None = None
@@ -96,6 +99,7 @@ class AgentVersionUpdateRequest(BaseModel):
 
 
 class AgentVersionListResponse(BaseModel):
+    next_offset: int | None = None
     items: list[AgentVersion]
     next_cursor: str | None = None
 
@@ -113,10 +117,12 @@ class SessionCreateRequest(BaseModel):
 
 class MessageListResponse(BaseModel):
     items: list[Message]
+    next_offset: int | None = None
 
 
 class SessionListResponse(BaseModel):
     items: list[Session]
+    next_offset: int | None = None
 
 
 class HealthResponse(BaseModel):
@@ -195,6 +201,14 @@ class ToolCreateRequest(BaseModel):
     config: dict[str, object] = Field(default_factory=dict)
     enabled: bool = True
 
+    @field_validator("config")
+    @classmethod
+    def reject_credentials(cls, value: dict[str, object]) -> dict[str, object]:
+        from xymphony_contracts.providers import _reject_secret_params
+
+        _reject_secret_params(cast(dict[str, JsonValue], value))
+        return value
+
 
 class ToolUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -205,6 +219,15 @@ class ToolUpdateRequest(BaseModel):
     parameters: dict[str, object] | None = None
     config: dict[str, object] | None = None
     enabled: bool | None = None
+
+    @field_validator("config")
+    @classmethod
+    def reject_credentials(cls, value: dict[str, object] | None) -> dict[str, object] | None:
+        from xymphony_contracts.providers import _reject_secret_params
+
+        if value is not None:
+            _reject_secret_params(cast(dict[str, JsonValue], value))
+        return value
 
 
 class ToolListResponse(BaseModel):
@@ -239,10 +262,14 @@ class KnowledgeBaseDocumentResponse(BaseModel):
     created_at: datetime
     indexed: bool = False
     chunk_count: int = 0
+    indexing_status: str = "queued"
+    job_id: UUID | None = None
+    active_generation_id: UUID | None = None
 
 
 class KnowledgeBaseDocumentListResponse(BaseModel):
     items: list[KnowledgeBaseDocumentResponse]
+    next_offset: int | None = None
 
 
 class KnowledgeBaseResponse(BaseModel):
@@ -255,6 +282,7 @@ class KnowledgeBaseResponse(BaseModel):
 
 class KnowledgeBaseListResponse(BaseModel):
     items: list[KnowledgeBaseResponse]
+    next_offset: int | None = None
 
 
 class AgentVersionKnowledgeBaseAttachRequest(BaseModel):

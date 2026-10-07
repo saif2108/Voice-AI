@@ -2,7 +2,7 @@
 
 Starting baseline: `fd5a78345f2a6f1b207356f19a548b940f42b5c5`, clean `main`.
 
-## Configuration and worker foundation (in progress)
+## Configuration and worker foundation
 
 - Typed environment selection; production requires explicit database configuration,
   HTTPS CORS origins, a JWT signing secret of at least 32 characters and credentials
@@ -70,7 +70,71 @@ Validation: 308 runtime/control-plane regression tests passed; seven focused tur
 receipt/workflow tests passed after fixing the discovered defects; six concurrent
 publication/receipt/fencing tests passed. These are overlapping runs, not additive counts.
 
-Remaining implementation: full worker failure/kill/drain acceptance,
-PostgreSQL indexing/evaluation jobs, shared admission budgets,
-RAG generations/performance, observability/retention/deployment/recovery, and full
-failure/concurrency/load acceptance. This checkpoint does not claim M4 completion.
+## Durable jobs, resources and retrieval
+
+Migrations 0016–0021 add PostgreSQL job leases/checkpoints, indexing generations,
+provider admission, required-knowledge configuration, authentication admission and
+operation worker context. Upload/reindex enqueue durable work. Independently
+supervised consumers atomically publish a fenced completed generation; failed
+reindex preserves existing usable knowledge. Evaluation checkpoints use turn
+receipts and never automatically replay uncertain provider/tool execution.
+
+Shared provider admission uses credential fingerprints, finite leases, deadlines,
+rate-limit cooldown and explicit release. HTTP bodies/uploads, project knowledge,
+queued jobs, workflow graphs, tool results, runtime queues and conversation context
+are bounded. Production publishing rejects disabled providers. Explicit published
+LLM/STT models now take precedence over old environment model overrides.
+
+Embedding initialization is single-flight; CPU work and retrieval have separate
+bounded admission. Provider awaits do not retain bootstrap/history SQL transactions.
+Required knowledge fails closed before an ungrounded answer; optional knowledge
+reports honest degradation. Management lists expose bounded pages with stable
+tie-break ordering. Retention is bounded and preserves pinned/active state;
+evaluation/deployment-history deletion remains opt-in.
+
+## Operations and evidence (2026-10-07)
+
+- Structured logs and protected low-cardinality metrics; bounded asynchronous
+  telemetry exporter with drop accounting and shutdown bounds.
+- Locked, digest-pinned non-root Python and standalone Next images; independent
+  API/voice/background supervision, health checks, resource and shutdown limits.
+- One-shot serialized migration runner supports non-editable packaged installs.
+- Backup/isolated restore scripts and a seeded restore regression verify published
+  versions, sessions, conversations, knowledge vectors, workflows and evaluations.
+- Latest completed broad run: **851 passed, 7 skipped**, no failures. Subsequent
+  focused publication/model/drain run: 19 passed; pagination: 2 passed; repeated
+  SQL/audio integration: 1 passed. Counts overlap and must not be added together.
+- Linux strict mypy: 140 source files passed. Windows mypy remains blocked by
+  Application Control; no policy bypass. Dashboard lint: zero errors, one existing
+  voice-page effect warning; TypeScript passed. Docker Webpack build passed.
+- Packaging smoke: fresh disposable database at head/vector, API readiness,
+  dashboard standalone, non-root users, both worker registration probes and idle
+  SIGTERM cleanup passed. Workers exited 0; Uvicorn/Next exited expected SIGTERM
+  code 143. The test never contacted providers or modified development data.
+- Local deterministic load harness measured HTTP concurrency, ledger capacity,
+  queue limits, consumers/evaluations, CPU/RSS/pool and actual 5,000-vector query
+  plans. This is not a production or real-provider concurrency guarantee.
+
+## Actual product verification and remaining gates
+
+Browser registration, Groq model discovery, agent configuration, knowledge text
+ingestion, tool creation/association, publication, session creation, real normal/RAG/
+calculator responses and persisted follow-up history were verified. Model used:
+**Groq openai/gpt-oss-20b**. Retrieved document facts were ORCHID-FJORD-M4-739 and
+03:17 UTC; SQL operation metadata confirmed retrieval and calculate execution.
+
+Live audio testing exposed and fixed admission hiding the TTS audio resolver,
+unbounded burst scheduling, oversized PCM frames and duplicate final audio. Eight
+real provider turns previously reached persisted responses and remote audio, but
+the complete latest test has not passed: an intervening uncertain turn remains
+unexplained, and the next attempt failed generating input speech because ElevenLabs
+returned quota_exceeded with zero remaining credits. Further paid attempts stopped.
+Quota errors are now actionable/non-retryable; deterministic burst/PCM/SQL tests
+passed. **Current voice acceptance is partial, not a completed microphone loop.**
+
+Remaining: final current-source container/regression/build/diff checks, additional
+browser management/security checks, latest-source development worker restart and
+final commits/push. Real repeated voice acceptance requires replenished provider
+quota, then diagnosis of any recurrence of the uncertain turn. TLS routing,
+encrypted off-host scheduled backups and representative staging/provider load
+remain deployment gates; local tests do not prove them provisioned.

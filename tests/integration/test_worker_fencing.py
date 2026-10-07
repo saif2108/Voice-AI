@@ -99,3 +99,28 @@ def test_process_capacity_and_drain(
     coordinator.release(worker, UUID(first["id"]), 1)
     assert coordinator.heartbeat_process(process_id, draining=True)
     assert not coordinator.claim(worker, UUID(second["id"]))
+
+
+def test_expired_process_fails_assignment_guard_and_heartbeat(client, project_id, test_engine):
+    from xymphony_api.models import WorkerProcessRow
+
+    data = session(client, project_id)
+    factory = sessionmaker(bind=test_engine, expire_on_commit=False)
+    coordinator = WorkerCoordinator(factory)
+    process = coordinator.register_process(identity="expired", capacity=1)
+    worker = coordinator.register(
+        organization_id=UUID(data["organization_id"]),
+        project_id=UUID(project_id),
+        identity="owned",
+        process_id=process,
+    )
+    session_id = UUID(data["id"])
+    assert coordinator.claim(worker, session_id)
+    with factory.begin() as sql:
+        sql.get(WorkerProcessRow, process).lease_expires_at = datetime.now(UTC) - timedelta(
+            seconds=1
+        )
+    assert not coordinator.heartbeat(worker, session_id, 1)
+    with factory.begin() as sql:
+        with pytest.raises(RuntimeError, match="process ownership lost"):
+            coordinator.assert_owner(sql, worker, session_id, 1)

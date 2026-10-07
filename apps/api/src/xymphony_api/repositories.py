@@ -115,7 +115,13 @@ class AgentVersionRepository:
         return self._session.scalar(stmt)
 
     def list_for_agent(
-        self, *, agent_id: UUID, organization_id: UUID, project_id: UUID, limit: int
+        self,
+        *,
+        agent_id: UUID,
+        organization_id: UUID,
+        project_id: UUID,
+        limit: int,
+        offset: int = 0,
     ) -> list[AgentVersionRow]:
         stmt = (
             select(AgentVersionRow)
@@ -126,6 +132,7 @@ class AgentVersionRepository:
             )
             .order_by(AgentVersionRow.version_n.desc())
             .limit(limit)
+            .offset(offset)
         )
         return list(self._session.scalars(stmt).all())
 
@@ -193,6 +200,7 @@ class SessionRepository:
         project_id: UUID,
         organization_id: UUID,
         limit: int = 50,
+        offset: int = 0,
     ) -> list[SessionRow]:
         stmt = (
             select(SessionRow)
@@ -202,6 +210,7 @@ class SessionRepository:
             )
             .order_by(SessionRow.updated_at.desc(), SessionRow.id.desc())
             .limit(limit)
+            .offset(offset)
         )
         return list(self._session.scalars(stmt).all())
 
@@ -229,15 +238,25 @@ class ConversationRepository:
         session_id: UUID,
         *,
         organization_id: UUID | None = None,
+        limit: int = 200,
+        offset: int = 0,
+        recent: bool = True,
     ) -> list[ConversationMessageRow]:
         stmt = (
             select(ConversationMessageRow)
             .where(ConversationMessageRow.session_id == session_id)
-            .order_by(ConversationMessageRow.sequence.asc())
+            .order_by(
+                ConversationMessageRow.sequence.desc()
+                if recent
+                else ConversationMessageRow.sequence.asc()
+            )
+            .limit(limit)
+            .offset(offset)
         )
         if organization_id is not None:
             stmt = stmt.where(ConversationMessageRow.organization_id == organization_id)
-        return list(self._session.scalars(stmt).all())
+        rows = list(self._session.scalars(stmt).all())
+        return list(reversed(rows)) if recent else rows
 
     def next_sequence(self, session_id: UUID) -> int:
         self._session.execute(
@@ -422,6 +441,8 @@ class KnowledgeBaseRepository:
         *,
         project_id: UUID,
         organization_id: UUID,
+        limit: int = 50,
+        offset: int = 0,
     ) -> list[KnowledgeBaseRow]:
         stmt = (
             select(KnowledgeBaseRow)
@@ -429,7 +450,9 @@ class KnowledgeBaseRepository:
                 KnowledgeBaseRow.project_id == project_id,
                 KnowledgeBaseRow.organization_id == organization_id,
             )
-            .order_by(KnowledgeBaseRow.created_at.desc())
+            .order_by(KnowledgeBaseRow.created_at.desc(), KnowledgeBaseRow.id.desc())
+            .limit(limit)
+            .offset(offset)
         )
         return list(self._session.scalars(stmt).all())
 
@@ -535,6 +558,8 @@ class DocumentChunkRepository:
         query_embedding: list[float],
         limit: int = 5,
     ) -> list[tuple[DocumentChunkRow, float]]:
+        from xymphony_api.job_models import VersionIndexGenerationRow
+
         semantic_distance = DocumentChunkRow.embedding.cosine_distance(query_embedding)
         lexical_query = func.websearch_to_tsquery("english", query)
 
@@ -572,6 +597,15 @@ class DocumentChunkRepository:
                 KnowledgeBaseRow.project_id == AgentVersionRow.project_id,
                 KnowledgeBaseRow.organization_id == AgentVersionRow.organization_id,
                 DocumentChunkRow.embedding.is_not(None),
+                (
+                    (AgentVersionRow.status == "draft")
+                    & (DocumentChunkRow.generation_id == DocumentRow.active_generation_id)
+                )
+                | DocumentChunkRow.generation_id.in_(
+                    select(VersionIndexGenerationRow.generation_id).where(
+                        VersionIndexGenerationRow.agent_version_id == agent_version_id
+                    )
+                ),
                 # BGE-small similarities below 0.5 are weak matches. Retain
                 # lexical matches for exact identifiers and rare terms.
                 (semantic_score >= 0.5) | (lexical_score > 0),

@@ -24,6 +24,9 @@ class RuntimeContext:
     workflow_node_id: str | None = None
     provider_call_id: str | None = None
     tool_call_id: str | None = None
+    process_id: UUID | None = None
+    worker_id: UUID | None = None
+    assignment_generation: int | None = None
     channel: Channel = Channel.PLAYGROUND
     session_status: SessionStatus = SessionStatus.ACTIVE
     _shutdown: asyncio.Event = field(default_factory=asyncio.Event)
@@ -47,6 +50,8 @@ class RuntimeContext:
         return self._shutdown.is_set()
 
     def cancel_turn(self, turn_id: UUID) -> None:
+        if len(self._cancelled_turn_ids) >= 1024:
+            self._cancelled_turn_ids.pop()
         self._cancelled_turn_ids.add(turn_id)
 
     @property

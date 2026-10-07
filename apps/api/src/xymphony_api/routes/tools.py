@@ -13,7 +13,11 @@ from xymphony_api.schemas import (
 from xymphony_api.services import ToolService
 from xymphony_contracts import ToolDefinition
 
-router = APIRouter(prefix="/v1/projects/{project_id}", tags=["tools"], dependencies=[Depends(require_project_access)])
+router = APIRouter(
+    prefix="/v1/projects/{project_id}",
+    tags=["tools"],
+    dependencies=[Depends(require_project_access)],
+)
 
 
 @router.post("/tools", response_model=ToolDefinition, status_code=status.HTTP_201_CREATED)

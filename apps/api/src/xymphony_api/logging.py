@@ -15,7 +15,29 @@ class JsonFormatter(logging.Formatter):
             "msg": record.getMessage(),
             "logger": record.name,
         }
-        for key in ("request_id", "code", "status", "agent_id", "project_id"):
+        for key in (
+            "request_id",
+            "trace_id",
+            "code",
+            "status",
+            "agent_id",
+            "project_id",
+            "session_id",
+            "turn_id",
+            "job_id",
+            "worker_id",
+            "process_id",
+            "generation",
+            "agent_version_id",
+            "provider_call_id",
+            "tool_call_id",
+            "workflow_run_id",
+            "organization_id",
+            "deployment_id",
+            "provider",
+            "stage",
+            "error_category",
+        ):
             if hasattr(record, key):
                 payload[key] = getattr(record, key)
         if record.exc_info:
@@ -30,6 +52,8 @@ def configure_logging(level: str = "INFO") -> None:
     root.handlers.clear()
     root.addHandler(handler)
     root.setLevel(level.upper())
+    for name in ("httpx", "httpcore", "openai", "assemblyai", "elevenlabs"):
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 def get_logger(name: str) -> logging.Logger:

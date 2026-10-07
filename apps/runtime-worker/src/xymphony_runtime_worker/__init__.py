@@ -1,5 +1,10 @@
-"""Xymphony runtime worker CLI."""
+"""Xymphony runtime worker CLI without eager service imports."""
 
-from xymphony_runtime_worker.main import main
+
+def main() -> None:
+    from xymphony_runtime_worker.main import main as run
+
+    run()
+
 
 __all__ = ["main"]

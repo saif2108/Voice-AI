@@ -9,7 +9,7 @@ from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session as SqlSession
 
 from xymphony_api.deployments import DeploymentService
@@ -60,6 +60,7 @@ class DeterministicGrader:
             matched = actual == expected.get("text")
             return Grade(float(matched), matched, {"match": matched})
         if self.kind == "normalized":
+
             def normalize(value: object) -> str:
                 return " ".join(str(value).casefold().split())
 
@@ -256,7 +257,9 @@ class EvaluationService:
         self.sql.flush()
         return row
 
-    def cases(self, project_id: UUID, dataset_id: UUID) -> list[EvaluationCaseRow]:
+    def cases(
+        self, project_id: UUID, dataset_id: UUID, *, limit: int = 21, offset: int = 0
+    ) -> list[EvaluationCaseRow]:
         self.dataset(project_id, dataset_id)
         return list(
             self.sql.scalars(
@@ -266,10 +269,14 @@ class EvaluationService:
                     EvaluationCaseRow.project_id == project_id,
                 )
                 .order_by(EvaluationCaseRow.created_at, EvaluationCaseRow.id)
+                .offset(offset)
+                .limit(limit)
             ).all()
         )
 
-    def results(self, project_id: UUID, run_id: UUID) -> list[EvaluationResultRow]:
+    def results(
+        self, project_id: UUID, run_id: UUID, *, limit: int = 100, offset: int = 0
+    ) -> list[EvaluationResultRow]:
         self.run(project_id, run_id)
         return list(
             self.sql.scalars(
@@ -279,10 +286,14 @@ class EvaluationService:
                     EvaluationResultRow.project_id == project_id,
                 )
                 .order_by(EvaluationResultRow.created_at, EvaluationResultRow.id)
+                .offset(offset)
+                .limit(limit)
             ).all()
         )
 
-    def runs(self, project_id: UUID, dataset_id: UUID) -> list[EvaluationRunRow]:
+    def runs(
+        self, project_id: UUID, dataset_id: UUID, *, limit: int = 100, offset: int = 0
+    ) -> list[EvaluationRunRow]:
         self.dataset(project_id, dataset_id)
         return list(
             self.sql.scalars(
@@ -291,8 +302,9 @@ class EvaluationService:
                     EvaluationRunRow.dataset_id == dataset_id,
                     EvaluationRunRow.project_id == project_id,
                 )
-                .order_by(EvaluationRunRow.started_at.desc())
-                .limit(100)
+                .order_by(EvaluationRunRow.started_at.desc(), EvaluationRunRow.id)
+                .offset(offset)
+                .limit(limit)
             ).all()
         )
 
@@ -382,6 +394,56 @@ class EvaluationService:
                 if isinstance(value, list):
                     exchanges.extend(item for item in value if isinstance(item, dict))
         return exchanges
+
+    def enqueue(self, project_id: UUID, dataset_id: UUID, body: RunCreate) -> EvaluationRunRow:
+        from xymphony_api.config import get_settings
+        from xymphony_api.job_models import JobRow
+        from xymphony_api.models import ProjectRow
+
+        self.sql.execute(select(ProjectRow.id).where(ProjectRow.id == project_id).with_for_update())
+        active = self.sql.scalar(
+            select(func.count())
+            .select_from(EvaluationRunRow)
+            .where(
+                EvaluationRunRow.project_id == project_id,
+                EvaluationRunRow.status.in_(["queued", "running"]),
+            )
+        )
+        if int(active or 0) >= min(2, get_settings().project_job_limit):
+            raise ConflictError(
+                "evaluation_capacity_exceeded", "Project evaluation capacity reached"
+            )
+        dataset = self.dataset(project_id, dataset_id)
+        cases = self.cases(project_id, dataset_id)
+        if not cases or len(cases) > 20:
+            raise ConflictError("invalid_dataset_size", "Run between one and 20 cases")
+        version, deployment_id = self._pinned_version(project_id, body)
+        self._assert_safe_tools(version, body.workflow_version_id)
+        run = EvaluationRunRow(
+            dataset_id=dataset.id,
+            organization_id=dataset.organization_id,
+            project_id=project_id,
+            agent_id=version.agent_id,
+            agent_version_id=version.id,
+            deployment_id=deployment_id,
+            workflow_version_id=body.workflow_version_id,
+            status="queued",
+            passed=0,
+            failed=0,
+            errors=0,
+        )
+        self.sql.add(run)
+        self.sql.flush()
+        self.sql.add(
+            JobRow(
+                organization_id=dataset.organization_id,
+                project_id=project_id,
+                kind="evaluation",
+                payload={"run_id": str(run.id), "case_ids": [str(case.id) for case in cases]},
+            )
+        )
+        self.sql.flush()
+        return run
 
     async def execute(
         self, project_id: UUID, dataset_id: UUID, body: RunCreate

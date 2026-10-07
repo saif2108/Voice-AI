@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from tests.integration.conftest import BINDING
+from tests.integration.job_helpers import drain_jobs
 from xymphony_api.models import AgentVersionKnowledgeBaseRow, DocumentChunkRow
 from xymphony_api.repositories import DocumentChunkRepository
 from xymphony_providers.fake_llm import FakeLLMProvider
@@ -58,15 +59,15 @@ def test_create_and_list_documents(
         f"/v1/knowledge-bases/{knowledge_base_id}/documents",
         json={
             "name": "Test Document",
-            "content": (
-                "Xymphony Voice is a platform for building intelligent realtime voice agents."
-            ),
+            "content": "Xymphony Voice is a platform for building "
+                "intelligent realtime voice agents.",
         },
     )
 
     assert response.status_code == 201
 
     document = response.json()
+    drain_jobs()
     assert document["name"] == "Test Document"
     assert "id" in document
     assert "created_at" in document
@@ -96,6 +97,7 @@ def test_create_and_list_documents(
     items = response.json()["items"]
 
     assert any(item["id"] == document["id"] for item in items)
+
 
 def test_hybrid_retrieval_returns_relevant_chunk(
     client: TestClient,
@@ -131,18 +133,15 @@ def test_hybrid_retrieval_returns_relevant_chunk(
         f"/v1/knowledge-bases/{knowledge_base_id}/documents",
         json={
             "name": "Product Information",
-            "content": (
-                "Xymphony Voice provides realtime AI voice agents. "
-                "Agents can use knowledge bases to answer questions."
-            ),
+            "content": "Xymphony Voice provides realtime AI voice agents. "
+            "Agents can use knowledge bases to answer questions.",
         },
     )
     assert document.status_code == 201
+    drain_jobs()
 
     embedding_provider = LocalEmbeddingProvider()
-    query_embedding = embedding_provider.embed(
-        "How do I build a realtime voice agent?"
-    )
+    query_embedding = embedding_provider.embed("How do I build a realtime voice agent?")
 
     repository = DocumentChunkRepository(db_session)
     results = repository.search_hybrid(
@@ -170,8 +169,7 @@ def test_voice_worker_loads_published_knowledge_and_tools(
     assert version.status_code == 201
     version_id = version.json()["id"]
     attached_kb = client.post(
-        f"/v1/projects/{project_id}/agents/{agent_id}/versions/{version_id}"
-        "/knowledge-bases",
+        f"/v1/projects/{project_id}/agents/{agent_id}/versions/{version_id}/knowledge-bases",
         json={"knowledge_base_id": knowledge_base["id"]},
     )
     assert attached_kb.status_code == 201

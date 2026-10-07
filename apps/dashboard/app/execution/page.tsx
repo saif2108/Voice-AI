@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import DashboardShell from "../components/dashboard-shell";
-import { projectRequest } from "../lib/api";
+import { projectPagedRequest } from "../lib/api";
 
 type Operation = {
   id: string; trace_id: string; span_id: string; parent_span_id: string | null;
@@ -29,7 +29,7 @@ export default function ExecutionPage() {
     try {
       const query = new URLSearchParams();
       for (const [key, value] of Object.entries(filters)) if (value) query.set(key, value);
-      const response = await projectRequest<{ items: Operation[] }>(`/execution/operations?${query}`);
+      const response = await projectPagedRequest<Operation>(`/execution/operations?${query}`);
       setOperations(response.items);
       setSelectedId(response.items[0]?.id ?? "");
     } catch (caught) { setError(caught instanceof Error ? caught.message : "Unable to load execution operations"); }

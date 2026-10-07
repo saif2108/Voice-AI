@@ -1,5 +1,7 @@
 """Provider *selection* contracts. Adapters live elsewhere; keys are opaque slugs."""
 
+from json import dumps
+
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 _SECRET_PARAM_NAMES = frozenset(
@@ -12,6 +14,13 @@ _SECRET_PARAM_NAMES = frozenset(
         "access_token",
         "authorization",
         "private_key",
+        "client_secret",
+        "jwt_secret",
+        "auth_jwt_secret",
+        "refresh_token",
+        "clientsecret",
+        "jwtsecret",
+        "accesstoken",
     }
 )
 
@@ -23,16 +32,21 @@ class FrozenModel(BaseModel):
 
 
 def _reject_secret_params(params: dict[str, JsonValue]) -> dict[str, JsonValue]:
-    def check(value: JsonValue) -> None:
+    if len(dumps(params, ensure_ascii=False).encode()) > 65536:
+        raise ValueError("provider params exceed 64 KiB")
+
+    def check(value: JsonValue, depth: int = 0) -> None:
+        if depth > 16:
+            raise ValueError("provider params exceed maximum nesting depth")
         if isinstance(value, dict):
             for key, child in value.items():
                 normalized = key.lower().replace("-", "_")
                 if normalized in _SECRET_PARAM_NAMES:
                     raise ValueError("provider params must not contain credentials")
-                check(child)
+                check(child, depth + 1)
         elif isinstance(value, list):
             for child in value:
-                check(child)
+                check(child, depth + 1)
 
     check(params)
     return params

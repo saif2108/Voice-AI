@@ -3,7 +3,7 @@
 import { useParams, useRouter } from "next/navigation";
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, Loader2, MessageSquare, Mic, Send, Sparkles } from "lucide-react";
-import { API_BASE_URL, getProjectId, responseError } from "../../../lib/api";
+import { API_BASE_URL, getProjectId, pagedItems, responseError } from "../../../lib/api";
 import VoiceSession from "../../../components/voice-session";
 
 type AgentVersion = { id: string; version_n: number; status: string };
@@ -59,9 +59,7 @@ export default function PlaygroundPage() {
 
   const loadHistory = useCallback(async (id: string) => {
     const request = ++historyRequest.current;
-    const response = await fetch(`${API_BASE_URL}${projectPath}/sessions/${id}/messages`);
-    if (!response.ok) throw await responseError(response);
-    const data: { items: StoredMessage[] } = await response.json();
+    const data = { items: await pagedItems<StoredMessage>(`${API_BASE_URL}${projectPath}/sessions/${id}/messages`) };
     if (request !== historyRequest.current) return;
     setMessages(data.items.map((message) => ({
       id: message.id,
@@ -79,27 +77,20 @@ export default function PlaygroundPage() {
     setLoading(true);
     setError("");
     try {
-      const [versionResponse, sessionResponse] = await Promise.all([
-        fetch(`${API_BASE_URL}${projectPath}/agents/${agentId}/versions`),
-        fetch(`${API_BASE_URL}${projectPath}/sessions`),
+      const [versionData, sessionData] = await Promise.all([
+        pagedItems<AgentVersion>(`${API_BASE_URL}${projectPath}/agents/${agentId}/versions`).then((items) => ({ items })),
+        pagedItems<SessionInfo>(`${API_BASE_URL}${projectPath}/sessions`).then((items) => ({ items })),
       ]);
-      if (!versionResponse.ok) throw await responseError(versionResponse);
-      if (!sessionResponse.ok) throw await responseError(sessionResponse);
-      const versionData: { items: AgentVersion[] } = await versionResponse.json();
-      const sessionData: { items: SessionInfo[] } = await sessionResponse.json();
       const published = versionData.items.filter((version) => version.status === "published");
       const agentSessions = sessionData.items.filter((item) => item.agent_id === agentId);
       setVersions(published);
       try {
-        const workflowResponse = await fetch(`${API_BASE_URL}${projectPath}/workflows`);
-        if (!workflowResponse.ok) throw await responseError(workflowResponse);
-        const workflows: { items: { id: string; name: string }[] } = await workflowResponse.json();
-        const options = await Promise.all(workflows.items.map(async (workflow) => {
-          const versionResponse = await fetch(`${API_BASE_URL}${projectPath}/workflows/${workflow.id}/versions`);
-          if (!versionResponse.ok) throw await responseError(versionResponse);
-          const versions: { items: { id: string; version_n: number; status: string }[] } = await versionResponse.json();
-          return versions.items.filter((version) => version.status === "published").map((version) => ({ id: version.id, label: `${workflow.name} · version ${version.version_n}` }));
-        }));
+        const workflows = { items: await pagedItems<{ id: string; name: string }>(`${API_BASE_URL}${projectPath}/workflows`) };
+        const options: WorkflowOption[][] = [];
+        for (const workflow of workflows.items) {
+          const versions = { items: await pagedItems<{ id: string; version_n: number; status: string }>(`${API_BASE_URL}${projectPath}/workflows/${workflow.id}/versions`) };
+          options.push(versions.items.filter((version) => version.status === "published").map((version) => ({ id: version.id, label: `${workflow.name} · version ${version.version_n}` })));
+        }
         setWorkflowOptions(options.flat());
         setWorkflowError("");
       } catch (caught) {
@@ -272,6 +263,11 @@ export default function PlaygroundPage() {
       const result: { role: "assistant"; content: string } = await response.json();
       if (!result.content.trim()) throw new Error("The agent returned an empty response.");
       setMessages((previous) => [...previous, { id: crypto.randomUUID(), role: "assistant", content: result.content }]);
+      try {
+        await refreshSession();
+      } catch {
+        setError("The answer was saved, but session status could not be refreshed. Reload to update it.");
+      }
     } catch (caught) {
       setMessages((previous) => previous.filter((message) => message.id !== localId));
       setInput(content);

@@ -1,86 +1,31 @@
 # Observability
 
-**Status:** Phase 0. Standard: **OpenTelemetry** traces + metrics + logs.  
-**P1:** structured JSON logs + spans for session/turn/stt/llm/tts/interrupt even if collector is local stdout.
+API, voice and background workers use structured JSON logs with bounded safe fields.
+Request/trace/project/session/turn/version/deployment/process/worker/generation and
+provider call identifiers correlate failures. Exceptions expose category/type rather
+than raw provider bodies, prompts, tokens or SQL parameters.
 
----
+Operation summaries flow through a bounded process queue (default 512), independent
+short SQL transactions and controlled dropping. Export failure never fails a turn.
+Shutdown discards queued observations and gives the in-flight write a bounded join;
+SQL timeouts bound that write. Persisted operations are eventually visible, so a
+missing immediate trace is not evidence of a missing execution. Tests can flush the
+exporter explicitly. OTel spans remain available through the runtime integration;
+no external collector is required/provisioned.
 
-## 1. Why more than logs
+`/v1/metrics` is disabled unless METRICS_TOKEN is configured and requires its Bearer
+token. It exposes fixed-label HTTP/operation sum/count latency, failures, admission
+rejections, process capacity/draining, active voice, assignment generations/recovery,
+job depth/age/duration, provider slots, checked-out connections and telemetry
+export/drop/failure counters. IDs and user inputs are never metric labels.
 
-Realtime AI fails as **latency, cancellation, and partial streams**. Logs without `turn_id` are not operable.
+Process counters require scraping each instance. Database gauges describe the shared
+ledger and must not be summed across replicas. Assignment generation sums and job
+records are retained gauges, not permanent lifetime counters after retention. Summary
+latency is mean-capable, not a percentile histogram. Benchmark results are documented
+separately; no production capacity or cost estimate is fabricated.
 
----
-
-## 2. Telemetry hierarchy
-
-```
-Organization → Project → Agent → AgentVersion → Deployment → Session → Turn → Event
-```
-
-Resource attributes on every span/metric: `org.id`, `project.id`, `agent.id`, `agent.version_id`, `deployment.id?`, `session.id`.
-
----
-
-## 3. Trace shape
-
-```
-Session
-├── transport.join
-├── snapshot.load
-├── STT (session-long or per-utterance)
-├── Turn
-│   ├── retrieve? 
-│   ├── LLM
-│   ├── Tool* 
-│   ├── LLM
-│   └── TTS
-├── Interrupt (link to cancelled turn)
-└── Session.end
-```
-
-Span events: barge-in, provider retry.
-
----
-
-## 4. Metrics (names stable)
-
-| Metric | Type | P1 |
-| --- | --- | --- |
-| `xymphony.sessions.active` | gauge | Yes |
-| `xymphony.turn.e2e_ms` | histogram | Yes |
-| `xymphony.llm.ttft_ms` | histogram | Yes |
-| `xymphony.tts.ttfb_ms` | histogram | Yes |
-| `xymphony.stt.final_ms` | histogram | Yes |
-| `xymphony.interrupt.count` | counter | Yes |
-| `xymphony.provider.errors` | counter | Yes |
-| `xymphony.llm.tokens` | counter | Yes |
-| `xymphony.cost.estimated_usd` | counter | NEAR |
-| `xymphony.tool.latency_ms` | histogram | NEAR |
-| `xymphony.retrieval.latency_ms` | histogram | NEAR |
-
----
-
-## 5. Analytics product (NEAR/LATER)
-
-Dashboard rollups: sessions, active, task success (**LATER** eval), containment, escalation, latency, cost, tokens, tool success, retrieval quality, error rate, interruption rate, provider health.
-
-These read **metrics store / warehouse**, not OLTP scans of `events` at page load. P1: raw session list is enough.
-
----
-
-## 6. Logs
-
-JSON: `timestamp, level, msg, session_id, turn_id, correlation_id`.  
-Forbidden: secrets, raw PCM, full card numbers (no vertical-specific scanners P1).
-
----
-
-## 7. Failure of telemetry
-
-OTel export fail → drop spans, **never** block TTS. Local logs still write.
-
----
-
-## 8. Live Agent Brain
-
-Subscribes to persisted/safe events. Same hierarchy. Not a second telemetry system.
+Use the project-scoped `/execution/operations` endpoint to inspect actual worker ID,
+process ID and assignment epoch on a failed session. Filter by trace/session/turn,
+provider call or workflow context and use bounded limits. Retention defaults to 30
+days; see [operations](operations.md) for alerting and cleanup responsibilities.

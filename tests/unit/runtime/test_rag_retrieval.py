@@ -260,3 +260,28 @@ def test_context_assembler_soft_fails_oversized_knowledge() -> None:
     # The oversized knowledge was dropped to satisfy budget, allowing request to be assembled
     assert "[Retrieved context]" not in request.system
     assert request.messages[0].content == "User question"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["timeout", "failure", "empty"])
+async def test_required_knowledge_never_silently_answers(mode):
+    retriever = FakeRetriever(
+        fail=mode == "failure", delay_seconds=0.03 if mode == "timeout" else 0
+    )
+    llm = FakeLLMProvider(chunks=["Ungrounded answer"])
+    runtime = AgentRuntime(
+        make_context(),
+        llm_provider=llm,
+        llm_config=make_llm_config(),
+        retriever=retriever,
+        rag_config=RAGRuntimeConfig(required=True, timeout_seconds=0.01),
+    )
+    await runtime.start()
+    await runtime.handle_input(RuntimeInput.text_input("What is the private identifier?"))
+    assert not llm.requests
+    assert runtime.turns[-1].state == RuntimeTurnLifecycleState.FAILED
+    assert runtime.turns[-1].error_code == "knowledge_unavailable"
+    assert any(
+        event.type == EventType.ERROR and event.payload.code == "knowledge_unavailable"
+        for event in runtime.admitted_events
+    )

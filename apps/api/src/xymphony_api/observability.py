@@ -14,7 +14,14 @@ class PostgresOperationRecorder:
         self._session_factory = session_factory
 
     def record(self, summary: OperationSummary) -> None:
-        # The runtime's observe() boundary contains database/exporter failures.
+        from xymphony_api.config import get_settings
+        from xymphony_api.metrics_state import operation
+        from xymphony_api.telemetry import enqueue
+
+        operation(summary)
+        enqueue(self, summary, get_settings().telemetry_queue_size)
+
+    def persist(self, summary: OperationSummary) -> None:
         with self._session_factory.begin() as sql:
             sql.add(
                 ExecutionOperationRow(
@@ -32,6 +39,9 @@ class PostgresOperationRecorder:
                     workflow_node_id=summary.workflow_node_id,
                     provider_call_id=summary.provider_call_id,
                     tool_call_id=summary.tool_call_id,
+                    process_id=summary.process_id,
+                    worker_id=summary.worker_id,
+                    assignment_generation=summary.assignment_generation,
                     kind=summary.kind,
                     status=summary.status,
                     started_at=summary.started_at,

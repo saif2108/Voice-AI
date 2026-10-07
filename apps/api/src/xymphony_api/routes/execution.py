@@ -37,6 +37,9 @@ class OperationView(BaseModel):
     workflow_node_id: str | None
     provider_call_id: str | None
     tool_call_id: str | None
+    process_id: UUID | None
+    worker_id: UUID | None
+    assignment_generation: int | None
     kind: str
     status: str
     started_at: datetime
@@ -47,6 +50,7 @@ class OperationView(BaseModel):
 
 class OperationList(BaseModel):
     items: list[OperationView]
+    next_offset: int | None = None
 
 
 @router.get("/operations", response_model=OperationList)
@@ -64,6 +68,7 @@ def list_operations(
     since: datetime | None = None,
     until: datetime | None = None,
     limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
 ) -> OperationList:
     query = select(ExecutionOperationRow).where(ExecutionOperationRow.project_id == project_id)
     filters = {
@@ -83,5 +88,12 @@ def list_operations(
         query = query.where(ExecutionOperationRow.started_at >= since)
     if until is not None:
         query = query.where(ExecutionOperationRow.started_at <= until)
-    rows = sql.scalars(query.order_by(ExecutionOperationRow.started_at.desc()).limit(limit)).all()
-    return OperationList(items=[OperationView.model_validate(row) for row in rows])
+    rows = sql.scalars(
+        query.order_by(ExecutionOperationRow.started_at.desc(), ExecutionOperationRow.id)
+        .offset(offset)
+        .limit(limit + 1)
+    ).all()
+    return OperationList(
+        items=[OperationView.model_validate(row) for row in rows[:limit]],
+        next_offset=offset + limit if len(rows) > limit else None,
+    )

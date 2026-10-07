@@ -34,7 +34,7 @@ def groq_model_available(*, model: str, api_key: str) -> bool:
     """Check the models accessible to this Groq account before publishing."""
     if not api_key:
         return False
-    client = OpenAI(api_key=api_key, base_url=_GROQ_BASE_URL, timeout=8.0)
+    client = OpenAI(api_key=api_key, base_url=_GROQ_BASE_URL, timeout=8.0, max_retries=0)
     try:
         return any(item.id == model for item in client.models.list().data)
     finally:
@@ -103,7 +103,14 @@ class GroqLLMProvider:
         if not api_key:
             raise ValueError("GROQ_API_KEY is required for Groq LLM provider")
         self._model = model
-        self._client = client or AsyncOpenAI(api_key=api_key, base_url=_GROQ_BASE_URL)
+        self._owns_client = client is None
+        self._client = client or AsyncOpenAI(
+            timeout=30.0, max_retries=0, api_key=api_key, base_url=_GROQ_BASE_URL
+        )
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.close()
 
     @property
     def provider_key(self) -> str:
@@ -154,6 +161,7 @@ class GroqLLMProvider:
 
         tool_collector = _ToolCallCollector()
 
+        stream = None
         try:
             stream = await self._client.chat.completions.create(**kwargs)
             async for chunk in stream:
@@ -185,6 +193,9 @@ class GroqLLMProvider:
                     continue
         except Exception as exc:
             raise _normalize_groq_error(exc) from exc
+        finally:
+            if stream is not None and hasattr(stream, "close"):
+                await stream.close()
 
 
 def _to_groq_messages(request: LLMRequest) -> list[dict[str, Any]]:

@@ -1,40 +1,21 @@
-# ADR-007: ARQ on Redis for async jobs
+# ADR-007: PostgreSQL durable jobs for M4
 
-- **Status:** Accepted  
-- **Date:** 2026-09-07  
-
-## Context
-
-Ingest, embeddings, evaluation, retention deletes must not run on the API request thread or the voice event loop. Redis is already planned.
-
-## Problem
-
-Which Python worker?
+- Status: Accepted; supersedes the unimplemented Phase 0 ARQ/Redis proposal
+- Updated: 2026-10-07
 
 ## Decision
 
-**ARQ** (asyncio Redis queue) for job execution.
+Use a PostgreSQL job ledger with a dedicated independently supervised consumer for
+document indexing and evaluations. Claims use FOR UPDATE SKIP LOCKED, finite leases,
+worker identity, generations, bounded attempts, backoff and fenced checkpoints.
+Retention is an explicit bounded operator maintenance job. PostgreSQL already holds
+product state and generation publication; this avoids a second queue consistency
+boundary and new Redis operations for the current deployment size.
 
-Fits FastAPI/asyncio, uses Redis we already run, small ops footprint. Celery is the scale-up path.
+ARQ, Celery, Redis and MinIO are not active dependencies of M4. In-process FastAPI
+background tasks cannot provide durable ownership/recovery. Exactly-once external
+provider/tool execution is not promised; uncertain receipts prevent blind replay.
 
-**Not in P1** unless we add uploads. Compose service `arq-worker` arrives with RAG.
-
-## Alternatives
-
-| Alternative | Tradeoff |
-| --- | --- |
-| Celery | Mature, heavier, historically sync-first |
-| Dramatiq | Solid; less asyncio-native than ARQ |
-| Temporal | Durable workflows overkill NOW |
-| FastAPI BackgroundTasks | No retry/visibility; rejected for ingest |
-| RQ | Fine but ARQ matches asyncio |
-
-## Tradeoffs
-
-- **+** Simple, Redis-only  
-- **−** Less ecosystem than Celery; weaker delayed-cron story — use ARQ cron or a tiny scheduler  
-- **−** Redis downtime pauses jobs (config still in Postgres)  
-
-## Reconsider if
-
-We need multi-queue fairness, beat-style complex schedules, or exactly-once across regions — then Celery or Temporal. LangGraph checkpointing does **not** replace ARQ for file ingest.
+Reconsider a separate queue only after measured PostgreSQL contention/fairness or
+operational throughput requirements justify it. Preserve the execution/receipt
+contract and tenant scope if migrating infrastructure later.

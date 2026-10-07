@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from collections.abc import Callable
 from typing import cast
 
@@ -56,19 +57,20 @@ class RuntimeMediaBridge:
         self._tts_output_resolver = tts_output_resolver
         self._shutdown = asyncio.Event()
         self._lifecycle_state = RuntimeSessionLifecycleState.INITIALIZING
-        self._observations: list[RuntimeObservation] = []
-        self._runtime_events: list[Event] = []
+        self._observations: deque[RuntimeObservation] = deque(maxlen=512)
+        self._runtime_events: deque[Event] = deque(maxlen=512)
         self._runtime_event_handlers: list[RuntimeEventHandler] = []
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._tts_output_lock = asyncio.Lock()
+        self._pending_tts_output: asyncio.Task[None] | None = None
         self._runtime_listener_registered = False
         self._transport_handlers_registered = False
         self._output_chunk_indexes: dict[str, int] = {}
         self._announced_tts_turns: set[str] = set()
         self._transport_config: MediaTransportConfig | None = None
-        self.connection_states: list[TransportConnectionState] = []
-        self.participant_events: list[TransportParticipantEvent] = []
-        self.errors: list[TransportErrorEvent] = []
+        self.connection_states: deque[TransportConnectionState] = deque(maxlen=128)
+        self.participant_events: deque[TransportParticipantEvent] = deque(maxlen=128)
+        self.errors: deque[TransportErrorEvent] = deque(maxlen=128)
 
     @property
     def runtime(self) -> AgentRuntime:
@@ -187,10 +189,17 @@ class RuntimeMediaBridge:
             for handler in self._runtime_event_handlers:
                 handler(event)
             if event.type == EventType.TTS_CHUNK:
-                self._track_task(asyncio.create_task(self._publish_tts_output(event)))
+                self._pending_tts_output = self._track_task(
+                    asyncio.create_task(self._publish_tts_output(event))
+                )
             self._publish_client_event(event)
 
         self._runtime.on_event(_listener)
+        self._runtime.set_tts_output_waiter(self._wait_for_tts_output)
+
+    async def _wait_for_tts_output(self) -> None:
+        if self._pending_tts_output is not None:
+            await self._pending_tts_output
 
     def _publish_client_event(self, event: Event) -> None:
         publish = getattr(self._transport, "publish_runtime_event", None)
@@ -330,6 +339,7 @@ class RuntimeMediaBridge:
                 },
                 exc_info=True,
             )
+            raise RuntimeError("Voice audio could not be published") from None
 
     def _resolve_tts_output_audio(self) -> TTSOutputAudioResolver | None:
         if self._tts_output_resolver is not None:
@@ -529,6 +539,9 @@ class RuntimeMediaBridge:
         )
 
     def _track_task(self, task: asyncio.Task[None]) -> asyncio.Task[None]:
+        if len(self._background_tasks) >= 128:
+            task.cancel()
+            raise RuntimeError("voice output capacity exhausted")
         self._background_tasks.add(task)
 
         def _done(completed: asyncio.Task[None]) -> None:

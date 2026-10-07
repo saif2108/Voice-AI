@@ -1,6 +1,6 @@
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session as SqlSession
@@ -50,8 +50,13 @@ def create_session(
 def list_sessions(
     project_id: UUID,
     service: SessionService = Depends(get_session_service),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
 ) -> SessionListResponse:
-    return SessionListResponse(items=service.list_sessions(project_id))
+    rows = service.list_sessions(project_id, limit=limit + 1, offset=offset)
+    return SessionListResponse(
+        items=rows[:limit], next_offset=offset + limit if len(rows) > limit else None
+    )
 
 
 @router.get("/sessions/{session_id}", response_model=Session)
@@ -91,7 +96,7 @@ def start_session_voice(
     service: SessionService = Depends(get_session_service),
     settings: Settings = Depends(get_settings),
 ) -> LiveKitTokenResponse:
-    if not settings.livekit_configured:
+    if not settings.voice_enabled or not settings.livekit_configured:
         raise AppError(
             code="livekit_not_configured",
             message="Voice is not configured on the server",
@@ -123,9 +128,13 @@ def list_session_messages(
     project_id: UUID,
     session_id: UUID,
     service: SessionService = Depends(get_session_service),
+    limit: int = Query(default=200, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
 ) -> MessageListResponse:
-    items = service.list_messages(project_id, session_id)
-    return MessageListResponse(items=items)
+    items = service.list_messages(project_id, session_id, limit=limit + 1, offset=offset)
+    return MessageListResponse(
+        items=items[:limit], next_offset=offset + limit if len(items) > limit else None
+    )
 
 
 @router.get("/sessions/{session_id}/workflow-runs", response_model=WorkflowRunListResponse)
@@ -143,6 +152,7 @@ def list_session_workflow_runs(
             WorkflowRunRow.organization_id == session.organization_id,
         )
         .order_by(WorkflowRunRow.created_at.desc())
+        .limit(100)
     ).all()
     return WorkflowRunListResponse(items=[run_contract(row) for row in rows])
 

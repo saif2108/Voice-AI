@@ -118,7 +118,9 @@ class WorkflowService:
         )
         return workflow_contract(row)
 
-    def list_workflows(self, project_id: UUID) -> list[Workflow]:
+    def list_workflows(
+        self, project_id: UUID, *, limit: int = 50, offset: int = 0
+    ) -> list[Workflow]:
         project = self._project(project_id)
         rows = self._sql.scalars(
             select(WorkflowRow)
@@ -127,6 +129,8 @@ class WorkflowService:
                 WorkflowRow.organization_id == project.organization_id,
             )
             .order_by(WorkflowRow.updated_at.desc(), WorkflowRow.id.desc())
+            .limit(limit)
+            .offset(offset)
         ).all()
         return [workflow_contract(row) for row in rows]
 
@@ -201,12 +205,16 @@ class WorkflowService:
         self._sql.flush()
         return version_contract(row)
 
-    def list_versions(self, project_id: UUID, workflow_id: UUID) -> list[WorkflowVersion]:
+    def list_versions(
+        self, project_id: UUID, workflow_id: UUID, *, limit: int = 50, offset: int = 0
+    ) -> list[WorkflowVersion]:
         workflow = self._workflow(project_id, workflow_id)
         rows = self._sql.scalars(
             select(WorkflowVersionRow)
             .where(WorkflowVersionRow.workflow_id == workflow.id)
             .order_by(WorkflowVersionRow.version_n.desc())
+            .limit(limit)
+            .offset(offset)
         ).all()
         return [version_contract(row) for row in rows]
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session as SqlSession
 
@@ -34,10 +34,12 @@ class WorkflowUpdateRequest(BaseModel):
 
 class WorkflowListResponse(BaseModel):
     items: list[Workflow]
+    next_offset: int | None = None
 
 
 class WorkflowVersionListResponse(BaseModel):
     items: list[WorkflowVersion]
+    next_offset: int | None = None
 
 
 class WorkflowValidationResponse(BaseModel):
@@ -57,9 +59,15 @@ def create_workflow(
 
 @router.get("", response_model=WorkflowListResponse)
 def list_workflows(
-    project_id: UUID, sql: SqlSession = Depends(get_db_session)
+    project_id: UUID,
+    sql: SqlSession = Depends(get_db_session),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
 ) -> WorkflowListResponse:
-    return WorkflowListResponse(items=WorkflowService(sql).list_workflows(project_id))
+    rows = WorkflowService(sql).list_workflows(project_id, limit=limit + 1, offset=offset)
+    return WorkflowListResponse(
+        items=rows[:limit], next_offset=offset + limit if len(rows) > limit else None
+    )
 
 
 @router.get("/{workflow_id}", response_model=Workflow)
@@ -101,10 +109,17 @@ def create_draft(
 
 @router.get("/{workflow_id}/versions", response_model=WorkflowVersionListResponse)
 def list_versions(
-    project_id: UUID, workflow_id: UUID, sql: SqlSession = Depends(get_db_session)
+    project_id: UUID,
+    workflow_id: UUID,
+    sql: SqlSession = Depends(get_db_session),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
 ) -> WorkflowVersionListResponse:
+    rows = WorkflowService(sql).list_versions(
+        project_id, workflow_id, limit=limit + 1, offset=offset
+    )
     return WorkflowVersionListResponse(
-        items=WorkflowService(sql).list_versions(project_id, workflow_id)
+        items=rows[:limit], next_offset=offset + limit if len(rows) > limit else None
     )
 
 

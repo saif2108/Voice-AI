@@ -16,6 +16,7 @@ def get_engine(settings: Settings) -> Engine:
         _engine = create_engine(
             settings.database_url,
             pool_pre_ping=True,
+            hide_parameters=True,
             pool_size=settings.db_pool_size,
             max_overflow=settings.db_max_overflow,
             pool_timeout=settings.db_pool_timeout,
@@ -23,7 +24,8 @@ def get_engine(settings: Settings) -> Engine:
                 "connect_timeout": settings.db_connect_timeout,
                 "options": (
                     f"-c statement_timeout={settings.db_statement_timeout_ms} "
-                    f"-c lock_timeout={settings.db_lock_timeout_ms}"
+                    f"-c lock_timeout={settings.db_lock_timeout_ms} "
+                    "-c idle_in_transaction_session_timeout=30000"
                 ),
             },
         )

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from functools import lru_cache
+from threading import Lock
 from typing import cast
 from uuid import UUID, uuid4
 
@@ -17,7 +18,8 @@ from xymphony_api.errors import AppError, NotFoundError
 from xymphony_api.mapping import session_to_contract, version_to_contract
 from xymphony_api.models import AgentVersionRow, WorkflowVersionRow
 from xymphony_api.observability import PostgresOperationRecorder
-from xymphony_api.persistence.scoped import ScopedConversationRepository
+from xymphony_api.persistence.scoped import Guard, ScopedConversationRepository
+from xymphony_api.provider_admission import admitted
 from xymphony_api.repositories import (
     AgentVersionKnowledgeBaseRepository,
     AgentVersionRepository,
@@ -47,8 +49,17 @@ logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=1)
+def _cached_embedding_provider() -> LocalEmbeddingProvider:
+    settings = get_settings()
+    return LocalEmbeddingProvider(settings.embedding_model, revision=settings.embedding_revision)
+
+
+_embedding_lock = Lock()
+
+
 def _embedding_provider() -> LocalEmbeddingProvider:
-    return LocalEmbeddingProvider()
+    with _embedding_lock:
+        return _cached_embedding_provider()
 
 
 class _SessionIsolatedRetriever:
@@ -63,7 +74,12 @@ class _SessionIsolatedRetriever:
         self._session_factory = session_factory
         self._agent_version_id = agent_version_id
 
-    def retrieve(self, *, query: str, limit: int = 5) -> list[RetrievalResult]:
+    async def retrieve(self, *, query: str, limit: int = 5) -> list[RetrievalResult]:
+        from xymphony_api.bounded_work import bounded_retrieval
+
+        return await bounded_retrieval(lambda: self._retrieve_sync(query=query, limit=limit))
+
+    def _retrieve_sync(self, *, query: str, limit: int) -> list[RetrievalResult]:
         with self._session_factory() as retrieval_session:
             retriever = DatabaseRetriever(
                 repository=cast(ScoredChunkRepository, DocumentChunkRepository(retrieval_session)),
@@ -106,9 +122,9 @@ def _runtime_llm_config(version: AgentVersionRow) -> LLMRuntimeConfig:
         model=binding.model,
         system_instructions=version_to_contract(version).compiled_system_prompt(),
         params=params,
-        max_input_tokens=integer_param("max_input_tokens"),
+        max_input_tokens=min(integer_param("max_input_tokens") or 8192, 64000),
         temperature=float_param("temperature", maximum=2.0),
-        max_output_tokens=output_tokens,
+        max_output_tokens=min(output_tokens or 4096, 8192),
         top_p=float_param("top_p", maximum=1.0),
     )
 
@@ -148,6 +164,8 @@ async def run_text_turn(
     trace_id: str | None = None,
     request_id: str | None = None,
     idempotency_key: str | None = None,
+    guard: Guard | None = None,
+    execution_guard: Callable[[], Awaitable[None]] | None = None,
 ) -> str:
     session_repo = SessionRepository(sql)
     session_row = session_repo.get(session_id, project_id=project_id)
@@ -202,8 +220,10 @@ async def run_text_turn(
         project_id=project_id,
         request_key=idempotency_key,
         content=content,
+        guard=guard,
     )
-    cached = boundary.completed_response()
+    sql.commit()
+    cached = await asyncio.to_thread(boundary.completed_response)
     if cached is not None:
         return cached
     workflow_graph: WorkflowGraph | None = None
@@ -226,10 +246,13 @@ async def run_text_turn(
             get_session_factory(get_settings()),
             organization_id=session_row.organization_id,
             project_id=project_id,
+            guard=guard,
         )
     llm_config = _runtime_llm_config(version_row)
     try:
-        llm_provider = create_llm_provider(llm_config.provider_key, model=llm_config.model)
+        llm_provider = admitted(
+            create_llm_provider(llm_config.provider_key, model=llm_config.model)
+        )
         tools = _tool_registry(sql, version_row)
     except (ProviderError, ToolError, LookupError, ValueError) as exc:
         logger.warning(
@@ -244,7 +267,7 @@ async def run_text_turn(
         ) from exc
 
     conversation = ScopedConversationRepository(
-        get_session_factory(get_settings()), complete=boundary.complete
+        get_session_factory(get_settings()), guard=guard, complete=boundary.complete
     )
     retriever = None
     has_knowledge = bool(
@@ -284,13 +307,14 @@ async def run_text_turn(
         llm_config=llm_config,
         conversation_repository=conversation,
         retriever=cast(Retriever, retriever) if retriever is not None else None,
-        rag_config=RAGRuntimeConfig(timeout_seconds=15.0),
+        rag_config=RAGRuntimeConfig(timeout_seconds=15.0, required=version.require_knowledge),
         tool_registry=tools,
         workflow_graph=workflow_graph,
         workflow_version_id=session_row.workflow_version_id,
         workflow_run_store=workflow_store,
         operation_recorder=PostgresOperationRecorder(get_session_factory(get_settings())),
         turn_boundary=boundary,
+        execution_guard=execution_guard,
     )
     channel_adapter = TextChannelAdapter(runtime)
     try:
@@ -314,6 +338,11 @@ async def run_text_turn(
             status_code=502,
         ) from exc
 
+    finally:
+        close = getattr(llm_provider, "aclose", None)
+        if close is not None:
+            await close()
+
     response = next(
         (
             event.payload.text
@@ -326,6 +355,13 @@ async def run_text_turn(
     if not response or (
         turn is not None and turn.state.is_terminal and turn.state.value != "completed"
     ):
+        if turn is not None and turn.error_code == "knowledge_unavailable":
+            sql.rollback()
+            raise AppError(
+                code="knowledge_unavailable",
+                message="Required knowledge is unavailable; no grounded answer was generated",
+                status_code=503,
+            )
         interrupted_input = next(
             (
                 event.payload

@@ -63,8 +63,11 @@ def test_delete_unused_workflow_but_preserve_session_bound_version(
     assert client.post(f"{path}/publish").status_code == 200
     session = client.post(
         f"/v1/projects/{project_id}/sessions",
-        json={"agent_id": agent_id, "agent_version_id": version_id,
-              "workflow_version_id": draft["id"]},
+        json={
+            "agent_id": agent_id,
+            "agent_version_id": version_id,
+            "workflow_version_id": draft["id"],
+        },
     )
     assert session.status_code == 201
     blocked = client.delete(f"{root}/{bound['id']}")
@@ -195,6 +198,9 @@ def test_workflow_rag_and_tool_nodes_use_existing_runtime_components(
         },
     )
     assert document.status_code == 201
+    from tests.integration.job_helpers import drain_jobs
+
+    drain_jobs()
     assert (
         client.post(
             f"/v1/projects/{project_id}/agents/{agent_id}/versions/{version_id}/knowledge-bases",
@@ -291,7 +297,10 @@ def test_workflow_rag_and_tool_nodes_use_existing_runtime_components(
 
 
 def test_interrupted_workflow_rejects_different_text_without_losing_checkpoint(
-    client: TestClient, project_id: str, test_engine: Engine, monkeypatch: pytest.MonkeyPatch,
+    client: TestClient,
+    project_id: str,
+    test_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
         "xymphony_api.text_turn.create_llm_provider",
@@ -317,13 +326,20 @@ def test_interrupted_workflow_rejects_different_text_without_losing_checkpoint(
     factory = sessionmaker(bind=test_engine)
     run_id = uuid4()
     with factory.begin() as sql:
-        sql.add(WorkflowRunRow(
-            id=run_id, organization_id=UUID(session["organization_id"]),
-            project_id=UUID(project_id), session_id=UUID(session["id"]),
-            workflow_version_id=UUID(draft["id"]), status="paused", current_node_id="llm",
-            completed_node_ids=["start"], outputs={},
-            variables={"input": "original input", "last": "original input"},
-        ))
+        sql.add(
+            WorkflowRunRow(
+                id=run_id,
+                organization_id=UUID(session["organization_id"]),
+                project_id=UUID(project_id),
+                session_id=UUID(session["id"]),
+                workflow_version_id=UUID(draft["id"]),
+                status="paused",
+                current_node_id="llm",
+                completed_node_ids=["start"],
+                outputs={},
+                variables={"input": "original input", "last": "original input"},
+            )
+        )
     path = f"/v1/projects/{project_id}/sessions/{session['id']}"
     response = client.post(f"{path}/messages", json={"content": "different input"})
     assert response.status_code == 409, response.text

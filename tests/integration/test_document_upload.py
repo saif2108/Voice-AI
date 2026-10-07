@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import select
 
 from tests.integration.conftest import BINDING
+from tests.integration.job_helpers import indexed_document
 from xymphony_api.models import (
     AgentVersionKnowledgeBaseRow,
     DocumentChunkRow,
@@ -48,7 +49,8 @@ def test_document_to_pgvector_to_runtime(client, project_id, db_session, monkeyp
         else client.post(endpoint, json={"name": "Facts", "content": FACTS})
     )
     assert response.status_code == 201, response.text
-    assert response.json()["indexed"] and response.json()["chunk_count"] > 0
+    indexed = indexed_document(client, kb["id"], response.json())
+    assert indexed["chunk_count"] > 0
     listed = client.get(endpoint).json()["items"]
     assert listed[0]["indexed"] and listed[0]["chunk_count"] > 0
     chunks = list(
@@ -185,8 +187,22 @@ def test_upload_rejection_is_atomic(client, project_id, monkeypatch):
         raise RuntimeError("Model unavailable")
 
     monkeypatch.setattr("xymphony_api.text_turn._embedding_provider", failed_embeddings)
-    assert (
-        client.post(path + "/upload", files={"file": ("facts.txt", FACTS.encode())}).status_code
-        == 503
-    )
-    assert client.get(path).json()["items"] == []
+    uploaded = client.post(path + "/upload", files={"file": ("facts.txt", FACTS.encode())})
+    assert uploaded.status_code == 201
+    assert not uploaded.json()["indexed"]
+    import asyncio
+
+    from xymphony_api.config import get_settings
+    from xymphony_api.db import get_session_factory
+    from xymphony_api.jobs import JobLedger
+    from xymphony_runtime_worker.background import execute_job
+
+    ledger = JobLedger(get_session_factory(get_settings()))
+    job = ledger.claim(uuid4())
+    asyncio.run(execute_job(ledger, job))
+    listed = client.get(path).json()["items"]
+    assert len(listed) == 1 and not listed[0]["indexed"]
+    assert listed[0]["chunk_count"] == 0
+    status = client.get(f"/v1/projects/{project_id}/jobs/{uploaded.json()['job_id']}").json()
+    assert status["attempt"] == 1 and status["status"] == "queued"
+    assert status["error_category"] == "job_execution_failed"

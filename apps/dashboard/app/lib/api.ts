@@ -27,3 +27,34 @@ export async function projectRequest<T>(path: string, init?: RequestInit): Promi
   if (!response.ok) throw await responseError(response);
   return await response.json() as T;
 }
+
+
+/** Read successive bounded API pages for configuration selectors. */
+export async function pagedItems<T>(url: string): Promise<T[]> {
+  const items: T[] = [];
+  let offset: number | null = 0;
+  let cursor: string | null = null;
+  for (let page = 0; page < 100 && offset !== null; page += 1) {
+    const endpoint = new URL(url);
+    endpoint.searchParams.set("limit", "100");
+    endpoint.searchParams.set("offset", String(offset));
+    if (cursor !== null) endpoint.searchParams.set("cursor", cursor);
+    const response = await fetch(endpoint.toString());
+    if (!response.ok) throw await responseError(response);
+    const data = await response.json() as { items: T[]; next_offset?: number | null; next_cursor?: string | null };
+    if (!Array.isArray(data.items)) throw new Error("Invalid list response.");
+    items.push(...data.items);
+    const next = data.next_offset ?? null;
+    const nextCursor = data.next_cursor ?? null;
+    if (nextCursor !== null && nextCursor === cursor) throw new Error("Invalid pagination response.");
+    if (next !== null && next <= offset) throw new Error("Invalid pagination response.");
+    offset = nextCursor !== null ? offset : next;
+    cursor = nextCursor;
+  }
+  if (offset !== null) throw new Error("This list exceeds the selector limit. Narrow your selection.");
+  return items;
+}
+
+export async function projectPagedRequest<T>(path: string): Promise<{ items: T[] }> {
+  return { items: await pagedItems<T>(`${API_BASE_URL}${projectApiPath(path)}`) };
+}

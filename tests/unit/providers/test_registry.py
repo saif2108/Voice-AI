@@ -18,3 +18,17 @@ def test_registry_creates_openai_without_key(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     with pytest.raises(ValueError, match="OPENAI_API_KEY"):
         create_llm_provider("openai", model="gpt-4o-mini")
+
+
+def test_explicit_model_is_not_overridden_by_environment(monkeypatch):
+    captured = {}
+
+    def build(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_MODEL", "environment-model")
+    monkeypatch.setattr("xymphony_providers.registry.OpenAILLMProvider", build)
+    create_llm_provider("openai", model="published-model")
+    assert captured["model"] == "published-model"

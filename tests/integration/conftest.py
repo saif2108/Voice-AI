@@ -45,6 +45,9 @@ TEST_URL = os.environ.get(
 
 
 def _ensure_test_database() -> None:
+    target = make_url(TEST_URL)
+    if target.database != "xymphony_test" or target.port != 5433:
+        raise RuntimeError("Integration tests require isolated xymphony_test on Docker port 5433")
     last_error: Exception | None = None
     engine = create_engine(ADMIN_URL, isolation_level="AUTOCOMMIT")
     try:
@@ -114,9 +117,13 @@ def test_settings() -> Settings:
 def db_session(test_engine: Engine) -> Generator[Session, None, None]:
     factory = sessionmaker(bind=test_engine, autoflush=False, expire_on_commit=False)
     session = factory()
+    from xymphony_api.telemetry import flush
+
+    assert flush(), "Previous test telemetry did not drain"
     session.execute(
         text(
-            "TRUNCATE memberships, users, conversation_messages, workflow_runs, "
+            "TRUNCATE execution_operations, auth_rate_buckets, provider_slots, provider_cooldowns, "
+            "memberships, users, conversation_messages, workflow_runs, "
             "workflow_versions, workflows, sessions, agent_versions, "
             "agents, projects, organizations CASCADE"
         )

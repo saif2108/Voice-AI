@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from xymphony_api.config import Settings, get_settings
 from xymphony_api.deps import get_db_session
 from xymphony_api.errors import AppError, NotFoundError
-from xymphony_api.models import KnowledgeBaseRow, MembershipRow, ProjectRow
+from xymphony_api.models import KnowledgeBaseRow, MembershipRow, OrganizationRow, ProjectRow
 
 _password_hasher = PasswordHasher()
 ROLES = {"owner", "admin", "developer", "viewer"}
@@ -61,12 +61,25 @@ def current_user_id(request: Request, settings: Settings = Depends(get_settings)
         ) from exc
 
 
+def lock_authorization(session: Session, request: Request, project_id: UUID, user_id: UUID) -> None:
+    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+        session.info["write_authorization"] = (project_id, user_id)
+        session.execute(
+            select(OrganizationRow.id)
+            .join(ProjectRow, ProjectRow.organization_id == OrganizationRow.id)
+            .join(MembershipRow, MembershipRow.organization_id == OrganizationRow.id)
+            .where(ProjectRow.id == project_id, MembershipRow.user_id == user_id)
+            .with_for_update(of=OrganizationRow)
+        )
+
+
 def require_project_access(
     request: Request,
     project_id: UUID,
     user_id: UUID = Depends(current_user_id),
     session: Session = Depends(get_db_session),
 ) -> str:
+    lock_authorization(session, request, project_id, user_id)
     row = session.execute(
         select(MembershipRow.role)
         .join(ProjectRow, ProjectRow.organization_id == MembershipRow.organization_id)
@@ -87,6 +100,11 @@ def require_knowledge_base_access(
     user_id: UUID = Depends(current_user_id),
     session: Session = Depends(get_db_session),
 ) -> str:
+    project_id = session.scalar(
+        select(KnowledgeBaseRow.project_id).where(KnowledgeBaseRow.id == knowledge_base_id)
+    )
+    if project_id is not None:
+        lock_authorization(session, request, project_id, user_id)
     row = session.execute(
         select(MembershipRow.role)
         .join(ProjectRow, ProjectRow.organization_id == MembershipRow.organization_id)
@@ -100,3 +118,28 @@ def require_knowledge_base_access(
             code="forbidden", message="This role cannot modify project resources", status_code=403
         )
     return row
+
+
+def revalidate_write_authorization(session: Session) -> None:
+    """Reacquire authorization after releasing a transaction for provider I/O."""
+    context = session.info.get("write_authorization")
+    if context is None:
+        return  # Internal service callers have their own authorization boundary.
+    project_id, user_id = context
+    session.execute(
+        select(OrganizationRow.id)
+        .join(ProjectRow, ProjectRow.organization_id == OrganizationRow.id)
+        .where(ProjectRow.id == project_id)
+        .with_for_update(of=OrganizationRow)
+    )
+    role = session.scalar(
+        select(MembershipRow.role)
+        .join(ProjectRow, ProjectRow.organization_id == MembershipRow.organization_id)
+        .where(ProjectRow.id == project_id, MembershipRow.user_id == user_id)
+    )
+    if role is None:
+        raise NotFoundError("Project not found")
+    if role == "viewer":
+        raise AppError(
+            code="forbidden", message="This role cannot modify project resources", status_code=403
+        )

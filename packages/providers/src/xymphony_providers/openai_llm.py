@@ -91,7 +91,12 @@ class OpenAILLMProvider:
         if not api_key:
             raise ValueError("OPENAI_API_KEY is required for OpenAI LLM provider")
         self._model = model
-        self._client = client or AsyncOpenAI(api_key=api_key)
+        self._owns_client = client is None
+        self._client = client or AsyncOpenAI(timeout=30.0, max_retries=0, api_key=api_key)
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.close()
 
     @property
     def provider_key(self) -> str:
@@ -132,11 +137,7 @@ class OpenAILLMProvider:
                 or request.params.get("max_completion_tokens")
                 or request.params.get("max_tokens")
             )
-            if (
-                isinstance(raw_tokens, int)
-                and not isinstance(raw_tokens, bool)
-                and raw_tokens >= 1
-            ):
+            if isinstance(raw_tokens, int) and not isinstance(raw_tokens, bool) and raw_tokens >= 1:
                 max_output_tokens = raw_tokens
         if max_output_tokens is not None:
             kwargs["max_completion_tokens"] = max_output_tokens
@@ -146,6 +147,7 @@ class OpenAILLMProvider:
 
         tool_collector = _ToolCallCollector()
 
+        stream = None
         try:
             stream = await self._client.chat.completions.create(**kwargs)
             async for chunk in stream:
@@ -166,11 +168,7 @@ class OpenAILLMProvider:
 
                 if delta or finish_reason:
                     # Attach accumulated tool calls on the final chunk
-                    completed_tools = (
-                        tool_collector.to_tool_calls()
-                        if finish_reason
-                        else ()
-                    )
+                    completed_tools = tool_collector.to_tool_calls() if finish_reason else ()
                     yield LLMStreamChunk(
                         delta=delta,
                         finish_reason=finish_reason,
@@ -181,6 +179,9 @@ class OpenAILLMProvider:
                     continue
         except Exception as exc:
             raise _normalize_openai_error(exc) from exc
+        finally:
+            if stream is not None and hasattr(stream, "close"):
+                await stream.close()
 
 
 def _to_openai_messages(request: LLMRequest) -> list[dict[str, Any]]:
@@ -189,27 +190,31 @@ def _to_openai_messages(request: LLMRequest) -> list[dict[str, Any]]:
         messages.append({"role": "system", "content": request.system})
     for message in request.messages:
         if message.role == LLMRole.ASSISTANT and message.tool_calls:
-            messages.append({
-                "role": "assistant",
-                "content": message.content if message.content else None,
-                "tool_calls": [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.name,
-                            "arguments": tc.arguments,
-                        },
-                    }
-                    for tc in message.tool_calls
-                ],
-            })
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": message.content if message.content else None,
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": tc.arguments,
+                            },
+                        }
+                        for tc in message.tool_calls
+                    ],
+                }
+            )
         elif message.role == LLMRole.TOOL:
-            messages.append({
-                "role": "tool",
-                "content": message.content,
-                "tool_call_id": message.tool_call_id or "",
-            })
+            messages.append(
+                {
+                    "role": "tool",
+                    "content": message.content,
+                    "tool_call_id": message.tool_call_id or "",
+                }
+            )
         else:
             messages.append({"role": message.role.value, "content": message.content})
     return messages
@@ -219,14 +224,16 @@ def _to_openai_tools(request: LLMRequest) -> list[dict[str, Any]]:
     """Translate provider-neutral LLMToolDefinition to OpenAI's tool format."""
     tools: list[dict[str, Any]] = []
     for tool_def in request.tools:
-        tools.append({
-            "type": "function",
-            "function": {
-                "name": tool_def.name,
-                "description": tool_def.description,
-                "parameters": tool_def.parameters,
-            },
-        })
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": tool_def.name,
+                    "description": tool_def.description,
+                    "parameters": tool_def.parameters,
+                },
+            }
+        )
     return tools
 
 

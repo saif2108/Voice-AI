@@ -4,6 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.integration.conftest import BINDING
+from tests.integration.job_helpers import drain_jobs
 from tests.integration.test_deployments import _version
 from xymphony_contracts.llm import LLMToolCall
 from xymphony_providers.fake_llm import FakeLLMProvider, FakeLLMResponse
@@ -63,8 +64,10 @@ def test_pinned_evaluation_uses_runtime_and_links_trace(
         f"/v1/projects/{project_id}/evaluations/datasets/{dataset_id}/runs",
         json={"agent_id": agent_id, "agent_version_id": version_id},
     )
-    assert response.status_code == 200
-    run = response.json()
+    assert response.status_code == 202
+    assert response.json()["status"] == "queued"
+    drain_jobs()
+    run = client.get(f"/v1/projects/{project_id}/evaluations/runs/{response.json()['id']}").json()
     assert run["agent_version_id"] == version_id
     assert run["status"] == "completed"
     assert (run["passed"], run["failed"], run["errors"]) == (1, 1, 0)
@@ -199,8 +202,10 @@ def test_evaluation_grades_real_runtime_tool_call(
         f"/v1/projects/{project_id}/evaluations/datasets/{dataset_id}/runs",
         json={"agent_id": agent_id, "agent_version_id": draft["id"]},
     )
-    assert run.status_code == 200
-    assert run.json()["passed"] == 1
+    assert run.status_code == 202
+    drain_jobs()
+    completed = client.get(f"/v1/projects/{project_id}/evaluations/runs/{run.json()['id']}").json()
+    assert completed["passed"] == 1
     assert len(fake.requests) == 2
 
 
@@ -211,7 +216,7 @@ def test_evaluation_case_failure_does_not_discard_other_results(
 ) -> None:
     fake = FakeLLMProvider(chunks=["Good"])
     monkeypatch.setattr("xymphony_api.text_turn.create_llm_provider", lambda *_a, **_k: fake)
-    from xymphony_api import evaluation
+    from xymphony_api import evaluation_jobs as evaluation
 
     original = evaluation.run_text_turn
 
@@ -246,9 +251,11 @@ def test_evaluation_case_failure_does_not_discard_other_results(
         f"/v1/projects/{project_id}/evaluations/datasets/{dataset_id}/runs",
         json={"agent_id": agent_id, "agent_version_id": version_id},
     )
-    assert run.status_code == 200
-    assert run.json()["status"] == "partial"
-    assert (run.json()["passed"], run.json()["errors"]) == (1, 1)
+    assert run.status_code == 202
+    drain_jobs()
+    completed = client.get(f"/v1/projects/{project_id}/evaluations/runs/{run.json()['id']}").json()
+    assert completed["status"] == "failed"
+    assert (completed["passed"], completed["errors"]) == (1, 1)
     results = client.get(
         f"/v1/projects/{project_id}/evaluations/runs/{run.json()['id']}/results"
     ).json()["items"]

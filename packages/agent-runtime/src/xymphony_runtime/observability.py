@@ -50,6 +50,9 @@ class OperationSummary:
     status: str
     started_at: datetime
     duration_ms: int
+    process_id: UUID | None = None
+    worker_id: UUID | None = None
+    assignment_generation: int | None = None
     error_code: str | None = None
     attributes: Mapping[str, str | int | float | bool] = field(default_factory=dict)
 
@@ -145,6 +148,9 @@ def observe(
                 workflow_node_id=context.workflow_node_id,
                 provider_call_id=context.provider_call_id,
                 tool_call_id=context.tool_call_id,
+                process_id=context.process_id,
+                worker_id=context.worker_id,
+                assignment_generation=context.assignment_generation,
                 kind=kind,
                 status=status,
                 started_at=started_at,

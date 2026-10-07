@@ -8,10 +8,11 @@ from xymphony_api.auth import hash_password, issue_token, verify_password
 from xymphony_api.config import Settings, get_settings
 from xymphony_api.deps import get_db_session
 from xymphony_api.errors import AppError, ConflictError
+from xymphony_api.ingress import auth_admission
 from xymphony_api.models import MembershipRow, OrganizationRow, ProjectRow, UserRow
 from xymphony_api.schemas import AuthResponse, LoginRequest, RegisterRequest
 
-router = APIRouter(prefix="/v1/auth", tags=["auth"])
+router = APIRouter(prefix="/v1/auth", tags=["auth"], dependencies=[Depends(auth_admission)])
 
 
 @router.post("/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)

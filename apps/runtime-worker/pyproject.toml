@@ -20,6 +20,7 @@ xymphony-tools = { workspace = true }
 
 [project.scripts]
 xymphony-runtime-worker = "xymphony_runtime_worker.main:main"
+xymphony-background-worker = "xymphony_runtime_worker.background:main"
 
 [build-system]
 requires = ["hatchling"]

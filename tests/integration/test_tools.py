@@ -123,9 +123,7 @@ def test_attach_detach_and_list_version_tools(client: TestClient, project_id: st
     assert attached.status_code == 201
     assert attached.json()["id"] == tool_id
 
-    listed = client.get(
-        f"/v1/projects/{project_id}/agents/{agent_id}/versions/{version_id}/tools"
-    )
+    listed = client.get(f"/v1/projects/{project_id}/agents/{agent_id}/versions/{version_id}/tools")
     assert listed.status_code == 200
     ids = [item["id"] for item in listed.json()["items"]]
     assert tool_id in ids

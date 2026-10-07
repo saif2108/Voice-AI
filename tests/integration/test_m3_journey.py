@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from tests.integration.job_helpers import drain_jobs
 from tests.integration.test_deployments import _version
 from xymphony_api.models import OrganizationRow, ProjectRow
 from xymphony_api.worker_coordination import WorkerCoordinator
@@ -55,45 +56,49 @@ def test_m3_pinned_session_trace_evaluation_and_rollback(
     assert workers.status_code == 200
     assert any(item["id"] == str(worker_id) for item in workers.json()["items"])
 
-    turn = client.post(
-        f"{base}/sessions/{session_id}/messages", json={"content": "Run M3 smoke"}
-    )
+    turn = client.post(f"{base}/sessions/{session_id}/messages", json={"content": "Run M3 smoke"})
     assert turn.status_code == 200
     assert "M3 smoke answer" in str(turn.json())
-    operations = client.get(
-        f"{base}/execution/operations", params={"session_id": session_id}
-    )
+    operations = client.get(f"{base}/execution/operations", params={"session_id": session_id})
     assert operations.status_code == 200
     assert {item["kind"] for item in operations.json()["items"]} >= {
-        "agent.turn", "llm.call", "llm.provider"
+        "agent.turn",
+        "llm.call",
+        "llm.provider",
     }
 
-    dataset = client.post(
-        f"{base}/evaluations/datasets", json={"name": "M3 integrated smoke"}
-    )
+    dataset = client.post(f"{base}/evaluations/datasets", json={"name": "M3 integrated smoke"})
     assert dataset.status_code == 201
     dataset_id = dataset.json()["id"]
-    assert client.post(
-        f"{base}/evaluations/datasets/{dataset_id}/cases",
-        json={
-            "input_text": "Run M3 smoke",
-            "grader": "exact",
-            "expected": {"text": "M3 smoke answer"},
-        },
-    ).status_code == 201
+    assert (
+        client.post(
+            f"{base}/evaluations/datasets/{dataset_id}/cases",
+            json={
+                "input_text": "Run M3 smoke",
+                "grader": "exact",
+                "expected": {"text": "M3 smoke answer"},
+            },
+        ).status_code
+        == 201
+    )
     run = client.post(
         f"{base}/evaluations/datasets/{dataset_id}/runs",
         json={"deployment_id": deployment_id},
     )
-    assert run.status_code == 200
-    assert (run.json()["passed"], run.json()["failed"], run.json()["errors"]) == (1, 0, 0)
+    assert run.status_code == 202
+    drain_jobs()
+    completed = client.get(f"{base}/evaluations/runs/{run.json()['id']}").json()
+    assert (completed["passed"], completed["failed"], completed["errors"]) == (1, 0, 0)
     results = client.get(f"{base}/evaluations/runs/{run.json()['id']}/results")
     assert results.status_code == 200
     assert results.json()["items"][0]["trace_id"]
 
-    assert client.post(
-        f"{deployment_url}/promote", json={"agent_version_id": v2}
-    ).json()["agent_version_id"] == v2
+    assert (
+        client.post(f"{deployment_url}/promote", json={"agent_version_id": v2}).json()[
+            "agent_version_id"
+        ]
+        == v2
+    )
     second = client.post(f"{base}/sessions", json={"deployment_id": deployment_id})
     assert second.json()["agent_version_id"] == v2
     assert client.post(f"{deployment_url}/rollback").json()["agent_version_id"] == v1
@@ -136,9 +141,7 @@ def test_m3_pinned_session_trace_evaluation_and_rollback(
             },
         )
         assert registered.status_code == 201
-        added = client.post(
-            f"{base}/memberships", json={"email": email, "role": role}
-        )
+        added = client.post(f"{base}/memberships", json={"email": email, "role": role})
         assert added.status_code == 201
         response = client.post(
             f"{base}/deployments",

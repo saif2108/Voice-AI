@@ -1,12 +1,14 @@
 from functools import lru_cache
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
     database_url: str = Field(
         default="postgresql+psycopg://xymphony:xymphony@localhost:5432/xymphony", repr=False
@@ -39,6 +41,25 @@ class Settings(BaseSettings):
     db_statement_timeout_ms: int = Field(default=15000, ge=100, le=300000)
     db_lock_timeout_ms: int = Field(default=3000, ge=100, le=60000)
     voice_worker_capacity: int = Field(default=2, ge=1, le=100)
+    background_worker_capacity: int = Field(default=1, ge=1, le=8)
+    embedding_model: Literal["BAAI/bge-small-en-v1.5"] = "BAAI/bge-small-en-v1.5"
+    embedding_revision: str = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
+    provider_concurrency: dict[str, int] = Field(
+        default_factory=lambda: {"groq": 4, "openai": 4, "assemblyai": 2, "elevenlabs": 2}
+    )
+    provider_deadline_seconds: float = Field(default=60, ge=1, le=120)
+    provider_cooldown_seconds: int = Field(default=30, ge=1, le=300)
+    evaluation_deadline_seconds: int = Field(default=1200, ge=30, le=3600)
+    project_document_limit: int = Field(default=1000, ge=1, le=100000)
+    project_knowledge_bytes: int = Field(default=50000000, ge=1000, le=1000000000)
+    project_job_limit: int = Field(default=20, ge=1, le=1000)
+    auth_requests_per_minute: int = Field(default=20, ge=1, le=1000)
+    request_body_bytes: int = Field(default=12582912, ge=1000, le=50000000)
+    telemetry_queue_size: int = Field(default=512, ge=1, le=10000)
+    operational_retention_days: int = Field(default=30, ge=1, le=3650)
+    evaluation_retention_days: int | None = Field(default=None, ge=1, le=3650)
+    deployment_revision_retention_days: int | None = Field(default=None, ge=1, le=3650)
+    metrics_token: str | None = Field(default=None, repr=False)
     worker_drain_seconds: float = Field(default=15, ge=0, le=120)
 
     @property
@@ -47,6 +68,12 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production(self) -> "Settings":
+        if any(value < 1 or value > 100 for value in self.provider_concurrency.values()):
+            raise ValueError("provider concurrency must be between 1 and 100")
+        if len(self.embedding_revision) != 40 or any(
+            c not in "0123456789abcdef" for c in self.embedding_revision
+        ):
+            raise ValueError("embedding revision must be a pinned commit")
         if self.xymphony_env != "production":
             return self
         if self.dev_routes_enabled:
@@ -57,9 +84,30 @@ class Settings(BaseSettings):
             raise ValueError("production requires an explicit DATABASE_URL")
         if "cors_origins" not in self.model_fields_set or not self.cors_origins:
             raise ValueError("production requires explicit CORS_ORIGINS")
-        if any(not origin.startswith("https://") or "*" in origin for origin in self.cors_origins):
+        url = make_url(self.database_url)
+        if url.drivername != "postgresql+psycopg" or not url.host or not url.database:
+            raise ValueError("production DATABASE_URL must use PostgreSQL with psycopg")
+
+        def valid_origin(origin: str) -> bool:
+            parsed = urlsplit(origin)
+            return (
+                parsed.scheme == "https"
+                and bool(parsed.hostname)
+                and not parsed.username
+                and not parsed.password
+                and parsed.path in {"", "/"}
+                and not parsed.query
+                and not parsed.fragment
+                and "*" not in origin
+            )
+
+        if any(not valid_origin(origin) for origin in self.cors_origins):
             raise ValueError("production CORS_ORIGINS must be explicit HTTPS origins")
-        credentials = {"groq": self.groq_api_key, "openai_compatible": self.openai_api_key}
+        credentials = {
+            "groq": self.groq_api_key,
+            "openai_compatible": self.openai_api_key,
+            "openai": self.openai_api_key,
+        }
         for provider in self.enabled_llm_providers:
             if provider not in credentials or not credentials[provider]:
                 raise ValueError("an enabled LLM provider is unsupported or missing credentials")

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable
 from contextlib import aclosing
 from typing import Any
 
@@ -34,15 +34,17 @@ class ElevenLabsTTSProvider:
         self._default_voice_ref = default_voice_ref
         self._stream_factory = stream_factory
         self._chunk_audio: dict[str, bytes] = {}
+        self._chunk_audio_bytes = 0
 
     @property
     def provider_key(self) -> str:
         return _ELEVENLABS_PROVIDER_KEY
 
     def resolve_output_audio(self, audio_ref: str) -> TTSOutputAudioFrame | None:
-        data = self._chunk_audio.get(audio_ref)
+        data = self._chunk_audio.pop(audio_ref, None)
         if data is None:
             return None
+        self._chunk_audio_bytes -= len(data)
         bytes_per_sample = 2 * _DEFAULT_OUTPUT_CHANNELS
         duration_ms = max(1, len(data) // bytes_per_sample * 1000 // _DEFAULT_OUTPUT_SAMPLE_RATE_HZ)
         return TTSOutputAudioFrame(
@@ -63,26 +65,36 @@ class ElevenLabsTTSProvider:
             if request.voice_ref in {"", "voice_default"}
             else request.voice_ref
         )
+        self._chunk_audio.clear()
+        self._chunk_audio_bytes = 0
         try:
             resolved_request = request.model_copy(update={"voice_ref": voice_ref})
             last_index = -1
-            async with aclosing(self._audio_chunks(resolved_request)) as audio_stream:
+            async with aclosing(self._pcm_chunks(resolved_request)) as audio_stream:
                 async for chunk_bytes in audio_stream:
                     if cancel.cancelled:
                         return
                     index = last_index + 1
                     audio_ref = f"elevenlabs:{voice_ref}:{index}"
+                    if len(self._chunk_audio) >= 128 or (
+                        self._chunk_audio_bytes + len(chunk_bytes) > 2 * 1024 * 1024
+                    ):
+                        raise ProviderError(
+                            code=ProviderErrorCode.INVALID_REQUEST,
+                            message="Speech audio buffer capacity exceeded",
+                            provider_key=self.provider_key,
+                            retryable=False,
+                        )
                     self._chunk_audio[audio_ref] = chunk_bytes
+                    self._chunk_audio_bytes += len(chunk_bytes)
                     last_index = index
                     yield TTSStreamChunk(audio_ref=audio_ref, index=index, is_final=False)
             if cancel.cancelled:
                 return
             final_index = max(last_index, 0)
             final_ref = f"elevenlabs:{voice_ref}:{final_index}:final"
-            if final_ref not in self._chunk_audio and last_index >= 0:
-                final_bytes = self._chunk_audio.get(f"elevenlabs:{voice_ref}:{final_index}")
-                if final_bytes is not None:
-                    self._chunk_audio[final_ref] = final_bytes
+            # The terminal marker contains no audio; replaying the last PCM chunk
+            # here would duplicate the final syllable at the speaker.
             yield TTSStreamChunk(
                 audio_ref=final_ref,
                 index=final_index,
@@ -93,24 +105,53 @@ class ElevenLabsTTSProvider:
         except Exception as exc:
             raise _normalize_elevenlabs_error(exc) from exc
 
-    async def _audio_chunks(self, request: TTSRequest) -> AsyncIterator[bytes]:
+    async def _pcm_chunks(self, request: TTSRequest) -> AsyncGenerator[bytes, None]:
+        pending = bytearray()
+        async with aclosing(self._audio_chunks(request)) as stream:
+            async for data in stream:
+                if len(data) > 2 * 1024 * 1024:
+                    raise ProviderError(
+                        code=ProviderErrorCode.INVALID_REQUEST,
+                        message="Speech audio chunk capacity exceeded",
+                        provider_key=self.provider_key,
+                        retryable=False,
+                    )
+                pending.extend(data)
+                aligned = len(pending) - len(pending) % 2
+                # SDK network boundaries are unrelated to PCM sample/frame boundaries.
+                # Emit at most one second and carry an incomplete int16 sample forward.
+                for offset in range(0, aligned, 32_000):
+                    yield bytes(pending[offset : min(offset + 32_000, aligned)])
+                del pending[:aligned]
+        if pending:
+            raise ProviderError(
+                code=ProviderErrorCode.INVALID_REQUEST,
+                message="Speech audio ended with an incomplete PCM sample",
+                provider_key=self.provider_key,
+                retryable=False,
+            )
+
+    async def _audio_chunks(self, request: TTSRequest) -> AsyncGenerator[bytes, None]:
         if self._stream_factory is None:
             async with aclosing(_default_stream_factory(self._api_key, request)) as stream:
                 async for data in stream:
                     yield data
             return
         # Keep the existing synchronous factory injection compatible, off loop.
-        stream = iter(await asyncio.to_thread(self._stream_factory, self._api_key, request))
+        sync_stream = iter(await asyncio.to_thread(self._stream_factory, self._api_key, request))
         try:
-            while (data := await asyncio.to_thread(next, stream, None)) is not None:
-                yield data
+            while True:
+                next_chunk = await asyncio.to_thread(lambda: next(sync_stream, None))
+                if next_chunk is None:
+                    break
+                yield next_chunk
         finally:
-            close = getattr(stream, "close", None)
+            close = getattr(sync_stream, "close", None)
             if callable(close):
                 await asyncio.to_thread(close)
 
 
-async def _default_stream_factory(api_key: str, request: TTSRequest) -> AsyncIterator[bytes]:
+async def _default_stream_factory(api_key: str, request: TTSRequest) -> AsyncGenerator[bytes, None]:
     from elevenlabs.client import AsyncElevenLabs
     from elevenlabs.types import VoiceSettings
 
@@ -140,6 +181,13 @@ async def _default_stream_factory(api_key: str, request: TTSRequest) -> AsyncIte
 
 def _normalize_elevenlabs_error(exc: Exception) -> ProviderError:
     message = str(exc).lower()
+    if "quota_exceeded" in message:
+        return ProviderError(
+            code=ProviderErrorCode.RATE_LIMIT,
+            message="Speech synthesis quota is exhausted; restore provider quota before retrying",
+            provider_key=_ELEVENLABS_PROVIDER_KEY,
+            retryable=False,
+        )
     if "401" in message or "unauthorized" in message or "authentication" in message:
         return ProviderError(
             code=ProviderErrorCode.AUTH,

@@ -1,6 +1,6 @@
 "use client";
 
-import { getProjectId } from "../lib/api";
+import { getProjectId, pagedItems } from "../lib/api";
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
@@ -68,9 +68,7 @@ export default function SessionsPage() {
   useEffect(() => {
     async function loadSessions() {
       try {
-        const response = await fetch(`${API_BASE_URL}/v1/projects/${getProjectId()}/sessions`);
-        if (!response.ok) throw new Error(`Unable to load sessions (${response.status})`);
-        const data: { items: SessionInfo[] } = await response.json();
+        const data = { items: await pagedItems<SessionInfo>(`${API_BASE_URL}/v1/projects/${getProjectId()}/sessions`) };
         setSessions(data.items);
       } catch (caught) {
         setError(caught instanceof Error ? caught.message : "Unable to load sessions");
@@ -94,7 +92,7 @@ export default function SessionsPage() {
     try {
       const [sessRes, msgRes] = await Promise.all([
         fetch(`${API_BASE_URL}/v1/projects/${getProjectId()}/sessions/${targetId}`),
-        fetch(`${API_BASE_URL}/v1/projects/${getProjectId()}/sessions/${targetId}/messages`),
+        pagedItems<PersistedMessage>(`${API_BASE_URL}/v1/projects/${getProjectId()}/sessions/${targetId}/messages`),
       ]);
 
       if (!sessRes.ok) {
@@ -104,16 +102,14 @@ export default function SessionsPage() {
       const sessData: SessionInfo = await sessRes.json();
       setSelectedSession(sessData);
 
-      if (msgRes.ok) {
-        const msgData: { items: PersistedMessage[] } = await msgRes.json();
+      {
+        const msgData = { items: msgRes };
         setMessages(msgData.items.map((message) => ({
           id: message.id,
           role: message.role,
           content: textFromMessage(message),
           tools: toolsFromMessage(message),
         })));
-      } else {
-        throw new Error(`Unable to load session history (${msgRes.status})`);
       }
       if (sessData.workflow_version_id) {
         const runsResponse = await fetch(`${API_BASE_URL}/v1/projects/${getProjectId()}/sessions/${targetId}/workflow-runs`);

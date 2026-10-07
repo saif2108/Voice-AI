@@ -130,17 +130,22 @@ class DeploymentService:
             raise NotFoundError("Deployment not found")
         return row
 
-    def list_deployments(self, project_id: UUID) -> list[DeploymentRow]:
+    def list_deployments(
+        self, project_id: UUID, *, limit: int = 100, offset: int = 0
+    ) -> list[DeploymentRow]:
         return list(
             self.sql.scalars(
                 select(DeploymentRow)
                 .where(DeploymentRow.project_id == project_id)
-                .order_by(DeploymentRow.updated_at.desc())
-                .limit(100)
+                .order_by(DeploymentRow.updated_at.desc(), DeploymentRow.id)
+                .offset(offset)
+                .limit(limit)
             ).all()
         )
 
-    def history(self, project_id: UUID, deployment_id: UUID) -> list[DeploymentRevisionRow]:
+    def history(
+        self, project_id: UUID, deployment_id: UUID, *, limit: int = 100, offset: int = 0
+    ) -> list[DeploymentRevisionRow]:
         self.get(project_id, deployment_id)
         return list(
             self.sql.scalars(
@@ -150,6 +155,8 @@ class DeploymentService:
                     DeploymentRevisionRow.deployment_id == deployment_id,
                 )
                 .order_by(DeploymentRevisionRow.revision.desc())
+                .offset(offset)
+                .limit(limit)
             ).all()
         )
 

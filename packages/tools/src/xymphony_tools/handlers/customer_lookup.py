@@ -86,18 +86,27 @@ def create_customer_lookup_tool(customers: list[dict[str, Any]] | None = None) -
 
     return Tool(
         name="customer_lookup",
-        description="Looks up customer profile, account details, and subscription status by customer ID, email, or phone number.",
+        description=(
+            "Looks up customer profile, account details, and subscription status "
+            "by customer ID, email, or phone number."
+        ),
         parameters={
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Identifier to search for (e.g., customer ID, email address, or phone number).",
+                    "description": (
+                        "Identifier to search for (e.g., customer ID, email address, "
+                        "or phone number)."
+                    ),
                 },
                 "lookup_by": {
                     "type": "string",
                     "enum": ["id", "email", "phone"],
-                    "description": "Explicit identifier field to search. Defaults to searching all identifiers.",
+                    "description": (
+                        "Explicit identifier field to search. "
+                        "Defaults to searching all identifiers."
+                    ),
                 },
             },
             "required": ["query"],

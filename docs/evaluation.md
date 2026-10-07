@@ -1,57 +1,25 @@
-# Evaluation and Simulation
+# Evaluations
 
-**Status:** Phase 0. **Not P1.** Horizon: **LATER** (Beta) for eval; simulation lab alongside or just after.
+Project-scoped datasets contain up to 20 deterministic cases. A queued run pins a
+published agent/workflow version and executes through the same AgentRuntime as text
+and voice, including configured knowledge and policy-approved tools. Graders include
+exact/normalized text, facts, JSON and tool argument checks supported by the API.
+Unsafe tools are rejected for evaluation rather than executed under weaker policy.
 
-Agents are not “up” because HTTP 200.
+Run creation returns **202** with queued durable state. The dedicated background
+consumer performs work; dashboard polls the run and exposes errors. Default project
+admission allows two queued/running evaluations, worker capacity defaults to one, and
+each evaluation has a 1,200-second deadline. API request lifetime is not the job
+lifetime. Case input, expected criteria, result/error, session and trace are persisted.
 
----
+The job checkpoint persists the case/session before provider execution. Completed
+case results are skipped on recovery; an identical completed receipt can be replayed
+without another provider call. An uncertain side effect is recorded as a case error,
+never blindly repeated. Result plus cleared checkpoint commit together. Partial
+progress survives worker restart. Job ownership/cancellation fences further writes.
 
-## 1. Objects
-
-```
-EvaluationDataset → Scenario (inputs, constraints, expected outcomes)
-  → Execution (against AgentVersion)
-  → Trace (session events)
-  → Score[] from Evaluator
-  → Metric aggregates
-```
-
-**Evaluators:** deterministic (regex, tool-arg equality, JSON path), LLM-as-judge (via LLM port + rubric schema), human.
-
----
-
-## 2. Dimensions
-
-Task success, response quality, tool correctness, policy adherence, hallucination (grounding vs retrieval), retrieval quality, latency, cost, interruption handling, workflow correctness, escalation correctness.
-
----
-
-## 3. Regression
-
-CI **LATER**: curated dataset, fail PR if `task_success` drops > threshold (**TBD**) on pinned AgentVersion fixtures with **fake tools**.
-
----
-
-## 4. Simulation lab
-
-AI **user simulator** is a separate AgentVersion with goals like “interrupt”, “be ambiguous”, “solicit policy violation.”
-
-```
-Simulator Session ↔ Target Agent Session
-  (same event model; channel=simulation)
-→ scores
-```
-
-Must not use production write tools; bind **sandbox tool adapters**.
-
----
-
-## 5. “Optimize agent” (LATER)
-
-Reads eval + observability; proposes new draft AgentVersion (model, routing, context). Human apply.
-
----
-
-## 6. Why design now
-
-Traces (`turn_id`, tools, retrieval) must be **stable** so later judges can consume them. P1 event envelope is the eval API.
+Inspect `/v1/projects/{project}/evaluations/runs/{run}` and `/results`; job cancel/retry
+uses the project-scoped jobs endpoint. Terminal evaluation artifacts are retained by
+default. Explicit EVALUATION_RETENTION_DAYS enables bounded cleanup of terminal
+runs/results without deleting conversations. Test adapters in stress/CI runs must be
+reported as deterministic adapters; a passing simulated run is not real provider proof.

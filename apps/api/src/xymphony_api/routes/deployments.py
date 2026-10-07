@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session as SqlSession
@@ -30,10 +30,12 @@ router = APIRouter(
 
 class DeploymentList(BaseModel):
     items: list[DeploymentView]
+    next_offset: int | None = None
 
 
 class DeploymentHistory(BaseModel):
     items: list[DeploymentRevisionView]
+    next_offset: int | None = None
 
 
 class DeploymentStatus(BaseModel):
@@ -57,6 +59,7 @@ class WorkerStatus(BaseModel):
 
 class WorkerList(BaseModel):
     items: list[WorkerStatus]
+    next_offset: int | None = None
 
 
 @router.post("/deployments", response_model=DeploymentView, status_code=status.HTTP_201_CREATED)
@@ -72,12 +75,16 @@ def create_deployment(
 
 
 @router.get("/deployments", response_model=DeploymentList)
-def list_deployments(project_id: UUID, sql: SqlSession = Depends(get_db_session)) -> DeploymentList:
+def list_deployments(
+    project_id: UUID,
+    sql: SqlSession = Depends(get_db_session),
+    limit: int = Query(default=100, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> DeploymentList:
+    rows = DeploymentService(sql).list_deployments(project_id, limit=limit + 1, offset=offset)
     return DeploymentList(
-        items=[
-            DeploymentView.model_validate(row)
-            for row in DeploymentService(sql).list_deployments(project_id)
-        ]
+        items=[DeploymentView.model_validate(row) for row in rows[:limit]],
+        next_offset=offset + limit if len(rows) > limit else None,
     )
 
 
@@ -90,13 +97,16 @@ def get_deployment(
 
 @router.get("/deployments/{deployment_id}/history", response_model=DeploymentHistory)
 def deployment_history(
-    project_id: UUID, deployment_id: UUID, sql: SqlSession = Depends(get_db_session)
+    project_id: UUID,
+    deployment_id: UUID,
+    sql: SqlSession = Depends(get_db_session),
+    limit: int = Query(default=100, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
 ) -> DeploymentHistory:
+    rows = DeploymentService(sql).history(project_id, deployment_id, limit=limit + 1, offset=offset)
     return DeploymentHistory(
-        items=[
-            DeploymentRevisionView.model_validate(row)
-            for row in DeploymentService(sql).history(project_id, deployment_id)
-        ]
+        items=[DeploymentRevisionView.model_validate(row) for row in rows[:limit]],
+        next_offset=offset + limit if len(rows) > limit else None,
     )
 
 
@@ -163,18 +173,25 @@ def rollback_deployment(
 
 
 @router.get("/workers", response_model=WorkerList)
-def list_workers(project_id: UUID, sql: SqlSession = Depends(get_db_session)) -> WorkerList:
+def list_workers(
+    project_id: UUID,
+    sql: SqlSession = Depends(get_db_session),
+    limit: int = Query(default=100, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> WorkerList:
     now = datetime.now(UTC)
     workers = sql.scalars(
         select(WorkerRow)
         .where(WorkerRow.project_id == project_id)
-        .order_by(WorkerRow.heartbeat_at.desc())
-        .limit(100)
+        .order_by(WorkerRow.heartbeat_at.desc(), WorkerRow.id)
+        .offset(offset)
+        .limit(limit + 1)
     ).all()
     assignments = sql.execute(
         select(WorkerAssignmentRow.worker_id, WorkerAssignmentRow.session_id).where(
             WorkerAssignmentRow.project_id == project_id,
             WorkerAssignmentRow.lease_expires_at > now,
+            WorkerAssignmentRow.worker_id.in_([row.id for row in workers[:limit]]),
         )
     ).all()
     by_worker: dict[UUID, list[UUID]] = {}
@@ -192,6 +209,7 @@ def list_workers(project_id: UUID, sql: SqlSession = Depends(get_db_session)) ->
                 stale=row.lease_expires_at <= now,
                 assigned_session_ids=by_worker.get(row.id, []),
             )
-            for row in workers
-        ]
+            for row in workers[:limit]
+        ],
+        next_offset=offset + limit if len(workers) > limit else None,
     )

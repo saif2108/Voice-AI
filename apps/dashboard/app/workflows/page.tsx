@@ -8,7 +8,7 @@ import {
 } from "@xyflow/react";
 import { Plus, Save, Send, Trash2 } from "lucide-react";
 import DashboardShell from "../components/dashboard-shell";
-import { API_BASE_URL, getProjectId, responseError } from "../lib/api";
+import { API_BASE_URL, getProjectId, pagedItems, responseError } from "../lib/api";
 
 type NodeType = "start" | "end" | "llm" | "tool" | "rag" | "condition" | "transform";
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
@@ -116,7 +116,7 @@ export default function WorkflowsPage() {
   }
 
   const loadWorkflow = useCallback(async (workflow: Workflow) => {
-    const result = await request<{ items: Version[] }>(`${base}/${workflow.id}/versions`);
+    const result = { items: await pagedItems<Version>(`${base}/${workflow.id}/versions`) };
     setWorkflowId(workflow.id);
     setName(workflow.name);
     setDescription(workflow.description);
@@ -137,7 +137,7 @@ export default function WorkflowsPage() {
     setValidation([]);
     setError("");
     setNotice("");
-  }, [base, request]);
+  }, [base]);
 
   useEffect(() => {
     let cancelled = false;
@@ -145,7 +145,7 @@ export default function WorkflowsPage() {
       try {
         if (!getProjectId()) throw new Error("Select a project before opening workflows.");
         const [list, members] = await Promise.all([
-          request<{ items: Workflow[] }>(base),
+          pagedItems<Workflow>(base).then((items) => ({ items })),
           request<Member[]>(`${API_BASE_URL}/v1/projects/${getProjectId()}/memberships`),
         ]);
         if (cancelled) return;

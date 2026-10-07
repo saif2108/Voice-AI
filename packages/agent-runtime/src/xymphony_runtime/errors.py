@@ -25,3 +25,7 @@ class StaleTurnEventError(RuntimeError):
 
 class ContextBudgetExceededError(RuntimeError):
     """System instructions or current user input exceed the context budget."""
+
+
+class KnowledgeUnavailableError(RuntimeError):
+    """Required knowledge could not be retrieved; no ungrounded answer is allowed."""

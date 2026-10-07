@@ -66,7 +66,6 @@ from xymphony_contracts.session import Session as SessionContract
 from xymphony_contracts.workflow import WorkflowGraph, WorkflowNodeType
 from xymphony_providers.groq_llm import groq_model_available
 from xymphony_providers.registry import normalize_llm_provider_key
-from xymphony_rag.chunking import chunk_text
 
 logger = get_logger(__name__)
 
@@ -182,6 +181,7 @@ class AgentService:
             status=AgentVersionStatus.DRAFT,
             instructions=body.instructions,
             personality=body.personality,
+            require_knowledge=body.require_knowledge,
             locale=body.locale,
             llm=body.llm,
             stt=body.stt,
@@ -199,6 +199,7 @@ class AgentService:
             status=snapshot.status.value,
             instructions=snapshot.instructions,
             personality=snapshot.personality,
+            require_knowledge=snapshot.require_knowledge,
             locale=snapshot.locale,
             llm=snapshot.llm.model_dump(mode="json"),
             stt=snapshot.stt.model_dump(mode="json"),
@@ -231,7 +232,9 @@ class AgentService:
         logger.info("agent_version_created", extra={"agent_id": str(agent.id)})
         return version_to_contract(row)
 
-    def list_versions(self, project_id: UUID, agent_id: UUID, *, limit: int) -> list[AgentVersion]:
+    def list_versions(
+        self, project_id: UUID, agent_id: UUID, *, limit: int, offset: int = 0
+    ) -> list[AgentVersion]:
         project = self.require_project(project_id)
         agent = self._agents.get_in_project(
             project_id=project.id, organization_id=project.organization_id, agent_id=agent_id
@@ -243,6 +246,7 @@ class AgentService:
             organization_id=project.organization_id,
             project_id=project.id,
             limit=limit,
+            offset=offset,
         )
         return [version_to_contract(row) for row in rows]
 
@@ -290,6 +294,7 @@ class AgentService:
                 for key, value in {
                     "instructions": body.instructions,
                     "personality": body.personality,
+                    "require_knowledge": body.require_knowledge,
                     "locale": body.locale,
                     "llm": body.llm,
                     "stt": body.stt,
@@ -302,6 +307,7 @@ class AgentService:
         assert updated.config_hash is not None
         row.instructions = updated.instructions
         row.personality = updated.personality
+        row.require_knowledge = updated.require_knowledge
         row.locale = updated.locale
         row.llm = updated.llm.model_dump(mode="json")
         row.stt = updated.stt.model_dump(mode="json")
@@ -324,6 +330,18 @@ class AgentService:
         if row.status == AgentVersionStatus.PUBLISHED.value:
             return version_to_contract(row)
         llm = version_to_contract(row).llm
+        from xymphony_api.config import get_settings
+
+        settings = get_settings()
+        enabled = {normalize_llm_provider_key(key) for key in settings.enabled_llm_providers}
+        if (
+            settings.xymphony_env == "production"
+            and normalize_llm_provider_key(llm.provider_key) not in enabled
+        ):
+            raise ConflictError(
+                "provider_disabled",
+                "Enable the configured LLM provider before publishing this version",
+            )
         expected_hash = row.config_hash
         if normalize_llm_provider_key(llm.provider_key) == "groq":
             self._session.commit()
@@ -341,7 +359,11 @@ class AgentService:
                     "groq_model_unavailable",
                     "The configured Groq model is unavailable to this account",
                 )
-        # No network calls while holding publication locks.
+        # No network calls while holding publication locks. Re-check membership
+        # after the provider validation transaction gap before mutating anything.
+        from xymphony_api.auth import revalidate_write_authorization
+
+        revalidate_write_authorization(self._session)
         self._session.execute(
             select(ProjectRow.id).where(ProjectRow.id == project_id).with_for_update()
         )
@@ -350,6 +372,31 @@ class AgentService:
             return version_to_contract(row)
         if row.status != AgentVersionStatus.DRAFT.value or row.config_hash != expected_hash:
             raise ConflictError("version_changed", "Draft changed during validation; publish again")
+        from xymphony_api.job_models import VersionIndexGenerationRow
+
+        generations = self._session.scalars(
+            select(DocumentRow.active_generation_id)
+            .join(
+                AgentVersionKnowledgeBaseRow,
+                AgentVersionKnowledgeBaseRow.knowledge_base_id == DocumentRow.knowledge_base_id,
+            )
+            .where(AgentVersionKnowledgeBaseRow.agent_version_id == row.id)
+        ).all()
+        if any(generation is None for generation in generations):
+            raise ConflictError(
+                "knowledge_not_indexed", "Wait for attached documents to finish indexing"
+            )
+        if row.require_knowledge and not generations:
+            raise ConflictError(
+                "knowledge_required", "Attach and index knowledge before publishing this version"
+            )
+        self._session.add_all(
+            [
+                VersionIndexGenerationRow(agent_version_id=row.id, generation_id=generation)
+                for generation in generations
+                if generation is not None
+            ]
+        )
         row.status = AgentVersionStatus.PUBLISHED.value
         row.published_at = datetime.now(tz=UTC)
         self._session.flush()
@@ -628,12 +675,15 @@ class SessionService:
             self._sessions.update(row)
         return row.livekit_room
 
-    def list_sessions(self, project_id: UUID, *, limit: int = 50) -> list[SessionContract]:
+    def list_sessions(
+        self, project_id: UUID, *, limit: int = 50, offset: int = 0
+    ) -> list[SessionContract]:
         project = self.require_project(project_id)
         rows = self._sessions.list_in_project(
             project_id=project.id,
             organization_id=project.organization_id,
             limit=limit,
+            offset=offset,
         )
         return [session_to_contract(row) for row in rows]
 
@@ -653,7 +703,9 @@ class SessionService:
         self._sessions.update(row)
         return session_to_contract(row)
 
-    def list_messages(self, project_id: UUID, session_id: UUID) -> list[Message]:
+    def list_messages(
+        self, project_id: UUID, session_id: UUID, *, limit: int = 200, offset: int = 0
+    ) -> list[Message]:
         project = self.require_project(project_id)
         row = self._sessions.get(
             session_id,
@@ -665,6 +717,9 @@ class SessionService:
         rows = self._conversation.list_for_session(
             session_id,
             organization_id=project.organization_id,
+            limit=limit,
+            offset=offset,
+            recent=False,
         )
         return [message_to_contract(item) for item in rows]
 
@@ -962,12 +1017,17 @@ class KnowledgeBaseService:
     def list_knowledge_bases(
         self,
         project_id: UUID,
+        *,
+        limit: int = 50,
+        offset: int = 0,
     ) -> list[KnowledgeBaseRow]:
         project = self.require_project(project_id)
 
         return self._knowledge_bases.list_in_project(
             project_id=project.id,
             organization_id=project.organization_id,
+            limit=limit,
+            offset=offset,
         )
 
     def attach_to_version(
@@ -1117,6 +1177,7 @@ class DocumentService:
     """Control-plane document management for knowledge bases."""
 
     def __init__(self, session: Session) -> None:
+        self._session = session
         self._knowledge_bases = KnowledgeBaseRepository(session)
         self._documents = DocumentRepository(session)
         self._ingestion = DocumentIngestionService(session)
@@ -1134,6 +1195,31 @@ class DocumentService:
     ) -> DocumentRow:
         knowledge_base = self.require_knowledge_base(knowledge_base_id)
 
+        from xymphony_api.config import get_settings
+
+        settings = get_settings()
+        self._session.execute(
+            select(ProjectRow.id)
+            .where(ProjectRow.id == knowledge_base.project_id)
+            .with_for_update()
+        )
+        count, stored = self._session.execute(
+            select(
+                func.count(DocumentRow.id),
+                func.coalesce(func.sum(func.octet_length(DocumentRow.content)), 0),
+            )
+            .join(KnowledgeBaseRow, KnowledgeBaseRow.id == DocumentRow.knowledge_base_id)
+            .where(KnowledgeBaseRow.project_id == knowledge_base.project_id)
+        ).one()
+        if (
+            count >= settings.project_document_limit
+            or stored + len(body.content.encode()) > settings.project_knowledge_bytes
+        ):
+            raise AppError(
+                code="knowledge_quota_exceeded",
+                message="Project knowledge limit reached",
+                status_code=429,
+            )
         document = self._documents.create(
             knowledge_base_id=knowledge_base.id,
             name=body.name,
@@ -1165,6 +1251,7 @@ class DocumentService:
 
 class DocumentIngestionService:
     def __init__(self, session: Session) -> None:
+        self._session = session
         self._documents = DocumentRepository(session)
         self._chunks = DocumentChunkRepository(session)
 
@@ -1177,46 +1264,7 @@ class DocumentIngestionService:
         if document is None:
             raise NotFoundError("Document not found")
 
-        # Make ingestion idempotent: replace existing chunks if the
-        # document is ingested again.
-        self._chunks.delete_for_document(document_id=document.id)
+        from xymphony_api.index_jobs import enqueue_index
 
-        chunks = chunk_text(document.content)
-
-        if not chunks:
-            raise AppError(
-                code="document_empty",
-                message="Document must contain readable text.",
-                status_code=422,
-            )
-
-        from xymphony_api.text_turn import _embedding_provider
-
-        try:
-            embeddings = _embedding_provider().embed_many(chunks)
-        except Exception as exc:
-            raise AppError(
-                code="embedding_unavailable",
-                status_code=503,
-                message="Document indexing failed: the embedding model is unavailable. "
-                "Check the API embedding environment and model cache.",
-            ) from exc
-
-        chunk_data = [
-            (index, content, embedding)
-            for index, (content, embedding) in enumerate(zip(chunks, embeddings, strict=True))
-        ]
-
-        self._chunks.create_many(
-            document_id=document.id,
-            chunks=chunk_data,
-        )
-
-        # Populate PostgreSQL full-text search vectors.
-        for chunk in self._chunks.list_for_document(document_id=document.id):
-            chunk.search_vector = func.to_tsvector(
-                "english",
-                chunk.content,
-            )
-
+        enqueue_index(self._session, document)
         return document

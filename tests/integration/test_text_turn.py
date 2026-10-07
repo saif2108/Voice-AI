@@ -4,6 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.integration.conftest import BINDING
+from tests.integration.job_helpers import drain_jobs
 from xymphony_contracts.llm import LLMRole, LLMToolCall
 from xymphony_providers.fake_llm import FakeLLMProvider, FakeLLMResponse
 
@@ -78,6 +79,7 @@ def test_text_turn_loads_attached_knowledge_into_runtime_context(
         json={"name": "Color", "content": "The secret product color is violet."},
     )
     assert document.status_code == 201
+    drain_jobs()
     attached = client.post(
         f"/v1/projects/{project_id}/agents/{agent_id}/versions/{version_id}/knowledge-bases",
         json={"knowledge_base_id": knowledge_base["id"]},

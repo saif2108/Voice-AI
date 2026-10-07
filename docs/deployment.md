@@ -1,67 +1,59 @@
 # Deployment
 
-**Status:** Phase 0. **P1 target:** Docker Compose on one machine. **Not Kubernetes.**
+M4 packaging uses independently supervised API, dashboard, voice worker and background
+worker services, PostgreSQL/pgvector and external LiveKit Cloud/provider APIs.
+See [production architecture](production-architecture.md) for execution guarantees.
 
----
+## Prepare
 
-## 1. Environments
+Copy `.env.production.example` to an untracked deployment environment file and supply
+real credentials using deployment tooling. Set `DATABASE_URL` to the Compose
+`postgres` service, not `localhost`; URL-encode password characters. Supply explicit
+HTTPS browser/API URLs and an operator metrics token. Terminate HTTPS through a
+reverse proxy: Compose publishes API/dashboard only on loopback. Set proxy limits
+consistently with the 12 MiB request/10 MiB file limits and restrict metrics access.
 
-| Env | NOW | Later |
-| --- | --- | --- |
-| Laptop Compose | Yes | Yes |
-| Single VM Compose/systemd | Possible | Staging |
-| Kubernetes | No | When ops pain is real |
+```powershell
+$env:XYMPHONY_ENV_FILE = 'C:/private/xymphony.env.production'
+docker compose --env-file $env:XYMPHONY_ENV_FILE -f docker-compose.production.yml config --quiet
+docker compose --env-file $env:XYMPHONY_ENV_FILE -f docker-compose.production.yml build
+```
 
----
+Python and Node base images and uv are pinned to verified digests. Python uses the
+frozen uv lock; dashboard uses npm ci and the pinned Next version with Webpack
+standalone output. Application services run without root. Python images currently
+include upstream locked CUDA/Torch packages even for CPU operation, so allow substantial
+build disk/download space. The English embedding model has a pinned commit and a
+persistent cache; first use may download it. Bake/warm the cache before admitting
+knowledge-dependent traffic. A cold container build is not an external model smoke test.
 
-## 2. Compose services (Phase 1+)
+## Rollout order
 
-`dashboard`, `api`, `runtime-worker`, `arq-worker` (NEAR), `postgres`, `redis`, `minio` (NEAR), `livekit`, optionally `caddy`.
+1. Verify an off-host backup and rehearse restoration to a fresh isolated database.
+2. Start PostgreSQL and wait for `pg_isready`.
+3. Run **one** migration service. Its advisory lock refuses a racing migration runner.
+4. Verify the expected revision and vector, then start API and check `/v1/ready`.
+5. Start voice/background workers and confirm their lease health checks.
+6. Start dashboard built with its public API URL. Exercise authenticated text, upload,
+   grounded RAG, tools and voice with the actual deployment provider accounts.
 
-LiveKit Cloud is an allowed alternative to local LiveKit **if** the MediaTransport adapter remains the only coupling ([ADR-001](decisions/ADR-001-use-livekit.md)).
+```powershell
+docker compose --env-file $env:XYMPHONY_ENV_FILE -f docker-compose.production.yml up -d postgres
+docker compose --env-file $env:XYMPHONY_ENV_FILE -f docker-compose.production.yml run --rm migrate
+docker compose --env-file $env:XYMPHONY_ENV_FILE -f docker-compose.production.yml up -d api voice-worker background-worker dashboard
+```
 
----
+Readiness checks exact schema compatibility. Deploy application and worker code that
+supports the new schema together. Automatic migrations from API replicas are disabled.
+Back up before upgrade; never automatically downgrade or destroy a failed database.
+The migration service logs the applied revisions. See [failure recovery](failure-recovery.md).
 
-## 3. Product deployment channels (agents)
+Resource limits and process capacities are defaults to validate under your workload.
+Scale workers only within summed PostgreSQL/provider account budgets. `docker compose
+stop` delivers graceful signals before its timeout; forced kill relies on lease recovery.
+This single-host Compose setup does **not** prove high availability or zero-downtime
+rolling rollout. Use a load balancer, independently warmed replicas and a validated
+compatible schema rollout before making those claims.
 
-| Channel | Horizon |
-| --- | --- |
-| Playground (browser) | NOW |
-| Web embed | LATER |
-| Public API / SDK | LATER |
-| Mobile | VISION |
-| Telephony SIP/PSTN | VISION |
-
-Architecture: Channel is a field on Deployment/Session, not a fork of the runtime. Telephony will be another MediaTransport adapter, not a new agent model.
-
----
-
-## 4. Config change vs live sessions
-
-Deployments point at AgentVersion. Active sessions pinned. Rollback = move pointer; old calls finish on old snapshot.
-
-Shadow **LATER:** duplicate events to a shadow version without user audio out.
-
----
-
-## 5. Self-host / hybrid (VISION)
-
-Same Compose/Helm **later**. Requirements: BYO keys, no mandatory Xymphony cloud. Do not encode cloud-only APIs in contracts.
-
----
-
-## 6. Async jobs
-
-**Choice: ARQ + Redis** ([ADR-007](decisions/ADR-007-async-jobs.md)). Ingest, embed, eval, retention deletes.
-
----
-
-## 7. Scale
-
-Add `runtime-worker` replicas; LiveKit assigns jobs. Postgres primary. Redis. No Kafka NOW.
-
----
-
-## 8. Failure
-
-Compose restart: in-memory sessions die (P1 acceptable). LATER: resume from Postgres transcript.
+Production dependency audit is separate from full development-tool audit; see the M4
+validation report for measured build/test results and remaining security advisories.

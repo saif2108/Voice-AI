@@ -1,6 +1,8 @@
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from time import perf_counter
 from uuid import uuid4
 
 from dotenv import load_dotenv
@@ -13,6 +15,7 @@ from starlette.responses import Response
 from xymphony_api.config import get_settings
 from xymphony_api.db import get_engine, reset_engine
 from xymphony_api.errors import register_exception_handlers
+from xymphony_api.ingress import BodyLimitMiddleware
 from xymphony_api.logging import configure_logging
 from xymphony_api.routes.agents import router as agents_router
 from xymphony_api.routes.auth import router as auth_router
@@ -23,8 +26,10 @@ from xymphony_api.routes.documents import router as documents_router
 from xymphony_api.routes.evaluations import router as evaluations_router
 from xymphony_api.routes.execution import router as execution_router
 from xymphony_api.routes.health import router as health_router
+from xymphony_api.routes.jobs import router as jobs_router
 from xymphony_api.routes.knowledge_bases import router as knowledge_bases_router
 from xymphony_api.routes.memberships import router as memberships_router
+from xymphony_api.routes.metrics import router as metrics_router
 from xymphony_api.routes.overview import router as overview_router
 from xymphony_api.routes.sessions import router as sessions_router
 from xymphony_api.routes.tools import router as tools_router
@@ -33,7 +38,16 @@ from xymphony_api.routes.workflows import router as workflows_router
 
 class RequestIdMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        request_id = request.headers.get("x-request-id", str(uuid4()))
+        supplied_id = request.headers.get("x-request-id", "")
+        request_id = (
+            supplied_id
+            if 0 < len(supplied_id) <= 128
+            and all(
+                character.isascii() and (character.isalnum() or character in "-_.")
+                for character in supplied_id
+            )
+            else str(uuid4())
+        )
         trace_id = uuid4().hex
         request.state.request_id = request_id
         request.state.trace_id = trace_id
@@ -47,6 +61,7 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
         except Exception:
             logging.getLogger(__name__).warning("http_trace_start_failed", exc_info=True)
             scope = None
+        started = perf_counter()
         try:
             response = await call_next(request)
         finally:
@@ -55,6 +70,9 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
                     scope.__exit__(None, None, None)
                 except Exception:
                     logging.getLogger(__name__).warning("http_trace_finish_failed", exc_info=True)
+        from xymphony_api.metrics_state import http
+
+        http(response.status_code, perf_counter() - started)
         response.headers["x-request-id"] = request_id
         response.headers["x-trace-id"] = trace_id
         return response
@@ -71,6 +89,9 @@ def create_app() -> FastAPI:
         try:
             yield
         finally:
+            from xymphony_api.telemetry import shutdown
+
+            await asyncio.to_thread(shutdown)
             reset_engine()
 
     app = FastAPI(title="Xymphony Voice API", version="0.1.0", lifespan=lifespan)
@@ -82,8 +103,11 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     app.add_middleware(RequestIdMiddleware)
+    app.add_middleware(BodyLimitMiddleware, limit=settings.request_body_bytes)
     register_exception_handlers(app)
     app.include_router(health_router)
+    app.include_router(jobs_router)
+    app.include_router(metrics_router)
     app.include_router(auth_router)
     app.include_router(agents_router)
     app.include_router(sessions_router)

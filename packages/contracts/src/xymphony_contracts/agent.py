@@ -55,6 +55,7 @@ class AgentVersion(BaseModel):
     status: AgentVersionStatus = AgentVersionStatus.DRAFT
     instructions: str = Field(min_length=1, max_length=32_000)
     personality: str = Field(default="", max_length=8_000)
+    require_knowledge: bool = False
     locale: str = Field(default="en", min_length=2, max_length=16)
     llm: LLMBinding
     stt: STTBinding
@@ -131,6 +132,8 @@ class AgentVersion(BaseModel):
             "tts": self.tts.model_dump(mode="json"),
             "tools": [t.model_dump(mode="json") for t in self.tools],
         }
+        if self.require_knowledge:
+            payload["require_knowledge"] = True
         encoded = dumps(payload, sort_keys=True, separators=(",", ":")).encode()
         return sha256(encoded).hexdigest()
 

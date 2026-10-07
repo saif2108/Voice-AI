@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, Query, Response, status
 
 from xymphony_api.auth import require_project_access
 from xymphony_api.deps import get_agent_service, optional_cursor, pagination_limit
@@ -15,7 +15,11 @@ from xymphony_api.schemas import (
 from xymphony_api.services import AgentService
 from xymphony_contracts import Agent, AgentVersion
 
-router = APIRouter(prefix="/v1/projects/{project_id}", tags=["agents"], dependencies=[Depends(require_project_access)])
+router = APIRouter(
+    prefix="/v1/projects/{project_id}",
+    tags=["agents"],
+    dependencies=[Depends(require_project_access)],
+)
 
 
 @router.post("/agents", response_model=Agent, status_code=status.HTTP_201_CREATED)
@@ -87,9 +91,14 @@ def list_versions(
     agent_id: UUID,
     service: AgentService = Depends(get_agent_service),
     limit: int = Depends(pagination_limit),
+    offset: int = Query(default=0, ge=0),
 ) -> AgentVersionListResponse:
-    items = service.list_versions(project_id, agent_id, limit=limit)
-    return AgentVersionListResponse(items=items, next_cursor=None)
+    items = service.list_versions(project_id, agent_id, limit=limit + 1, offset=offset)
+    return AgentVersionListResponse(
+        items=items[:limit],
+        next_cursor=None,
+        next_offset=offset + limit if len(items) > limit else None,
+    )
 
 
 @router.get("/agents/{agent_id}/versions/{version_id}", response_model=AgentVersion)

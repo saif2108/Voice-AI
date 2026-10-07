@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import DashboardShell from "../components/dashboard-shell";
-import { projectRequest } from "../lib/api";
+import { projectPagedRequest, projectRequest } from "../lib/api";
 import { useProjectWriteAccess } from "../lib/m3";
 
 type Dataset = { id: string; name: string; description: string };
@@ -50,9 +50,9 @@ export default function EvaluationsPage() {
     setLoading(true); setError("");
     try {
       const [datasetsData, agentsData, deploymentsData] = await Promise.all([
-        projectRequest<{ items: Dataset[] }>("/evaluations/datasets"),
-        projectRequest<{ items: Agent[] }>("/agents"),
-        projectRequest<{ items: Deployment[] }>("/deployments"),
+        projectPagedRequest<Dataset>("/evaluations/datasets"),
+        projectPagedRequest<Agent>("/agents"),
+        projectPagedRequest<Deployment>("/deployments"),
       ]);
       setDatasets(datasetsData.items); setAgents(agentsData.items); setDeployments(deploymentsData.items);
       setDatasetId((current) => current || datasetsData.items[0]?.id || "");
@@ -68,8 +68,8 @@ export default function EvaluationsPage() {
     if (!id) return;
     try {
       const [caseData, runData] = await Promise.all([
-        projectRequest<{ items: Case[] }>(`/evaluations/datasets/${id}/cases`),
-        projectRequest<{ items: Run[] }>(`/evaluations/datasets/${id}/runs`),
+        projectPagedRequest<Case>(`/evaluations/datasets/${id}/cases`),
+        projectPagedRequest<Run>(`/evaluations/datasets/${id}/runs`),
       ]);
       setCases(caseData.items); setRuns(runData.items);
       setRunId((current) => runData.items.some((item) => item.id === current) ? current : runData.items[0]?.id || "");
@@ -79,9 +79,15 @@ export default function EvaluationsPage() {
   useEffect(() => { void loadDataset(datasetId); }, [datasetId, loadDataset]);
 
   useEffect(() => {
+    if (!datasetId || !runs.some((run) => ["queued", "running"].includes(run.status))) return;
+    const interval = window.setInterval(() => { void loadDataset(datasetId); }, 2000);
+    return () => window.clearInterval(interval);
+  }, [datasetId, runs, loadDataset]);
+
+  useEffect(() => {
     if (!agentId) return;
     let active = true;
-    projectRequest<{ items: Version[] }>(`/agents/${agentId}/versions`)
+    projectPagedRequest<Version>(`/agents/${agentId}/versions`)
       .then((data) => { if (active) { const published = data.items.filter((item) => item.status === "published"); setVersions(published); setVersionId(published[0]?.id ?? ""); } })
       .catch((caught) => { if (active) setError(caught instanceof Error ? caught.message : "Unable to load agent versions"); });
     return () => { active = false; };
@@ -90,7 +96,7 @@ export default function EvaluationsPage() {
   useEffect(() => {
     if (!runId) return;
     let active = true;
-    projectRequest<{ items: Result[] }>(`/evaluations/runs/${runId}/results`)
+    projectPagedRequest<Result>(`/evaluations/runs/${runId}/results`)
       .then((data) => { if (active) setResults(data.items); })
       .catch((caught) => { if (active) setError(caught instanceof Error ? caught.message : "Unable to load results"); });
     return () => { active = false; };
@@ -133,7 +139,7 @@ export default function EvaluationsPage() {
         method: "POST", body: JSON.stringify(target),
       });
       await loadDataset(datasetId); setRunId(run.id);
-      setNotice(`Evaluation finished: ${run.passed} passed, ${run.failed} failed, ${run.errors} errors.`);
+      setNotice("Evaluation queued. Runs and results update as the background worker completes cases.");
     } catch (caught) { setError(caught instanceof Error ? caught.message : "Unable to run evaluation"); }
     finally { setBusy(false); }
   }

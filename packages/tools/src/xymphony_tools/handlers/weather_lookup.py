@@ -110,7 +110,10 @@ def create_weather_lookup_tool() -> Tool:
     """Create a configured Tool instance for weather lookup."""
     return Tool(
         name="weather_lookup",
-        description="Retrieves current weather conditions, temperature, humidity, and wind speed for a specified city.",
+        description=(
+            "Retrieves current weather conditions, temperature, humidity, "
+            "and wind speed for a specified city."
+        ),
         parameters={
             "type": "object",
             "properties": {
@@ -121,7 +124,9 @@ def create_weather_lookup_tool() -> Tool:
                 "units": {
                     "type": "string",
                     "enum": ["celsius", "fahrenheit"],
-                    "description": "Temperature units (celsius or fahrenheit). Defaults to celsius.",
+                    "description": (
+                        "Temperature units (celsius or fahrenheit). Defaults to celsius."
+                    ),
                 },
             },
             "required": ["city"],

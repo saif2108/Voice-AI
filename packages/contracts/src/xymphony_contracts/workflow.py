@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from json import dumps
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 
 class WorkflowVersionStatus(StrEnum):
@@ -54,8 +55,31 @@ class WorkflowEdge(BaseModel):
 class WorkflowGraph(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    nodes: tuple[WorkflowNode, ...] = ()
-    edges: tuple[WorkflowEdge, ...] = ()
+    nodes: tuple[WorkflowNode, ...] = Field(default=(), max_length=200)
+    edges: tuple[WorkflowEdge, ...] = Field(default=(), max_length=400)
+
+    @field_validator("nodes", "edges")
+    @classmethod
+    def bounded_configuration(
+        cls, values: tuple[WorkflowNode, ...] | tuple[WorkflowEdge, ...]
+    ) -> tuple[WorkflowNode, ...] | tuple[WorkflowEdge, ...]:
+        serialized = [value.model_dump(mode="json") for value in values]
+        if len(dumps(serialized, ensure_ascii=False).encode()) > 262144:
+            raise ValueError("workflow configuration exceeds 256 KiB")
+
+        def depth(value: JsonValue, level: int = 0) -> None:
+            if level > 16:
+                raise ValueError("workflow configuration exceeds maximum nesting depth")
+            if isinstance(value, dict):
+                for child in value.values():
+                    depth(child, level + 1)
+            elif isinstance(value, list):
+                for child in value:
+                    depth(child, level + 1)
+
+        for value in serialized:
+            depth(value)
+        return values
 
 
 class Workflow(BaseModel):

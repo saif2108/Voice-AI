@@ -89,12 +89,14 @@ def test_registry_groq_missing_key_raises(monkeypatch: pytest.MonkeyPatch) -> No
         create_llm_provider("groq", model="llama-3.3-70b-versatile")
 
 
-def test_registry_respects_groq_model_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_registry_preserves_published_model_despite_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("GROQ_API_KEY", _SECRET)
     monkeypatch.setenv("GROQ_MODEL", "mixtral-8x7b-32768")
     provider = create_llm_provider("groq", model="llama-3.3-70b-versatile")
     assert isinstance(provider, GroqLLMProvider)
-    assert provider._model == "mixtral-8x7b-32768"
+    assert provider._model == "llama-3.3-70b-versatile"
 
 
 @pytest.mark.asyncio

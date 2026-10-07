@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, Query, Response, status
 
 from xymphony_api.auth import require_project_access
 from xymphony_api.deps import get_knowledge_base_service
@@ -44,9 +44,13 @@ def create_knowledge_base(
 def list_knowledge_bases(
     project_id: UUID,
     service: KnowledgeBaseService = Depends(get_knowledge_base_service),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
 ) -> KnowledgeBaseListResponse:
+    rows = service.list_knowledge_bases(project_id, limit=limit + 1, offset=offset)
     return KnowledgeBaseListResponse(
-        items=[_response(row) for row in service.list_knowledge_bases(project_id)]
+        items=[_response(row) for row in rows[:limit]],
+        next_offset=offset + limit if len(rows) > limit else None,
     )
 
 

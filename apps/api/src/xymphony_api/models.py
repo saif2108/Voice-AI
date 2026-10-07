@@ -150,6 +150,9 @@ class AgentVersionRow(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="draft")
     instructions: Mapped[str] = mapped_column(Text, nullable=False)
     personality: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    require_knowledge: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     locale: Mapped[str] = mapped_column(String(16), nullable=False, default="en")
     llm: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     stt: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
@@ -595,6 +598,9 @@ class ExecutionOperationRow(Base):
     workflow_node_id: Mapped[str | None] = mapped_column(String(128))
     provider_call_id: Mapped[str | None] = mapped_column(String(64))
     tool_call_id: Mapped[str | None] = mapped_column(String(128))
+    process_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True))
+    worker_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True))
+    assignment_generation: Mapped[int | None] = mapped_column(Integer)
     kind: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -775,6 +781,9 @@ class DocumentRow(Base):
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    active_generation_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("document_index_generations.id", ondelete="SET NULL")
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -801,6 +810,11 @@ class DocumentChunkRow(Base):
         index=True,
     )
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    generation_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("document_index_generations.id", ondelete="CASCADE"),
+        index=True,
+    )
     content: Mapped[str] = mapped_column(Text, nullable=False)
     search_vector: Mapped[Any] = mapped_column(TSVECTOR, nullable=True)
     embedding: Mapped[Any] = mapped_column(Vector(384), nullable=True)

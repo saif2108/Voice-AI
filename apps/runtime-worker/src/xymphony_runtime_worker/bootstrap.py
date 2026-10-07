@@ -324,9 +324,9 @@ def runtime_configs_from_version(
             model=version.llm.model,
             system_instructions=version.compiled_system_prompt(),
             params=dict(version.llm.params),
-            max_input_tokens=_llm_max_input_tokens(version.llm.params),
+            max_input_tokens=min(_llm_max_input_tokens(version.llm.params) or 8192, 64000),
             temperature=_llm_temperature(version.llm.params),
-            max_output_tokens=_llm_max_output_tokens(version.llm.params),
+            max_output_tokens=min(_llm_max_output_tokens(version.llm.params) or 4096, 8192),
             top_p=_llm_top_p(version.llm.params),
         ),
         STTRuntimeConfig(
@@ -372,7 +372,9 @@ def create_providers_from_version(
             "tts_provider_key": tts_config.provider_key,
         },
     )
-    return resolved_llm, resolved_stt, resolved_tts
+    from xymphony_api.provider_admission import admitted
+
+    return admitted(resolved_llm), admitted(resolved_stt), admitted(resolved_tts)
 
 
 def build_voice_worker(
@@ -435,7 +437,7 @@ def build_voice_worker(
         summary_repository=summary_repository,
         tool_registry=resolved_tool_registry,
         retriever=retriever,
-        rag_config=RAGRuntimeConfig(timeout_seconds=15.0),
+        rag_config=RAGRuntimeConfig(timeout_seconds=15.0, required=agent_version.require_knowledge),
         workflow_graph=workflow_graph,
         workflow_version_id=session.workflow_version_id,
         workflow_run_store=workflow_run_store,

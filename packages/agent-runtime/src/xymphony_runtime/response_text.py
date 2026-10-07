@@ -17,7 +17,7 @@ def _inline(tokens: list[Token]) -> str:
         elif token.type == "image":
             pieces.append(token.content)
         elif token.type == "link_open":
-            links.append((token.attrGet("href") or "", len(pieces)))
+            links.append((str(token.attrGet("href") or ""), len(pieces)))
         elif token.type == "link_close" and links:
             url, start = links.pop()
             label = "".join(pieces[start:])

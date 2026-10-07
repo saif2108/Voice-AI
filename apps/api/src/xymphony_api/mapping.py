@@ -57,6 +57,7 @@ def version_to_contract(row: AgentVersionRow) -> AgentVersion:
         status=AgentVersionStatus(row.status),
         instructions=row.instructions,
         personality=row.personality,
+        require_knowledge=bool(row.require_knowledge),
         locale=row.locale,
         llm=LLMBinding.model_validate(row.llm),
         stt=STTBinding.model_validate(row.stt),

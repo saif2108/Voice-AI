@@ -4,10 +4,11 @@ import { ChangeEvent, DragEvent, FormEvent, useCallback, useEffect, useRef, useS
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { BookOpen, Database, FileText, LoaderCircle, Plus, RefreshCw } from "lucide-react";
-import { API_BASE_URL, getProjectId, responseError } from "../../../lib/api";
+import { API_BASE_URL, getProjectId, pagedItems, responseError } from "../../../lib/api";
+import { useProjectWriteAccess } from "../../../lib/m3";
 
 type KnowledgeBase = { id: string; project_id: string; name: string; description: string; created_at: string };
-type Document = { id: string; name: string; created_at: string; indexed?: boolean; chunk_count?: number };
+type Document = { id: string; name: string; created_at: string; indexed?: boolean; chunk_count?: number; indexing_status?: string; job_id?: string | null };
 type Version = { id: string; version_n: number; status: string };
 type PendingAction = "create-base" | "delete-base" | "ingest-document" | "upload-document" | "association" | null;
 
@@ -29,6 +30,7 @@ function messageFor(error: unknown, fallback: string) {
 }
 
 export default function KnowledgePage() {
+  const { canWrite } = useProjectWriteAccess();
   const { id: agentId } = useParams<{ id: string }>();
   const [bases, setBases] = useState<KnowledgeBase[]>([]);
   const [selectedBase, setSelectedBase] = useState("");
@@ -43,6 +45,8 @@ export default function KnowledgePage() {
   const [associationLoading, setAssociationLoading] = useState(false);
   const [associationError, setAssociationError] = useState("");
   const [documents, setDocuments] = useState<Document[]>([]);
+  const [documentOffset, setDocumentOffset] = useState(0);
+  const [nextDocumentOffset, setNextDocumentOffset] = useState<number | null>(null);
   const [documentsLoading, setDocumentsLoading] = useState(false);
   const [documentsError, setDocumentsError] = useState("");
   const [name, setName] = useState("");
@@ -67,9 +71,7 @@ export default function KnowledgePage() {
     try {
       const projectId = getProjectId();
       if (!projectId) throw new Error("Your project could not be identified. Sign in again and retry.");
-      const response = await fetch(`${API_BASE_URL}/v1/projects/${projectId}/knowledge-bases`);
-      if (!response.ok) throw await responseError(response);
-      const data = await response.json() as { items: KnowledgeBase[] };
+      const data = { items: await pagedItems<KnowledgeBase>(`${API_BASE_URL}/v1/projects/${projectId}/knowledge-bases`) };
       if (!Array.isArray(data.items)) throw new Error("The knowledge-base response was invalid. Please retry.");
       setBases(data.items);
       setSelectedBase((current) => data.items.some((base) => base.id === current) ? current : data.items[0]?.id ?? "");
@@ -122,20 +124,26 @@ export default function KnowledgePage() {
     }
     setDocumentsLoading(true);
     try {
-      const response = await fetch(`${API_BASE_URL}/v1/knowledge-bases/${knowledgeBaseId}/documents`);
+      const response = await fetch(`${API_BASE_URL}/v1/knowledge-bases/${knowledgeBaseId}/documents?limit=50&offset=${documentOffset}`);
       if (!response.ok) throw await responseError(response);
-      const data = await response.json() as { items: Document[] };
+      const data = await response.json() as { items: Document[]; next_offset: number | null };
       if (!Array.isArray(data.items)) throw new Error("The document response was invalid. Please retry.");
-      if (requestId === documentRequestId.current) setDocuments(data.items);
+      if (requestId === documentRequestId.current) { setDocuments(data.items); setNextDocumentOffset(data.next_offset); }
     } catch (error) {
       if (requestId === documentRequestId.current) setDocumentsError(messageFor(error, "Unable to load documents."));
     } finally {
       if (requestId === documentRequestId.current) setDocumentsLoading(false);
     }
-  }, []);
+  }, [documentOffset]);
 
   // eslint-disable-next-line react-hooks/set-state-in-effect -- Reload documents when the selected knowledge base changes.
   useEffect(() => { void loadDocuments(selectedBase); }, [loadDocuments, selectedBase]);
+
+  useEffect(() => {
+    if (!selectedBase || !documents.some((document) => ["queued", "running"].includes(document.indexing_status ?? ""))) return;
+    const interval = window.setInterval(() => { void loadDocuments(selectedBase); }, 2000);
+    return () => window.clearInterval(interval);
+  }, [documents, selectedBase, loadDocuments]);
 
   const loadAttachments = useCallback(async (versionId: string) => {
     const requestId = ++attachmentRequestId.current;
@@ -205,6 +213,7 @@ export default function KnowledgePage() {
       if (!response.ok) throw await responseError(response);
       const created = await response.json() as KnowledgeBase;
       setBases((current) => [created, ...current.filter((base) => base.id !== created.id)]);
+      setDocumentOffset(0);
       setSelectedBase(created.id);
       setBasesLoaded(true);
       setName(""); setDescription("");
@@ -228,7 +237,7 @@ export default function KnowledgePage() {
       const created = await response.json() as Document;
       setDocuments((current) => [created, ...current.filter((document) => document.id !== created.id)]);
       setDocumentName(""); setContent("");
-      setNotice(`“${created.name}” was added and indexed in this knowledge base.`);
+      setNotice(`“${created.name}” was saved. Indexing is queued; status updates below. Publish a new version after indexing to include this document.`);
     } catch (error) {
       setActionError(messageFor(error, "Document ingestion failed."));
     } finally { setPending(null); }
@@ -271,10 +280,23 @@ export default function KnowledgePage() {
       const created = await response.json() as Document;
       setUploadFile(null);
       await loadDocuments(knowledgeBaseId);
-      setNotice(`“${created.name}” was uploaded and indexed in this knowledge base.`);
+      setNotice(`“${created.name}” was uploaded. Indexing is queued; status updates below. Publish a new version after indexing to include this document.`);
     } catch (error) {
       setUploadError(messageFor(error, "Document upload or indexing failed."));
     } finally { setPending(null); }
+  }
+
+  async function manageIndexJob(document: Document, action: "cancel" | "retry") {
+    if (!document.job_id || !canWrite || pending) return;
+    setPending("ingest-document"); setActionError("");
+    try {
+      const projectId = getProjectId();
+      if (!projectId) throw new Error("Sign in again to identify your project.");
+      const response = await fetch(`${API_BASE_URL}/v1/projects/${projectId}/jobs/${document.job_id}/${action}`, { method: "POST" });
+      if (!response.ok) throw await responseError(response);
+      await loadDocuments(selectedBase);
+    } catch (error) { setActionError(messageFor(error, "Unable to change indexing job.")); }
+    finally { setPending(null); }
   }
 
   function handleFileInput(event: ChangeEvent<HTMLInputElement>) {
@@ -344,7 +366,7 @@ export default function KnowledgePage() {
         {basesError && <div className="mt-4 rounded-md border border-red-200 bg-red-50 p-3"><p role="alert" className="text-sm text-red-800">{basesError}</p><button type="button" disabled={basesLoading} onClick={() => void loadBases()} className="mt-2 rounded border border-red-300 px-2.5 py-1.5 text-xs text-red-900 hover:bg-red-100 disabled:opacity-50">Retry</button></div>}
         {!basesLoading && !basesError && bases.length === 0 && <p className="mt-5 rounded-md bg-neutral-50 p-4 text-sm text-neutral-600">No knowledge bases yet. Create one to add and index documents.</p>}
         {bases.length > 0 && <ul className="mt-4 max-h-64 space-y-2 overflow-y-auto" aria-label="Knowledge bases">
-          {bases.map((base) => <li key={base.id} className="flex items-center gap-2"><button type="button" disabled={pending !== null} aria-pressed={selectedBase === base.id} onClick={() => { setSelectedBase(base.id); setNotice(""); setDocumentsError(""); }} className={`min-w-0 flex-1 rounded-lg border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${selectedBase === base.id ? "border-neutral-800 bg-neutral-50" : "border-neutral-200 hover:bg-neutral-50"}`}><span className="block truncate text-sm font-medium text-neutral-900">{base.name}</span><span className="mt-1 block line-clamp-2 text-xs text-neutral-500">{base.description || "No description"}</span></button><button type="button" disabled={pending !== null} aria-label={`Delete knowledge base ${base.name}`} onClick={() => void deleteBase(base)} className="shrink-0 rounded-md border border-red-200 px-2 py-2 text-xs text-red-700 hover:bg-red-50 disabled:opacity-50">Delete</button></li>)}
+          {bases.map((base) => <li key={base.id} className="flex items-center gap-2"><button type="button" disabled={pending !== null} aria-pressed={selectedBase === base.id} onClick={() => { setDocumentOffset(0); setSelectedBase(base.id); setNotice(""); setDocumentsError(""); }} className={`min-w-0 flex-1 rounded-lg border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${selectedBase === base.id ? "border-neutral-800 bg-neutral-50" : "border-neutral-200 hover:bg-neutral-50"}`}><span className="block truncate text-sm font-medium text-neutral-900">{base.name}</span><span className="mt-1 block line-clamp-2 text-xs text-neutral-500">{base.description || "No description"}</span></button><button type="button" disabled={pending !== null} aria-label={`Delete knowledge base ${base.name}`} onClick={() => void deleteBase(base)} className="shrink-0 rounded-md border border-red-200 px-2 py-2 text-xs text-red-700 hover:bg-red-50 disabled:opacity-50">Delete</button></li>)}
         </ul>}
         {basesLoaded && bases.length > 0 && <p className="mt-3 text-[11px] text-neutral-400">{bases.length} {bases.length === 1 ? "knowledge base" : "knowledge bases"}</p>}
       </section>
@@ -352,13 +374,13 @@ export default function KnowledgePage() {
 
     <section className="grid min-w-0 gap-5 xl:grid-cols-[minmax(0,1.15fr)_minmax(300px,0.85fr)]">
       <div className="min-w-0 rounded-xl border border-neutral-200 bg-white p-5 sm:p-6">
-        <div className="flex items-start gap-3"><FileText className="mt-0.5 h-5 w-5 shrink-0 text-neutral-600" /><div><h2 className="text-sm font-semibold">Documents</h2><p className="mt-1 text-xs leading-5 text-neutral-500">Add text content to the selected knowledge base. The API indexes it during creation.</p></div></div>
+        <div className="flex items-start gap-3"><FileText className="mt-0.5 h-5 w-5 shrink-0 text-neutral-600" /><div><h2 className="text-sm font-semibold">Documents</h2><p className="mt-1 text-xs leading-5 text-neutral-500">Uploads are saved first and indexed by the background worker. Published versions retain their indexed knowledge snapshot.</p></div></div>
         {selectedKnowledgeBase ? <>
           <p className="mt-4 truncate rounded-md bg-neutral-50 px-3 py-2 text-xs text-neutral-600">Selected: <span className="font-medium text-neutral-900">{selectedKnowledgeBase.name}</span></p>
           <form onSubmit={ingestDocument} className="mt-4 space-y-3">
             <label className="block text-xs font-medium text-neutral-700">Document name<input required value={documentName} onChange={(event) => setDocumentName(event.target.value)} disabled={pending !== null || documentsLoading} className="mt-1.5 h-10 w-full rounded-md border border-neutral-300 px-3 text-sm font-normal disabled:bg-neutral-50" /></label>
             <label className="block text-xs font-medium text-neutral-700">Text content<textarea required value={content} onChange={(event) => setContent(event.target.value)} rows={7} disabled={pending !== null || documentsLoading} placeholder="Paste the text you want the agent to retrieve…" className="mt-1.5 min-h-36 w-full resize-y rounded-md border border-neutral-300 px-3 py-2 text-sm font-normal leading-6 disabled:bg-neutral-50" /></label>
-            <p className="text-[11px] leading-5 text-neutral-400">Documents are chunked and indexed before the API reports success.</p>
+            <p className="text-[11px] leading-5 text-neutral-400">Saved documents show their queued, indexing, completed, or failed state below.</p>
             <button type="submit" disabled={!documentName.trim() || !content.trim() || pending !== null || documentsLoading} className="inline-flex h-9 items-center gap-2 rounded-md bg-neutral-950 px-3 text-sm font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50">{pending === "ingest-document" ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}{pending === "ingest-document" ? "Indexing…" : "Add and index text"}</button>
           </form>
           <div className="mt-5 border-t border-neutral-100 pt-5">
@@ -389,14 +411,15 @@ export default function KnowledgePage() {
               </div>
             </div>
             {uploadError && <p role="alert" className="mt-2 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">{uploadError}</p>}
-            <button type="button" onClick={() => void uploadDocument()} disabled={!uploadFile || pending !== null} className="mt-3 inline-flex h-9 items-center gap-2 rounded-md bg-neutral-900 px-3 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-50">{pending === "upload-document" && <LoaderCircle className="h-4 w-4 animate-spin" />}{pending === "upload-document" ? "Uploading and indexing…" : "Upload and index"}</button>
+            <button type="button" onClick={() => void uploadDocument()} disabled={!uploadFile || pending !== null} className="mt-3 inline-flex h-9 items-center gap-2 rounded-md bg-neutral-900 px-3 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-50">{pending === "upload-document" && <LoaderCircle className="h-4 w-4 animate-spin" />}{pending === "upload-document" ? "Uploading…" : "Upload and index"}</button>
           </div>
           <div className="mt-7 border-t border-neutral-100 pt-5">
             <div className="flex flex-wrap items-center justify-between gap-3"><h3 className="text-sm font-semibold">Stored documents</h3><button type="button" onClick={() => void loadDocuments(selectedBase)} disabled={documentsLoading || pending !== null} className="rounded-md border border-neutral-200 px-2.5 py-1.5 text-xs text-neutral-700 hover:bg-neutral-50 disabled:opacity-50">{documentsLoading ? "Loading…" : "Refresh"}</button></div>
             {documentsLoading && <p role="status" className="mt-3 text-sm text-neutral-500"><LoaderCircle className="mr-2 inline h-4 w-4 animate-spin" />Loading documents…</p>}
             {documentsError && <div className="mt-3 rounded-md border border-red-200 bg-red-50 p-3"><p role="alert" className="text-sm text-red-800">{documentsError}</p><button type="button" disabled={documentsLoading} onClick={() => void loadDocuments(selectedBase)} className="mt-2 rounded border border-red-300 px-2.5 py-1.5 text-xs text-red-900 hover:bg-red-100 disabled:opacity-50">Retry</button></div>}
             {!documentsLoading && !documentsError && documents.length === 0 && <p className="mt-3 rounded-md bg-neutral-50 p-4 text-sm text-neutral-600">No documents in this knowledge base yet. Add text above to begin.</p>}
-            {documents.length > 0 && <ul className="mt-3 max-h-80 divide-y divide-neutral-100 overflow-y-auto rounded-md border border-neutral-100" aria-label="Stored documents">{documents.map((document) => <li key={document.id} className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-3"><span className="flex min-w-0 items-center gap-2 text-sm font-medium text-neutral-800"><FileText className="h-4 w-4 shrink-0 text-neutral-400" /><span className="break-all">{document.name}</span><span className="shrink-0 text-xs font-normal text-neutral-500">{document.indexed ? `Indexed · ${document.chunk_count} chunks` : "Indexing not confirmed"}</span></span><time dateTime={document.created_at} className="text-xs text-neutral-400">{formatDate(document.created_at)}</time></li>)}</ul>}
+            <div className="mt-3 flex gap-2"><button type="button" disabled={documentsLoading || documentOffset === 0} onClick={() => setDocumentOffset(Math.max(0, documentOffset - 50))} className="rounded border px-2 py-1 text-xs disabled:opacity-50">Previous documents</button><button type="button" disabled={documentsLoading || nextDocumentOffset === null} onClick={() => setDocumentOffset(nextDocumentOffset ?? 0)} className="rounded border px-2 py-1 text-xs disabled:opacity-50">Next documents</button></div>
+            {documents.length > 0 && <ul className="mt-3 max-h-80 divide-y divide-neutral-100 overflow-y-auto rounded-md border border-neutral-100" aria-label="Stored documents">{documents.map((document) => <li key={document.id} className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-3"><span className="flex min-w-0 items-center gap-2 text-sm font-medium text-neutral-800"><FileText className="h-4 w-4 shrink-0 text-neutral-400" /><span className="break-all">{document.name}</span><span className="shrink-0 text-xs font-normal text-neutral-500">{document.indexed ? `Indexed · ${document.chunk_count} chunks` : "Not indexed"} · {document.indexing_status ?? "unknown"}</span></span>{canWrite && document.job_id && ["queued", "running", "failed"].includes(document.indexing_status ?? "") && <button type="button" disabled={pending !== null} onClick={() => void manageIndexJob(document, document.indexing_status === "failed" ? "retry" : "cancel")} className="rounded border px-2 py-1 text-xs disabled:opacity-50">{document.indexing_status === "failed" ? "Retry indexing" : "Cancel indexing"}</button>}<time dateTime={document.created_at} className="text-xs text-neutral-400">{formatDate(document.created_at)}</time></li>)}</ul>}
           </div>
         </> : <p className="mt-4 rounded-md bg-neutral-50 p-4 text-sm text-neutral-600">Create and select a knowledge base before adding documents.</p>}
       </div>

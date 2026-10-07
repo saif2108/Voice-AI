@@ -18,3 +18,17 @@ def test_registry_creates_assemblyai_without_key(monkeypatch: pytest.MonkeyPatch
     monkeypatch.delenv("ASSEMBLYAI_API_KEY", raising=False)
     with pytest.raises(ValueError, match="ASSEMBLYAI_API_KEY"):
         create_stt_provider("assemblyai", model="universal-streaming")
+
+
+def test_explicit_stt_model_is_not_overridden_by_environment(monkeypatch):
+    captured = {}
+
+    def build(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", "test-key")
+    monkeypatch.setenv("ASSEMBLYAI_MODEL", "environment-model")
+    monkeypatch.setattr("xymphony_providers.registry.AssemblyAISTTProvider", build)
+    create_stt_provider("assemblyai", model="published-model")
+    assert captured["model"] == "published-model"

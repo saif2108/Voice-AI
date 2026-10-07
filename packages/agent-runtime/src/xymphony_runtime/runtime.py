@@ -48,6 +48,7 @@ from xymphony_runtime.errors import (
     ContextBudgetExceededError,
     InvalidRuntimeInputError,
     InvalidStateTransitionError,
+    KnowledgeUnavailableError,
     RuntimeNotRunningError,
     StaleTurnEventError,
 )
@@ -153,6 +154,7 @@ class AgentRuntime:
         self._stt_config = stt_config
         self._tts_provider = tts_provider
         self._tts_config = tts_config
+        self._tts_output_waiter: Callable[[], Awaitable[None]] | None = None
         self._running = False
         self._turns: dict[UUID, RuntimeTurn] = {}
         self._current_turn_id: UUID | None = None
@@ -225,6 +227,16 @@ class AgentRuntime:
     def on_event(self, listener: EventListener) -> None:
         self._listeners.append(listener)
 
+    def set_tts_output_waiter(self, waiter: Callable[[], Awaitable[None]]) -> None:
+        """Apply media backpressure before requesting the next synthesized chunk."""
+        self._tts_output_waiter = waiter
+
+    async def aclose(self) -> None:
+        for provider in (self._llm_provider, self._stt_provider, self._tts_provider):
+            close = getattr(provider, "aclose", None)
+            if close is not None:
+                await close()
+
     async def start(self) -> None:
         if self._running:
             return
@@ -280,6 +292,8 @@ class AgentRuntime:
                 raise InvalidRuntimeInputError(f"unsupported input kind: {runtime_input.kind}")
 
     def admit_event(self, event: Event) -> bool:
+        if event.turn_id is not None and event.turn_id not in self._turns:
+            return False
         if event.is_stale_for_cancelled_turns(self._context.cancelled_turn_ids):
             logger.info(
                 "stale_event_dropped",
@@ -291,6 +305,7 @@ class AgentRuntime:
             )
             return False
         self._admitted_events.append(event)
+        del self._admitted_events[:-512]
         for listener in self._listeners:
             listener(event)
         return True
@@ -305,7 +320,7 @@ class AgentRuntime:
     async def _handle_text_input(self, runtime_input: RuntimeInput) -> None:
         if not runtime_input.text or not runtime_input.text.strip():
             raise InvalidRuntimeInputError("text input must be non-empty")
-        turn = self._begin_turn()
+        turn = await self._begin_turn()
         logger.info(
             "turn_text_input",
             extra={
@@ -321,7 +336,7 @@ class AgentRuntime:
 
     async def _run_assistant_pipeline(self, turn: RuntimeTurn, user_text: str) -> None:
         if self._turn_boundary is not None:
-            self._turn_boundary.running(turn.id, user_text)
+            await asyncio.to_thread(self._turn_boundary.running, turn.id, user_text)
         with observe(
             self._context, "agent.turn", recorder=self._operation_recorder, turn_id=turn.id
         ):
@@ -329,8 +344,10 @@ class AgentRuntime:
                 await self._run_assistant_pipeline_impl(turn, user_text)
             finally:
                 if self._turn_boundary is not None:
-                    self._turn_boundary.finish_failure(
-                        turn.id, cancelled=self._context.is_turn_cancelled(turn.id)
+                    await asyncio.to_thread(
+                        self._turn_boundary.finish_failure,
+                        turn.id,
+                        cancelled=self._context.is_turn_cancelled(turn.id),
                     )
 
     async def _run_assistant_pipeline_impl(self, turn: RuntimeTurn, user_text: str) -> None:
@@ -352,11 +369,14 @@ class AgentRuntime:
                     await self._run_tts_stream(turn, assistant_text, cancel_token)
             if turn.state.is_terminal:
                 return
-            self._persist_turn_exchange(turn, user_text, assistant_text)
+            await asyncio.to_thread(self._persist_turn_exchange, turn, user_text, assistant_text)
             await self._complete_turn(turn)
         except TimeoutError:
             cancel_token.cancel()
             self._fail_provider_turn(turn, stage=stage, category="timeout")
+        except KnowledgeUnavailableError:
+            cancel_token.cancel()
+            self._fail_provider_turn(turn, stage="rag", category="unavailable")
         except Exception:
             cancel_token.cancel()
             logger.exception(
@@ -376,16 +396,20 @@ class AgentRuntime:
                 self._current_turn_id = None
 
     def _fail_provider_turn(self, turn: RuntimeTurn, *, stage: str, category: str) -> None:
-        if self._turn_boundary is not None:
-            self._turn_boundary.finish_failure(turn.id, cancelled=False)
+        code = "knowledge_unavailable" if stage == "rag" else f"{stage}_{category}"
+        message = (
+            "Required knowledge is unavailable; no grounded answer was generated."
+            if stage == "rag"
+            else f"The {stage.upper()} stage failed. Please try another turn."
+        )
         if not turn.state.is_terminal:
-            turn.fail(error_code=f"{stage}_{category}")
+            turn.fail(error_code=code)
             self.admit_event(
                 error_event(
                     self._context,
                     turn_id=turn.id,
-                    code=f"{stage}_{category}",
-                    message=f"The {stage.upper()} stage failed. Please try another turn.",
+                    code=code,
+                    message=message,
                     retryable=True,
                 )
             )
@@ -436,7 +460,9 @@ class AgentRuntime:
                 raise WorkflowExecutionError("rag_not_configured", "No knowledge base is attached")
             try:
                 results = await asyncio.wait_for(
-                    asyncio.to_thread(self._retriever.retrieve, query=query, limit=limit),
+                    self._retriever.retrieve(query=query, limit=limit)
+                    if asyncio.iscoroutinefunction(self._retriever.retrieve)
+                    else asyncio.to_thread(self._retriever.retrieve, query=query, limit=limit),
                     timeout=max(self._rag_config.timeout_seconds, 15.0),
                 )
             except TimeoutError as exc:
@@ -526,12 +552,12 @@ class AgentRuntime:
         return answer
 
     async def _handle_user_speech_started(self) -> None:
-        turn = self._begin_turn()
+        turn = await self._begin_turn()
         self.admit_event(user_speech_started_event(self._context, turn_id=turn.id))
         if self._stt_provider is None or self._stt_config is None:
             return
 
-        queue: asyncio.Queue[STTAudioFrame | None] = asyncio.Queue()
+        queue: asyncio.Queue[STTAudioFrame | None] = asyncio.Queue(maxsize=256)
         cancel_token = EventCancellationToken()
         self._stt_audio_queues[turn.id] = queue
         self._stt_cancel_tokens[turn.id] = cancel_token
@@ -622,6 +648,9 @@ class AgentRuntime:
         queue = self._stt_audio_queues.get(turn_id)
         if queue is None:
             return
+        if queue.full():
+            await self._cancel_active_turn()
+            raise InvalidRuntimeInputError("Audio input capacity exhausted")
         await queue.put(
             STTAudioFrame(
                 data=runtime_input.audio_data,
@@ -652,7 +681,7 @@ class AgentRuntime:
         else:
             self.admit_event(error_event(self._context, code=code, message=message))
 
-    def _begin_turn(self) -> RuntimeTurn:
+    async def _begin_turn(self) -> RuntimeTurn:
         if self._current_turn_id is not None:
             current = self._turns[self._current_turn_id]
             if not current.state.is_terminal:
@@ -660,7 +689,7 @@ class AgentRuntime:
 
         turn_id = uuid4()
         if self._turn_boundary is not None:
-            self._turn_boundary.begin(turn_id)
+            await asyncio.to_thread(self._turn_boundary.begin, turn_id)
         turn = RuntimeTurn.create(
             turn_id=turn_id,
             session_id=self._context.session_id,
@@ -668,6 +697,11 @@ class AgentRuntime:
             sequence=self._context.next_turn_sequence(),
         )
         turn.activate()
+        if len(self._turns) >= 64:
+            oldest = next(iter(self._turns))
+            if self._turns[oldest].state.is_terminal:
+                self._turns.pop(oldest)
+                self._tool_exchanges.pop(oldest, None)
         self._turns[turn_id] = turn
         self._current_turn_id = turn_id
         logger.info(
@@ -686,7 +720,7 @@ class AgentRuntime:
             raise StaleTurnEventError(f"turn {turn.id} is cancelled")
         turn.complete()
         if self._turn_boundary is not None:
-            self._turn_boundary.finish_failure(turn.id, cancelled=True)
+            await asyncio.to_thread(self._turn_boundary.finish_failure, turn.id, cancelled=True)
         if self._current_turn_id == turn.id:
             self._current_turn_id = None
         logger.info(
@@ -715,7 +749,7 @@ class AgentRuntime:
         self._context.cancel_turn(turn_id)
         turn.cancel()
         if self._turn_boundary is not None:
-            self._turn_boundary.finish_failure(turn.id, cancelled=True)
+            await asyncio.to_thread(self._turn_boundary.finish_failure, turn.id, cancelled=True)
         self.admit_event(agent_interrupted_event(self._context, turn_id=turn_id))
         if self._current_turn_id == turn_id:
             self._current_turn_id = None
@@ -818,6 +852,8 @@ class AgentRuntime:
                     "timeout_seconds": self._rag_config.timeout_seconds,
                 },
             )
+            if self._rag_config.required:
+                raise KnowledgeUnavailableError("Required knowledge retrieval timed out") from None
             return None
         except Exception as exc:
             outcome.fail("rag_retrieval_failed")
@@ -826,15 +862,19 @@ class AgentRuntime:
                 extra={
                     "session_id": str(self._context.session_id),
                     "turn_id": str(turn_id),
-                    "error": str(exc),
+                    "error_category": type(exc).__name__,
                 },
             )
+            if self._rag_config.required:
+                raise KnowledgeUnavailableError("Required knowledge retrieval unavailable") from exc
             return None
 
         outcome.attributes["chunk_count"] = len(results)
         if results:
             outcome.attributes["top_score"] = results[0].score
         if not results:
+            if self._rag_config.required:
+                raise KnowledgeUnavailableError("Required knowledge has no matching results")
             return None
 
         return format_retrieval_context(results)
@@ -913,7 +953,7 @@ class AgentRuntime:
                 extra={
                     "session_id": str(self._context.session_id),
                     "turn_id": str(turn_id),
-                    "error": str(exc),
+                    "error_category": type(exc).__name__,
                 },
             )
             return None
@@ -974,7 +1014,7 @@ class AgentRuntime:
         if self._llm_provider is None or self._llm_config is None:
             return None
 
-        history = self._conversation_messages()
+        history = await asyncio.to_thread(self._conversation_messages)
         summary_text: str | None = None
         assembly_history = history
         if self._summarizer is not None:
@@ -993,6 +1033,8 @@ class AgentRuntime:
             assembly_history = preparation.history_for_assembly
 
         knowledge_text: str | None = None
+        if include_rag and self._rag_config.required and not self.rag_enabled:
+            raise KnowledgeUnavailableError("Required knowledge is not configured")
         if include_rag and self.rag_enabled and text.strip():
             knowledge_text = await self._retrieve_knowledge(
                 text=text,
@@ -1058,6 +1100,7 @@ class AgentRuntime:
                 return None
 
             full_text_parts: list[str] = []
+            output_chars = 0
             finish_reason = "stop"
             accumulated_tool_calls: list[LLMToolCall] = []
 
@@ -1086,6 +1129,9 @@ class AgentRuntime:
                             if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
                                 return None
                             if chunk.delta:
+                                output_chars += len(chunk.delta)
+                                if output_chars > 32768:
+                                    raise RuntimeError("Language model output limit exceeded")
                                 full_text_parts.append(chunk.delta)
                                 self.admit_event(
                                     llm_token_event(
@@ -1095,6 +1141,8 @@ class AgentRuntime:
                             if chunk.finish_reason:
                                 finish_reason = chunk.finish_reason
                             if chunk.tool_calls:
+                                if len(accumulated_tool_calls) + len(chunk.tool_calls) > 16:
+                                    raise RuntimeError("Tool call limit exceeded")
                                 accumulated_tool_calls.extend(chunk.tool_calls)
                 finally:
                     self._context.provider_call_id = None
@@ -1312,6 +1360,8 @@ class AgentRuntime:
                         text_range=text_range,
                     )
                 )
+                if self._tts_output_waiter is not None:
+                    await self._tts_output_waiter()
             if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
                 return
             logger.info(
@@ -1387,7 +1437,7 @@ class AgentRuntime:
     ) -> None:
         await self.assert_execution_owner()
         if self._turn_boundary is not None:
-            self._turn_boundary.running(turn.id, "")
+            await asyncio.to_thread(self._turn_boundary.running, turn.id, "")
         if self._stt_provider is None or self._stt_config is None:
             return
 
@@ -1457,6 +1507,12 @@ class AgentRuntime:
             self._fail_provider_turn(turn, stage="stt", category="unexpected_error")
         finally:
             self._cleanup_stt_turn(turn.id)
+            if self._turn_boundary is not None and turn.state.is_terminal:
+                await asyncio.to_thread(
+                    self._turn_boundary.finish_failure,
+                    turn.id,
+                    cancelled=self._context.is_turn_cancelled(turn.id),
+                )
 
     def _final_transcript_for_turn(self, turn_id: UUID) -> str | None:
         final_text: list[str] = []
