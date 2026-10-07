@@ -15,6 +15,7 @@ from xymphony_api.config import get_settings
 from xymphony_api.context_manifest import PostgresContextManifestRecorder
 from xymphony_api.db import get_session_factory
 from xymphony_api.mapping import session_to_contract, version_to_contract
+from xymphony_api.memory_store import PostgresMemoryStore
 from xymphony_api.models import SessionRow, WorkflowVersionRow
 from xymphony_api.observability import PostgresOperationRecorder
 from xymphony_api.persistence.postgres import (
@@ -67,6 +68,7 @@ from xymphony_runtime import (
     TTSRuntimeConfig,
 )
 from xymphony_runtime.context_manifest import ContextManifestRecorder
+from xymphony_runtime.memory_config import MemoryRuntimeConfig, MemoryStore
 from xymphony_runtime.rag_config import RAGRuntimeConfig, Retriever
 from xymphony_runtime.turn_boundary import TurnBoundary
 from xymphony_runtime.workflow_engine import WorkflowRunStore
@@ -400,6 +402,7 @@ def build_voice_worker(
     execution_guard: Callable[[], Awaitable[None]] | None = None,
     turn_boundary: TurnBoundary | None = None,
     context_manifest_recorder: ContextManifestRecorder | None = None,
+    memory_store: MemoryStore | None = None,
 ) -> VoiceWorkerComponents:
     if session.agent_version_id != agent_version.id:
         msg = "session is not pinned to the supplied agent version"
@@ -451,6 +454,13 @@ def build_voice_worker(
         execution_guard=execution_guard,
         turn_boundary=turn_boundary,
         context_manifest_recorder=context_manifest_recorder,
+        memory_store=memory_store,
+        memory_config=MemoryRuntimeConfig(
+            enabled=bool(agent_version.intelligence and agent_version.intelligence.memory.enabled),
+            recall_limit=agent_version.intelligence.memory.recall_limit
+            if agent_version.intelligence
+            else 10,
+        ),
     )
 
     resolved_transport = transport or LiveKitMediaTransport()
@@ -551,6 +561,11 @@ def build_voice_worker_from_db(
         session_repository=session_repo,
         conversation_repository=conversation_repo,
         summary_repository=summary_repo,
+        memory_store=PostgresMemoryStore(
+            get_session_factory(get_settings()), agent_version.intelligence.memory
+        )
+        if agent_version.intelligence and agent_version.intelligence.memory.enabled
+        else None,
         context_manifest_recorder=PostgresContextManifestRecorder(
             get_session_factory(get_settings()), guard
         ),

@@ -901,6 +901,27 @@ class AgentRuntime:
         text: str,
         cancel: EventCancellationToken,
         turn_id: UUID,
+        sources: list[ContextSource] | None = None,
+    ) -> str | None:
+        with observe(
+            self._context, "memory.recall", recorder=self._operation_recorder, turn_id=turn_id
+        ) as outcome:
+            return await self._recall_memory_impl(
+                text=text,
+                cancel=cancel,
+                turn_id=turn_id,
+                sources=sources,
+                outcome=outcome,
+            )
+
+    async def _recall_memory_impl(
+        self,
+        *,
+        text: str,
+        cancel: EventCancellationToken,
+        turn_id: UUID,
+        sources: list[ContextSource] | None,
+        outcome: ObservationOutcome,
     ) -> str | None:
         """Retrieve relevant long-term memories for *text*.
 
@@ -922,6 +943,8 @@ class AgentRuntime:
                 session_id=self._context.session_id,
                 organization_id=self._context.organization_id,
                 project_id=self._context.project_id,
+                subject_id=self._context.subject_id,
+                user_id=self._context.dashboard_actor_id,
             )
 
             def _recall_kwargs() -> dict[str, object]:
@@ -954,6 +977,7 @@ class AgentRuntime:
 
             entries: list[MemoryEntry] = await asyncio.wait_for(_do_recall(), timeout=timeout)
         except TimeoutError:
+            outcome.fail("memory_recall_timeout")
             logger.warning(
                 "memory_recall_timeout",
                 extra={
@@ -964,6 +988,7 @@ class AgentRuntime:
             )
             return None
         except Exception as exc:
+            outcome.fail("memory_recall_failed")
             logger.warning(
                 "memory_recall_failed",
                 extra={
@@ -974,7 +999,8 @@ class AgentRuntime:
             )
             return None
 
-        if not entries:
+        outcome.attributes["memory_count"] = len(entries)
+        if cancel.cancelled or self._context.is_turn_cancelled(turn_id) or not entries:
             return None
 
         logger.debug(
@@ -985,6 +1011,15 @@ class AgentRuntime:
                 "entry_count": len(entries),
             },
         )
+        if sources is not None:
+            sources.extend(
+                ContextSource(
+                    kind="memory",
+                    source_id=entry.memory_id,
+                    revision=str(entry.revision) if entry.revision is not None else None,
+                )
+                for entry in entries
+            )
         return format_memory_context(entries)
 
     async def _run_llm_stream(
@@ -1063,11 +1098,13 @@ class AgentRuntime:
                 return None
 
         memory_text: str | None = None
+        memory_sources: list[ContextSource] = []
         if self.memory_enabled and text.strip():
             memory_text = await self._recall_memory(
                 text=text,
                 cancel=cancel,
                 turn_id=turn.id,
+                sources=memory_sources,
             )
             if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
                 return None
@@ -1093,6 +1130,7 @@ class AgentRuntime:
                     knowledge_required=include_rag and self._rag_config.required,
                     knowledge_sources=knowledge_sources,
                     memory_text=memory_text,
+                    memory_sources=memory_sources,
                     tools=tool_definitions,
                     extra_messages=extra_messages,
                 )

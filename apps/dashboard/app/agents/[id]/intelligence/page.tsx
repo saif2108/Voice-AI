@@ -19,6 +19,8 @@ type Snapshot = {
 };
 const DEFAULT_CONTEXT = { context_window_tokens: 16384, max_input_tokens: 8192, output_reserve_tokens: 4096, safety_margin_percent: 20, protocol_tokens_per_message: 8, max_sources: 64 };
 type ContextPolicy = typeof DEFAULT_CONTEXT;
+type MemoryPolicy = { enabled: boolean; scope: "session" | "subject"; retention_days: number; recall_limit: number; categories: ("preference" | "fact")[] };
+const DEFAULT_MEMORY: MemoryPolicy = { enabled: false, scope: "session", retention_days: 30, recall_limit: 10, categories: ["preference"] };
 const LABELS: Record<keyof ContextPolicy, string> = {
   context_window_tokens: "Model context window", max_input_tokens: "Maximum input estimate",
   output_reserve_tokens: "Output token reserve", safety_margin_percent: "Estimation safety margin (%)",
@@ -31,6 +33,7 @@ export default function IntelligencePage() {
   const [versions, setVersions] = useState<Version[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [context, setContext] = useState<ContextPolicy>(DEFAULT_CONTEXT);
+  const [memory, setMemory] = useState<MemoryPolicy>(DEFAULT_MEMORY);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sessionId, setSessionId] = useState("");
   const [snapshots, setSnapshots] = useState<Snapshot[]>([]);
@@ -46,6 +49,7 @@ export default function IntelligencePage() {
   const choose = useCallback((version: Version) => {
     setSelectedId(version.id);
     setContext({ ...DEFAULT_CONTEXT, ...(version.intelligence?.context as Partial<ContextPolicy> | undefined) });
+    setMemory({ ...DEFAULT_MEMORY, ...(version.intelligence?.memory as Partial<MemoryPolicy> | undefined) });
   }, []);
   const load = useCallback(async () => {
     setLoading(true); setError("");
@@ -68,7 +72,8 @@ export default function IntelligencePage() {
     if (!selected || !canWrite || saving) return;
     setSaving(true); setError(""); setNotice("");
     try {
-      const intelligence = { ...(selected.intelligence ?? {}), schema_version: 1, context };
+      const intelligence = { ...(selected.intelligence ?? {}), schema_version: 1, context,
+        memory: { ...(selected.intelligence?.memory as Record<string, unknown> | undefined), ...memory } };
       const body = selected.status === "draft" ? { intelligence } : {
         instructions: selected.instructions, personality: selected.personality, locale: selected.locale,
         require_knowledge: selected.require_knowledge, llm: selected.llm, stt: selected.stt, tts: selected.tts,
@@ -105,7 +110,18 @@ export default function IntelligencePage() {
       {!selected.intelligence && <p className="text-sm text-neutral-600">This version uses legacy budgeting. Saving a policy opts the draft into conservative budgeting.</p>}
       <div className="grid gap-4 sm:grid-cols-2">{(Object.keys(LABELS) as (keyof ContextPolicy)[]).map(key => <label key={key} className="text-sm">{LABELS[key]}<input type="number" step="1" required className={inputClass} value={context[key]} disabled={!canWrite || saving} onChange={e => setContext(current => ({ ...current, [key]: Number(e.target.value) }))} /></label>)}</div>
       <p className="text-xs text-neutral-600">Required knowledge and complete tool exchanges cannot be silently dropped. Published versions are immutable.</p>
-      <button type="button" onClick={() => void save()} disabled={!canWrite || roleLoading || saving} className="rounded-md bg-neutral-950 px-4 py-2 text-sm text-white disabled:opacity-50">{saving ? "Saving…" : selected.status === "draft" ? "Save context policy" : "Create draft with this policy"}</button>
+      <p className="text-xs text-neutral-600">Effective output reserve is the larger of this policy reserve and the model output limit.</p>
+      <fieldset className="space-y-3 rounded-md border p-4" disabled={!canWrite || saving}>
+        <legend className="px-1 text-sm font-semibold">Persistent memory recall</legend>
+        <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={memory.enabled} onChange={e => setMemory(current => ({ ...current, enabled: e.target.checked }))} />Enable memory recall for this version</label>
+        <label className="block text-sm">Recall scope<select className={inputClass} value={memory.scope} onChange={e => setMemory(current => ({ ...current, scope: e.target.value as MemoryPolicy["scope"] }))}><option value="session">This session only</option><option value="subject">Verified caller across sessions</option></select></label>
+        <div className="flex flex-wrap gap-4">{(["preference", "fact"] as const).map(category => <label key={category} className="flex items-center gap-2 text-sm"><input type="checkbox" checked={memory.categories.includes(category)} disabled={memory.categories.length === 1 && memory.categories.includes(category)} onChange={e => setMemory(current => ({ ...current, categories: e.target.checked ? [...current.categories, category] : current.categories.filter(value => value !== category) }))} />Recall {category === "preference" ? "preferences" : "facts"}</label>)}</div>
+        <p className="text-xs text-neutral-500">At least one category must remain selected.</p>
+        <div className="grid gap-3 sm:grid-cols-2"><label className="text-sm">Default retention (days)<input className={inputClass} type="number" min="1" max="3650" value={memory.retention_days} onChange={e => setMemory(current => ({ ...current, retention_days: Number(e.target.value) }))} /></label><label className="text-sm">Recall limit<input className={inputClass} type="number" min="1" max="20" value={memory.recall_limit} onChange={e => setMemory(current => ({ ...current, recall_limit: Number(e.target.value) }))} /></label></div>
+        <p className="text-xs text-neutral-500">Anonymous callers remain session scoped. Preferences are recalled by default. Automatic extraction is not yet available.</p>
+        <Link className="text-sm underline" href={`/agents/${agentId}/memory`}>Manage explicit memories</Link>
+      </fieldset>
+      <button type="button" onClick={() => void save()} disabled={!canWrite || roleLoading || saving} className="rounded-md bg-neutral-950 px-4 py-2 text-sm text-white disabled:opacity-50">{saving ? "Saving…" : selected.status === "draft" ? "Save intelligence policy" : "Create draft with this policy"}</button>
       {!roleLoading && !canWrite && <p className="text-sm text-neutral-500">Your project role allows inspection only.</p>}
       <Link className="ml-4 text-sm underline" href={`/agents/${agentId}/versions`}>Review and publish</Link>
     </div>}

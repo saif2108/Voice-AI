@@ -31,13 +31,17 @@ class MemoryPolicy(Policy):
     enabled: bool = False
     extraction_enabled: bool = False
     scope: Literal["session", "subject"] = "session"
-    categories: tuple[Literal["preference", "fact"], ...] = ("preference",)
+    categories: tuple[Literal["preference", "fact"], ...] = Field(
+        default=("preference",), min_length=1, max_length=2
+    )
     retention_days: int = Field(default=30, ge=1, le=3650)
     recall_limit: int = Field(default=10, ge=1, le=20)
     automatic_activation: bool = False
 
     @model_validator(mode="after")
     def extraction_requires_memory(self) -> "MemoryPolicy":
+        if len(set(self.categories)) != len(self.categories):
+            raise ValueError("memory categories must be unique")
         if self.extraction_enabled and not self.enabled:
             raise ValueError("extraction requires memory to be enabled")
         return self

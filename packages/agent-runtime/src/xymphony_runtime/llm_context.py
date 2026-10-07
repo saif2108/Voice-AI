@@ -48,6 +48,7 @@ class LLMContextAssembler:
         extra_messages: Sequence[LLMMessage] = (),
         knowledge_required: bool = False,
         knowledge_sources: Sequence[ContextSource] = (),
+        memory_sources: Sequence[ContextSource] = (),
     ) -> LLMRequest:
         return self.assemble_result(
             history=history,
@@ -60,6 +61,7 @@ class LLMContextAssembler:
             extra_messages=extra_messages,
             knowledge_required=knowledge_required,
             knowledge_sources=knowledge_sources,
+            memory_sources=memory_sources,
         ).request
 
     def assemble_result(
@@ -75,6 +77,7 @@ class LLMContextAssembler:
         extra_messages: Sequence[LLMMessage] = (),
         knowledge_required: bool = False,
         knowledge_sources: Sequence[ContextSource] = (),
+        memory_sources: Sequence[ContextSource] = (),
     ) -> ContextAssemblyResult:
         policy = config.context_policy
         pending: set[str] = set()
@@ -201,7 +204,9 @@ class LLMContextAssembler:
 
         def evidence_count() -> int:
             return sum(
-                (len(knowledge_sources) or 1) if k == "knowledge" else 1
+                (len(knowledge_sources) or 1)
+                if k == "knowledge"
+                else ((len(memory_sources) or 1) if k == "memory" else 1)
                 for k, v in evidence.items()
                 if v and k not in omitted
             )
@@ -260,6 +265,8 @@ class LLMContextAssembler:
                 sources = (
                     knowledge_sources if kind == "knowledge" and knowledge_sources else (source,)
                 )
+                if kind == "memory" and memory_sources:
+                    sources = memory_sources
                 for evidence_source in sources:
                     selections.append(
                         ContextSelection(

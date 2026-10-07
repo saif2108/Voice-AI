@@ -29,6 +29,7 @@ class MemoryIdentityContext:
     organization_id: UUID | None = None
     project_id: UUID | None = None
     user_id: UUID | None = None
+    subject_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +48,7 @@ class MemoryEntry:
     """Stable identifier assigned by the storage adapter or source."""
 
     score: float = 1.0
+    revision: int | None = None
     """Relevance score returned by the memory store (higher = more relevant)."""
 
 

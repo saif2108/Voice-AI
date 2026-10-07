@@ -17,6 +17,7 @@ from xymphony_api.context_manifest import PostgresContextManifestRecorder
 from xymphony_api.db import get_session_factory
 from xymphony_api.errors import AppError, NotFoundError
 from xymphony_api.mapping import session_to_contract, version_to_contract
+from xymphony_api.memory_store import PostgresMemoryStore
 from xymphony_api.models import AgentVersionRow, WorkflowVersionRow
 from xymphony_api.observability import PostgresOperationRecorder
 from xymphony_api.persistence.scoped import Guard, ScopedConversationRepository
@@ -40,6 +41,7 @@ from xymphony_rag.embeddings import LocalEmbeddingProvider
 from xymphony_rag.retrieval import RetrievalResult
 from xymphony_runtime import AgentRuntime, LLMRuntimeConfig, RuntimeContext
 from xymphony_runtime.channels import TextChannelAdapter
+from xymphony_runtime.memory_config import MemoryRuntimeConfig
 from xymphony_runtime.rag_config import RAGRuntimeConfig, Retriever
 from xymphony_tools import ToolRegistry, build_agent_tool_registry
 from xymphony_tools.builtins import create_default_tool_registry
@@ -308,6 +310,9 @@ async def run_text_turn(
     )
     from xymphony_api.persistence.scoped import ScopedSummaryRepository
 
+    policy = version.intelligence
+    memory_policy = policy.memory if policy else None
+
     runtime = AgentRuntime(
         context,
         llm_provider=llm_provider,
@@ -316,6 +321,13 @@ async def run_text_turn(
         summary_repository=ScopedSummaryRepository(get_session_factory(get_settings()), guard),
         context_manifest_recorder=PostgresContextManifestRecorder(
             get_session_factory(get_settings()), guard
+        ),
+        memory_store=PostgresMemoryStore(get_session_factory(get_settings()), memory_policy)
+        if memory_policy and memory_policy.enabled
+        else None,
+        memory_config=MemoryRuntimeConfig(
+            enabled=bool(memory_policy and memory_policy.enabled),
+            recall_limit=memory_policy.recall_limit if memory_policy else 10,
         ),
         retriever=cast(Retriever, retriever) if retriever is not None else None,
         rag_config=RAGRuntimeConfig(timeout_seconds=15.0, required=version.require_knowledge),

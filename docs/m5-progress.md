@@ -55,16 +55,55 @@ an assertion that all intelligence policies are already enforced.
   found zero manifests containing the document identifier. Physical microphone
   acceptance has **not** been repeated for M5.
 
-## Next checkpoints
+## Explicit memory foundation (0023)
 
-M5.2 durable memory lifecycle and SQL recall; M5.3 durable extraction; M5.4
+- SQL tables: memory items, revisions, provenance sources, and lifecycle events.
+  Caller subjects reuse 0022. No separate semantic index is needed for bounded
+  explicit preferences; recall uses relational scope filters and simple-language
+  lexical ranking. Semantic embeddings are not implemented or claimed.
+- Authenticated actor-private CRUD/inspection under
+  `/v1/projects/{project}/agents/{agent}/memories`. Revisions use optimistic checks
+  and row locks. Create serializes project quota and key checks. A forgetting
+  tombstone prevents re-creating the same scoped key. Forgetting clears all
+  revision content and message provenance links and invalidates scoped summaries.
+  Transcript retention is separate; original conversation messages are retained.
+- Both production bootstraps inject the SQL store only for pinned enabled memory
+  policies. Recall revalidates the session, actor, subject, and published policy;
+  query rows, text size, result count, SQL statement time, and stage time are bounded.
+  Anonymous callers fall back to session scope. No cross-agent sharing or cache.
+- Context manifests record selected memory IDs and revisions, and operation
+  traces record counts without raw memory text.
+- Dashboard supports policy activation/scope/categories/retention/count,
+  explicit creation, persistence, provenance/revision inspection, corrections,
+  superseding and forgetting. Candidates can be activated/rejected, but candidate
+  extraction itself is not implemented until M5.3.
+- Validation: full local suite **878 passed, 3 skipped, 4 deselected** before
+  the last added concurrency/conflict/anonymous tests; latest focused memory
+  suite **8 passed**. Strict mypy passed 147 source files. Dashboard lint and
+  TypeScript and Webpack production build passed after the final revision
+  pagination UI adjustment, with the same pre-existing Voice effect warning.
+- A SQL-backed voice bootstrap integration test passed using **test providers
+  and transport**: synthetic audio -> test STT -> SQL recall -> model request ->
+  test TTS -> output frame. This does not prove physical voice acceptance.
+- Real browser + Groq: created a subject preference, refreshed, recalled its
+  deterministic phrase in a fresh session; corrected it and got the new phrase
+  in another fresh session; forgot it, inspected all revision content removed,
+  then got an honest unknown answer in another fresh session. SQL traces show
+  recall counts 1, 1, 0. Manifest ID joined to the model provider operation ID;
+  the correction request selected the memory's revision 2. SQL confirmed all
+  three forgotten revision contents were null.
+- Local DB backed up again outside Git, then upgraded non-destructively to
+  **0023_durable_memory**. `/v1/ready` confirms database connected.
+
+## Remaining checkpoints
+
+M5.3 durable extraction (including pending-job forgetting invalidation); M5.4
 atomic shared execution budgets, capabilities and intent receipts; M5.5 bounded
 durable plans; M5.6 grounded citations, filters and structured datasets; M5.7
 validated model strategies, voice interruption and feedback; M5.8 scenario
 evaluations and complete dashboard integration; M5.9 migration/security/load/
 provider/browser/physical voice acceptance remain pending.
 
-Memory/planning/execution/model/grounding contracts currently define the pinned
-configuration foundation. Storing those fields does not prove their runtime
-implementation or acceptance. Their respective checkpoints must wire and
-validate the behavior before exposing them as completed features.
+Planning/execution/model/grounding contracts currently define configuration only.
+Memory automatic extraction is also configuration only. Their respective
+checkpoints must wire and validate the behavior before claiming acceptance.

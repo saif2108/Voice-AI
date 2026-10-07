@@ -15,6 +15,7 @@ const TABS = [
   { label: "Knowledge", href: "knowledge" },
   { label: "Tools", href: "tools" },
   { label: "Intelligence", href: "intelligence" },
+  { label: "Memory", href: "memory" },
   { label: "Playground", href: "playground" },
   { label: "Versions", href: "versions" },
 ];

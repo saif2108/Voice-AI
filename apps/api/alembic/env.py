@@ -3,7 +3,10 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
-from xymphony_api import job_models  # noqa: F401
+from xymphony_api import (
+    job_models,  # noqa: F401
+    memory_models,  # noqa: F401
+)
 from xymphony_api.config import get_settings
 from xymphony_api.models import Base
 

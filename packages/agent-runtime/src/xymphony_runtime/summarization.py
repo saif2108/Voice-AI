@@ -177,11 +177,11 @@ class ConversationSummarizer:
                         "Summary catch-up limit reached; retry to continue"
                     )
         if existing is not None:
+            all_pairs = pairs
             pairs = tuple(
                 (message, llm)
                 for message, llm in pairs
-                if _message_seq(message, _committed_pairs(history_tuple))
-                > existing.through_sequence
+                if _message_seq(message, all_pairs) > existing.through_sequence
             )
             history_tuple = tuple(message for message, _ in pairs)
         llm_history = tuple(llm for _, llm in pairs)

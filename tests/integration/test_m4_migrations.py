@@ -93,7 +93,7 @@ def test_fresh_and_baseline_schema_upgrade(test_engine):
                 with engine.connect() as sql:
                     assert (
                         sql.scalar(text("SELECT version_num FROM alembic_version"))
-                        == "0022_intelligence_context"
+                        == "0023_durable_memory"
                     )
                     assert (
                         sql.scalar(
