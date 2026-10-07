@@ -101,7 +101,7 @@ evaluation/deployment-history deletion remains opt-in.
 - One-shot serialized migration runner supports non-editable packaged installs.
 - Backup/isolated restore scripts and a seeded restore regression verify published
   versions, sessions, conversations, knowledge vectors, workflows and evaluations.
-- Latest completed broad run: **851 passed, 7 skipped**, no failures. Subsequent
+- Latest completed broad run: **859 passed, 7 skipped**, no failures. Subsequent
   focused publication/model/drain run: 19 passed; pagination: 2 passed; repeated
   SQL/audio integration: 1 passed. Counts overlap and must not be added together.
 - Linux strict mypy: 140 source files passed. Windows mypy remains blocked by
@@ -132,9 +132,15 @@ returned quota_exceeded with zero remaining credits. Further paid attempts stopp
 Quota errors are now actionable/non-retryable; deterministic burst/PCM/SQL tests
 passed. **Current voice acceptance is partial, not a completed microphone loop.**
 
-Remaining: final current-source container/regression/build/diff checks, additional
-browser management/security checks, latest-source development worker restart and
-final commits/push. Real repeated voice acceptance requires replenished provider
-quota, then diagnosis of any recurrence of the uncertain turn. TLS routing,
+Final local checks include current-source container startup/shutdown, dashboard
+production build/type checking/lint, five agent page pagination consumers and
+logout/protected-route behavior. Both development workers were restarted from the
+current source after confirming no active assignments/jobs; readiness and both
+worker health probes passed. The Overview version summary now accurately shows
+the published version when there is no draft. Detailed evidence and remaining
+acceptance gates are recorded in `m4-acceptance-report.md`.
+
+Real repeated voice acceptance requires replenished provider quota, then diagnosis
+of any recurrence of the uncertain turn. TLS routing,
 encrypted off-host scheduled backups and representative staging/provider load
 remain deployment gates; local tests do not prove them provisioned.

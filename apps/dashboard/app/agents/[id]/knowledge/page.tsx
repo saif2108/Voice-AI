@@ -89,9 +89,7 @@ export default function KnowledgePage() {
     try {
       const projectId = getProjectId();
       if (!projectId) throw new Error("Your project could not be identified. Sign in again and retry.");
-      const response = await fetch(`${API_BASE_URL}/v1/projects/${projectId}/agents/${agentId}/versions`);
-      if (!response.ok) throw await responseError(response);
-      const data = await response.json() as { items: Version[] };
+      const data = { items: await pagedItems<Version>(`${API_BASE_URL}/v1/projects/${projectId}/agents/${agentId}/versions`) };
       if (!Array.isArray(data.items)) throw new Error("The agent-version response was invalid. Please retry.");
       const drafts = data.items.filter((version) => version.status === "draft");
       setVersions(data.items);

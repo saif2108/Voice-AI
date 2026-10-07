@@ -1,6 +1,6 @@
 "use client";
 
-import { getProjectId } from "../../../lib/api";
+import { getProjectId, pagedItems } from "../../../lib/api";
 
 import { useParams } from "next/navigation";
 import { FormEvent, useCallback, useEffect, useState } from "react";
@@ -67,15 +67,11 @@ export default function VoicePage() {
       setLoading(true);
       setError("");
 
-      const response = await fetch(
+      const items = await pagedItems<AgentVersion>(
         `${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}/versions`
       );
 
-      if (!response.ok) {
-        throw new Error(`Unable to load voice config (${response.status})`);
-      }
-
-      const data: { items?: AgentVersion[] } = await response.json();
+      const data = { items };
       const version =
         data.items?.find((v) => v.status === "draft") ?? data.items?.[0] ?? null;
 

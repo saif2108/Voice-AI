@@ -2,7 +2,7 @@
 
 import { useParams } from "next/navigation";
 import { FormEvent, useCallback, useEffect, useState } from "react";
-import { API_BASE_URL, getProjectId, responseError } from "../../../lib/api";
+import { API_BASE_URL, getProjectId, pagedItems, responseError } from "../../../lib/api";
 
 type ToolDefinition = {
   id: string;
@@ -76,14 +76,13 @@ export default function ToolsPage() {
     try {
       const query = new URLSearchParams({ limit: String(PAGE_SIZE) });
       if (cursor) query.set("cursor", cursor);
-      const [toolsResponse, versionsResponse] = await Promise.all([
+      const [toolsResponse, versionItems] = await Promise.all([
         fetch(`${API_BASE_URL}${projectPath}/tools?${query}`),
-        fetch(`${API_BASE_URL}${projectPath}/agents/${agentId}/versions`),
+        pagedItems<Version>(`${API_BASE_URL}${projectPath}/agents/${agentId}/versions`),
       ]);
       if (!toolsResponse.ok) throw await responseError(toolsResponse);
-      if (!versionsResponse.ok) throw await responseError(versionsResponse);
       const toolData: ToolPage = await toolsResponse.json();
-      const versionData: { items: Version[] } = await versionsResponse.json();
+      const versionData = { items: versionItems };
       const draft = versionData.items.find((version) => version.status === "draft") ?? null;
       let attached: string[] = [];
       if (draft) {

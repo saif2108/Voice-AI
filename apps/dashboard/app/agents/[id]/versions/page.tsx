@@ -4,7 +4,7 @@ import { useParams } from "next/navigation";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CheckCircle2, Circle, Clock, Loader2, Rocket, Shield } from "lucide-react";
-import { API_BASE_URL, getProjectId, responseError } from "../../../lib/api";
+import { API_BASE_URL, getProjectId, pagedItems, responseError } from "../../../lib/api";
 
 type AgentVersion = {
   id: string;
@@ -50,9 +50,7 @@ export default function VersionsPage() {
     setLoading(true);
     setListError("");
     try {
-      const response = await fetch(`${API_BASE_URL}/v1/projects/${projectId}/agents/${agentId}/versions`);
-      if (!response.ok) throw await responseError(response);
-      const data: { items?: AgentVersion[] } = await response.json();
+      const data = { items: await pagedItems<AgentVersion>(`${API_BASE_URL}/v1/projects/${projectId}/agents/${agentId}/versions`) };
       if (!Array.isArray(data.items)) throw new Error("The version history response was invalid. Please retry.");
       if (currentRequest !== requestId.current) return;
       setVersions(data.items);

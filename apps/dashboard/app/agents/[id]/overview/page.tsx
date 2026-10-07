@@ -1,7 +1,7 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 "use client";
 
-import { getProjectId } from "../../../lib/api";
+import { getProjectId, pagedItems } from "../../../lib/api";
 import { CONVERSATION_LANGUAGES } from "../../../lib/languages";
 
 import Link from "next/link";
@@ -107,21 +107,17 @@ export default function AgentOverviewPage() {
       setLoading(true);
       setError("");
 
-      const [agentResponse, versionsResponse] = await Promise.all([
+      const [agentResponse, versionItems] = await Promise.all([
         fetch(`${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}`),
-        fetch(`${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}/versions`),
+        pagedItems<AgentVersion>(`${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}/versions`),
       ]);
 
       if (!agentResponse.ok) {
         throw new Error(`Unable to load agent (${agentResponse.status}).`);
       }
 
-      if (!versionsResponse.ok) {
-        throw new Error(`Unable to load agent versions (${versionsResponse.status}).`);
-      }
-
       const agentData: Agent = await agentResponse.json();
-      const versionsData: { items?: AgentVersion[] } = await versionsResponse.json();
+      const versionsData = { items: versionItems };
 
       const latestVersion = versionsData.items?.find((item) => item.status === "draft")
         ?? versionsData.items?.[0]
@@ -500,7 +496,11 @@ export default function AgentOverviewPage() {
                   <div>
                     <dt className="text-neutral-400">Version</dt>
                     <dd className="mt-1 font-medium text-neutral-700">
-                      {draftVersion ? `Draft (${draftVersion.status})` : "Not created yet"}
+                      {draftVersion
+                        ? `Draft v${draftVersion.version_n}`
+                        : versions[0]
+                          ? `v${versions[0].version_n} (${versions[0].status})`
+                          : "Not created yet"}
                     </dd>
                   </div>
                 </dl>
