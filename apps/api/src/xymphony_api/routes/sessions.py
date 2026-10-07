@@ -166,5 +166,6 @@ async def send_session_message(
         content=body.content,
         trace_id=request.state.trace_id,
         request_id=request.state.request_id,
+        idempotency_key=request.headers.get("idempotency-key"),
     )
     return TextMessageResponse(content=content)

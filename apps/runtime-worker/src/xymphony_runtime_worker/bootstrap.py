@@ -32,6 +32,7 @@ from xymphony_api.repositories import (
 )
 from xymphony_api.repositories import SessionRepository as SqlSessionRepository
 from xymphony_api.text_turn import _embedding_provider, _SessionIsolatedRetriever
+from xymphony_api.turn_receipts import PostgresTurnBoundary
 from xymphony_api.workflow_store import PostgresWorkflowRunStore
 from xymphony_contracts import AgentToolBinding, AgentVersion
 from xymphony_contracts.enums import AgentVersionStatus
@@ -65,6 +66,7 @@ from xymphony_runtime import (
     TTSRuntimeConfig,
 )
 from xymphony_runtime.rag_config import RAGRuntimeConfig, Retriever
+from xymphony_runtime.turn_boundary import TurnBoundary
 from xymphony_runtime.workflow_engine import WorkflowRunStore
 from xymphony_tools import (
     ToolRegistry,
@@ -389,6 +391,7 @@ def build_voice_worker(
     workflow_graph: WorkflowGraph | None = None,
     workflow_run_store: WorkflowRunStore | None = None,
     execution_guard: Callable[[], Awaitable[None]] | None = None,
+    turn_boundary: TurnBoundary | None = None,
 ) -> VoiceWorkerComponents:
     if session.agent_version_id != agent_version.id:
         msg = "session is not pinned to the supplied agent version"
@@ -438,6 +441,7 @@ def build_voice_worker(
         workflow_run_store=workflow_run_store,
         operation_recorder=PostgresOperationRecorder(get_session_factory(get_settings())),
         execution_guard=execution_guard,
+        turn_boundary=turn_boundary,
     )
 
     resolved_transport = transport or LiveKitMediaTransport()
@@ -479,13 +483,19 @@ def build_voice_worker_from_db(
     execution_guard: Callable[[], Awaitable[None]] | None = None,
 ) -> VoiceWorkerComponents:
     session, agent_version = load_session_bundle(sql, session_id)
+    boundary = PostgresTurnBoundary(
+        get_session_factory(get_settings()),
+        session_id=session.id,
+        project_id=session.project_id,
+        guard=guard,
+    )
     session_repo = cast(
         SessionRepository,
         ScopedSessionRepository(get_session_factory(get_settings()), guard),
     )
     conversation_repo = cast(
         ConversationRepository,
-        ScopedConversationRepository(get_session_factory(get_settings()), guard),
+        ScopedConversationRepository(get_session_factory(get_settings()), guard, boundary.complete),
     )
     summary_repo = cast(
         ConversationSummaryRepository,
@@ -541,4 +551,5 @@ def build_voice_worker_from_db(
         workflow_graph=workflow_graph,
         workflow_run_store=workflow_store,
         execution_guard=execution_guard,
+        turn_boundary=boundary,
     )

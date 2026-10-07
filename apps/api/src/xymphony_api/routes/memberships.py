@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from xymphony_api.auth import require_project_access
 from xymphony_api.deps import get_db_session
 from xymphony_api.errors import AppError, ConflictError, NotFoundError
-from xymphony_api.models import MembershipRow, ProjectRow, UserRow
+from xymphony_api.models import MembershipRow, OrganizationRow, ProjectRow, UserRow
 from xymphony_api.schemas import (
     MembershipCreateRequest,
     MembershipResponse,
@@ -21,12 +21,19 @@ router = APIRouter(
 )
 
 
-def _organization_id(session: Session, project_id: UUID) -> UUID:
+def _organization_id(session: Session, project_id: UUID, *, lock: bool = True) -> UUID:
     organization_id = session.scalar(
         select(ProjectRow.organization_id).where(ProjectRow.id == project_id)
     )
     if organization_id is None:
         raise NotFoundError("Project not found")
+    # Every membership mutation takes the same organization lock before counting owners.
+    if lock:
+        session.execute(
+            select(OrganizationRow.id)
+            .where(OrganizationRow.id == organization_id)
+            .with_for_update()
+        )
     return organization_id
 
 
@@ -39,7 +46,7 @@ def _require_manager(role: str) -> None:
 def list_members(
     project_id: UUID, session: Session = Depends(get_db_session)
 ) -> list[MembershipResponse]:
-    organization_id = _organization_id(session, project_id)
+    organization_id = _organization_id(session, project_id, lock=False)
     rows = session.execute(
         select(UserRow.id, UserRow.email, MembershipRow.role)
         .join(MembershipRow, MembershipRow.user_id == UserRow.id)

@@ -48,7 +48,29 @@ workflow checkpoints use the same guard. Dispatch/audio boundaries check ownersh
 Voice exchange persistence is atomic; HTTP history no longer holds its connection
 across provider calls. External side effects remain potentially uncertain after a crash.
 
-Remaining implementation: full worker failure/kill/drain acceptance, durable turn admission
-and atomic persistence, PostgreSQL indexing/evaluation jobs, shared admission budgets,
+## Turn/publication foundation
+
+Migration `0015_turn_receipts` adds durable turn identity and a partial unique index
+allowing only one accepted/running turn per session. Text `Idempotency-Key` replay
+returns the stored completed answer; mismatched input and unresolved execution return
+409. Voice speech turns use the same boundary. Exchange persistence and completed
+receipt commit together. Failed interrupted running turns are uncertain, never
+automatically replayed. Expired active receipts transition to uncertain on admission.
+
+Worker retirement now preserves assignment generations (`SET NULL` owner FK).
+Draft edits and association mutations serialize against publication. Groq validation
+uses the pinned model and releases the transaction before calling the provider.
+Published tool definitions cannot be edited/deleted. Owner removal/demotion shares
+an organization lock.
+
+Failure injection found and fixed an HTTP success-after-persistence-failure defect:
+the handler now checks the retained terminal turn, not a cleared current-turn pointer.
+
+Validation: 308 runtime/control-plane regression tests passed; seven focused turn
+receipt/workflow tests passed after fixing the discovered defects; six concurrent
+publication/receipt/fencing tests passed. These are overlapping runs, not additive counts.
+
+Remaining implementation: full worker failure/kill/drain acceptance,
+PostgreSQL indexing/evaluation jobs, shared admission budgets,
 RAG generations/performance, observability/retention/deployment/recovery, and full
 failure/concurrency/load acceptance. This checkpoint does not claim M4 completion.

@@ -10,6 +10,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -307,6 +308,7 @@ class WorkerProcessRow(Base):
 
 class WorkerRow(Base):
     __tablename__ = "runtime_workers"
+    __table_args__ = (UniqueConstraint("process_id", "project_id", name="uq_process_project"),)
 
     id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True, default=uuid4)
     organization_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
@@ -335,16 +337,48 @@ class WorkerAssignmentRow(Base):
     session_id: Mapped[UUID] = mapped_column(
         PGUUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE"), primary_key=True
     )
-    worker_id: Mapped[UUID] = mapped_column(
+    worker_id: Mapped[UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
-        ForeignKey("runtime_workers.id", ondelete="CASCADE"),
-        nullable=False,
+        ForeignKey("runtime_workers.id", ondelete="SET NULL"),
+        nullable=True,
         index=True,
     )
     project_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False, index=True)
     lease_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     generation: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     assigned_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class TurnReceiptRow(Base):
+    __tablename__ = "turn_receipts"
+    __table_args__ = (
+        UniqueConstraint("session_id", "request_key", name="uq_turn_request"),
+        Index(
+            "uq_active_session_turn",
+            "session_id",
+            unique=True,
+            postgresql_where=text("status IN ('accepted', 'running')"),
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True)
+    session_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False, index=True)
+    organization_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    request_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    input_hash: Mapped[str | None] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    response: Mapped[str | None] = mapped_column(Text)
+    error_category: Mapped[str | None] = mapped_column(String(64))
+    lease_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 

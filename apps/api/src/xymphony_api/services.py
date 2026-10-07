@@ -21,6 +21,7 @@ from xymphony_api.models import (
     AgentRow,
     AgentVersionKnowledgeBaseRow,
     AgentVersionRow,
+    AgentVersionToolRow,
     DeploymentRow,
     DocumentRow,
     KnowledgeBaseRow,
@@ -264,6 +265,9 @@ class AgentService:
         version_id: UUID,
         body: AgentVersionUpdateRequest,
     ) -> AgentVersion:
+        self._session.execute(
+            select(ProjectRow.id).where(ProjectRow.id == project_id).with_for_update()
+        )
         project = self.require_project(project_id)
         row = self._versions.get_for_agent(
             agent_id=agent_id,
@@ -273,6 +277,7 @@ class AgentService:
         )
         if row is None:
             raise NotFoundError("Agent version not found")
+        self._session.refresh(row, with_for_update=True)
         if row.status != AgentVersionStatus.DRAFT.value:
             raise ConflictError(
                 "conflict_published_immutable",
@@ -307,10 +312,6 @@ class AgentService:
         return version_to_contract(row)
 
     def publish_version(self, project_id: UUID, agent_id: UUID, version_id: UUID) -> AgentVersion:
-        # Serialize publication with KB attachment/deletion in this project.
-        self._session.execute(
-            select(ProjectRow.id).where(ProjectRow.id == project_id).with_for_update()
-        )
         project = self.require_project(project_id)
         row = self._versions.get_for_agent(
             agent_id=agent_id,
@@ -323,8 +324,10 @@ class AgentService:
         if row.status == AgentVersionStatus.PUBLISHED.value:
             return version_to_contract(row)
         llm = version_to_contract(row).llm
+        expected_hash = row.config_hash
         if normalize_llm_provider_key(llm.provider_key) == "groq":
-            model = os.getenv("GROQ_MODEL", llm.model)
+            self._session.commit()
+            model = llm.model
             try:
                 available = groq_model_available(model=model, api_key=os.getenv("GROQ_API_KEY", ""))
             except APIError as exc:
@@ -338,6 +341,15 @@ class AgentService:
                     "groq_model_unavailable",
                     "The configured Groq model is unavailable to this account",
                 )
+        # No network calls while holding publication locks.
+        self._session.execute(
+            select(ProjectRow.id).where(ProjectRow.id == project_id).with_for_update()
+        )
+        self._session.refresh(row, with_for_update=True)
+        if row.status == AgentVersionStatus.PUBLISHED.value:
+            return version_to_contract(row)
+        if row.status != AgentVersionStatus.DRAFT.value or row.config_hash != expected_hash:
+            raise ConflictError("version_changed", "Draft changed during validation; publish again")
         row.status = AgentVersionStatus.PUBLISHED.value
         row.published_at = datetime.now(tz=UTC)
         self._session.flush()
@@ -740,6 +752,7 @@ class ToolService:
     def update_tool(
         self, project_id: UUID, tool_id: UUID, body: ToolUpdateRequest
     ) -> ToolDefinition:
+        self._assert_tool_mutable(project_id, tool_id)
         project = self.require_project(project_id)
         row = self._tools.get_in_project(
             project_id=project.id,
@@ -776,6 +789,7 @@ class ToolService:
         return tool_definition_to_contract(row)
 
     def delete_tool(self, project_id: UUID, tool_id: UUID) -> None:
+        self._assert_tool_mutable(project_id, tool_id)
         project = self.require_project(project_id)
         row = self._tools.get_in_project(
             project_id=project.id,
@@ -786,12 +800,34 @@ class ToolService:
             raise NotFoundError("Tool not found")
         self._tools.delete(row)
 
+    def _assert_tool_mutable(self, project_id: UUID, tool_id: UUID) -> None:
+        self._session.execute(
+            select(ProjectRow.id).where(ProjectRow.id == project_id).with_for_update()
+        )
+        published_reference = self._session.scalar(
+            select(AgentVersionToolRow.agent_version_id)
+            .join(AgentVersionRow, AgentVersionRow.id == AgentVersionToolRow.agent_version_id)
+            .where(
+                AgentVersionToolRow.tool_definition_id == tool_id,
+                AgentVersionRow.project_id == project_id,
+                AgentVersionRow.status != AgentVersionStatus.DRAFT.value,
+            )
+            .limit(1)
+        )
+        if published_reference is not None:
+            raise ConflictError(
+                "published_tool_immutable", "Tool is used by a published version; create a new tool"
+            )
+
     # --- Agent Version ↔ Tool associations ---
 
     def _require_draft_version(
         self, project_id: UUID, agent_id: UUID, version_id: UUID
     ) -> AgentVersionRow:
         """Resolve and return the version, raising on not-found or published."""
+        self._session.execute(
+            select(ProjectRow.id).where(ProjectRow.id == project_id).with_for_update()
+        )
         project = self.require_project(project_id)
         agent = self._agents.get_in_project(
             project_id=project.id,
@@ -808,6 +844,7 @@ class ToolService:
         )
         if version_row is None:
             raise NotFoundError("Agent version not found")
+        self._session.refresh(version_row, with_for_update=True)
         if version_row.status != AgentVersionStatus.DRAFT.value:
             raise ConflictError(
                 "conflict_published_immutable",
@@ -1048,6 +1085,9 @@ class KnowledgeBaseService:
     def detach_from_version(
         self, project_id: UUID, agent_id: UUID, version_id: UUID, knowledge_base_id: UUID
     ) -> None:
+        self._session.execute(
+            select(ProjectRow.id).where(ProjectRow.id == project_id).with_for_update()
+        )
         project = self.require_project(project_id)
         agent = self._agents.get_in_project(
             project_id=project.id, organization_id=project.organization_id, agent_id=agent_id

@@ -21,9 +21,15 @@ Guard = Callable[[SqlSession], None]
 
 
 class ScopedConversationRepository:
-    def __init__(self, factory: sessionmaker[SqlSession], guard: Guard | None = None) -> None:
+    def __init__(
+        self,
+        factory: sessionmaker[SqlSession],
+        guard: Guard | None = None,
+        complete: Callable[[SqlSession, Message], None] | None = None,
+    ) -> None:
         self.factory = factory
         self.guard = guard
+        self.complete = complete
 
     def append_exchange(self, messages: tuple[Message, ...]) -> None:
         with self.factory.begin() as sql:
@@ -32,6 +38,8 @@ class ScopedConversationRepository:
             repository = PostgresConversationRepository(ConversationRepository(sql))
             for message in messages:
                 repository.append_message(message)
+            if self.complete is not None and len(messages) > 1:
+                self.complete(sql, messages[-1])
 
     def append_message(self, message: Message) -> Message:
         self.append_exchange((message,))

@@ -74,6 +74,7 @@ from xymphony_runtime.stt_config import STTRuntimeConfig
 from xymphony_runtime.summarization import ConversationSummarizer
 from xymphony_runtime.tts_config import TTSRuntimeConfig
 from xymphony_runtime.turn import RuntimeTurn
+from xymphony_runtime.turn_boundary import TurnBoundary
 from xymphony_runtime.workflow_engine import (
     WorkflowEngine,
     WorkflowExecutionError,
@@ -119,9 +120,11 @@ class AgentRuntime:
         workflow_run_store: WorkflowRunStore | None = None,
         operation_recorder: OperationRecorder | None = None,
         execution_guard: Callable[[], Awaitable[None]] | None = None,
+        turn_boundary: TurnBoundary | None = None,
     ) -> None:
         self._context = context
         self._execution_guard = execution_guard
+        self._turn_boundary = turn_boundary
         self._operation_recorder = operation_recorder
         self._output_sink = output_sink
         self._session_repository = session_repository
@@ -317,10 +320,18 @@ class AgentRuntime:
         await self._run_assistant_pipeline(turn, runtime_input.text.strip())
 
     async def _run_assistant_pipeline(self, turn: RuntimeTurn, user_text: str) -> None:
+        if self._turn_boundary is not None:
+            self._turn_boundary.running(turn.id, user_text)
         with observe(
             self._context, "agent.turn", recorder=self._operation_recorder, turn_id=turn.id
         ):
-            await self._run_assistant_pipeline_impl(turn, user_text)
+            try:
+                await self._run_assistant_pipeline_impl(turn, user_text)
+            finally:
+                if self._turn_boundary is not None:
+                    self._turn_boundary.finish_failure(
+                        turn.id, cancelled=self._context.is_turn_cancelled(turn.id)
+                    )
 
     async def _run_assistant_pipeline_impl(self, turn: RuntimeTurn, user_text: str) -> None:
         cancel_token = EventCancellationToken()
@@ -365,6 +376,8 @@ class AgentRuntime:
                 self._current_turn_id = None
 
     def _fail_provider_turn(self, turn: RuntimeTurn, *, stage: str, category: str) -> None:
+        if self._turn_boundary is not None:
+            self._turn_boundary.finish_failure(turn.id, cancelled=False)
         if not turn.state.is_terminal:
             turn.fail(error_code=f"{stage}_{category}")
             self.admit_event(
@@ -646,6 +659,8 @@ class AgentRuntime:
                 raise InvalidRuntimeInputError("a turn is already active")
 
         turn_id = uuid4()
+        if self._turn_boundary is not None:
+            self._turn_boundary.begin(turn_id)
         turn = RuntimeTurn.create(
             turn_id=turn_id,
             session_id=self._context.session_id,
@@ -670,6 +685,8 @@ class AgentRuntime:
         if self._context.is_turn_cancelled(turn.id):
             raise StaleTurnEventError(f"turn {turn.id} is cancelled")
         turn.complete()
+        if self._turn_boundary is not None:
+            self._turn_boundary.finish_failure(turn.id, cancelled=True)
         if self._current_turn_id == turn.id:
             self._current_turn_id = None
         logger.info(
@@ -697,6 +714,8 @@ class AgentRuntime:
             tts_cancel_token.cancel()
         self._context.cancel_turn(turn_id)
         turn.cancel()
+        if self._turn_boundary is not None:
+            self._turn_boundary.finish_failure(turn.id, cancelled=True)
         self.admit_event(agent_interrupted_event(self._context, turn_id=turn_id))
         if self._current_turn_id == turn_id:
             self._current_turn_id = None
@@ -1062,6 +1081,7 @@ class AgentRuntime:
                         turn_id=turn.id,
                         attributes={"provider": request.provider_key, "model": request.model},
                     ):
+                        await self.assert_execution_owner()
                         async for chunk in self._llm_provider.stream(request, cancel=cancel):
                             if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
                                 return None
@@ -1366,6 +1386,8 @@ class AgentRuntime:
         cancel: EventCancellationToken,
     ) -> None:
         await self.assert_execution_owner()
+        if self._turn_boundary is not None:
+            self._turn_boundary.running(turn.id, "")
         if self._stt_provider is None or self._stt_config is None:
             return
 

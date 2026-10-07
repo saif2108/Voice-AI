@@ -26,6 +26,7 @@ from xymphony_api.repositories import (
     SessionRepository,
 )
 from xymphony_api.retrieval import DatabaseRetriever, ScoredChunkRepository
+from xymphony_api.turn_receipts import PostgresTurnBoundary
 from xymphony_api.workflow_store import PostgresWorkflowRunStore
 from xymphony_contracts import AgentToolBinding
 from xymphony_contracts.enums import AgentVersionStatus, EventType, SessionStatus
@@ -146,6 +147,7 @@ async def run_text_turn(
     content: str,
     trace_id: str | None = None,
     request_id: str | None = None,
+    idempotency_key: str | None = None,
 ) -> str:
     session_repo = SessionRepository(sql)
     session_row = session_repo.get(session_id, project_id=project_id)
@@ -190,6 +192,20 @@ async def run_text_turn(
         )
 
     version = version_to_contract(version_row)
+    if idempotency_key is not None and not 1 <= len(idempotency_key) <= 128:
+        raise AppError(
+            code="invalid_idempotency_key", message="Invalid request key", status_code=422
+        )
+    boundary = PostgresTurnBoundary(
+        get_session_factory(get_settings()),
+        session_id=session_id,
+        project_id=project_id,
+        request_key=idempotency_key,
+        content=content,
+    )
+    cached = boundary.completed_response()
+    if cached is not None:
+        return cached
     workflow_graph: WorkflowGraph | None = None
     workflow_store: PostgresWorkflowRunStore | None = None
     if session_row.workflow_version_id is not None:
@@ -227,7 +243,9 @@ async def run_text_turn(
             status_code=409,
         ) from exc
 
-    conversation = ScopedConversationRepository(get_session_factory(get_settings()))
+    conversation = ScopedConversationRepository(
+        get_session_factory(get_settings()), complete=boundary.complete
+    )
     retriever = None
     has_knowledge = bool(
         AgentVersionKnowledgeBaseRepository(sql).list_for_version(agent_version_id=version.id)
@@ -272,6 +290,7 @@ async def run_text_turn(
         workflow_version_id=session_row.workflow_version_id,
         workflow_run_store=workflow_store,
         operation_recorder=PostgresOperationRecorder(get_session_factory(get_settings())),
+        turn_boundary=boundary,
     )
     channel_adapter = TextChannelAdapter(runtime)
     try:
@@ -303,7 +322,7 @@ async def run_text_turn(
         ),
         None,
     )
-    turn = runtime.current_turn
+    turn = runtime.turns[-1] if runtime.turns else None
     if not response or (
         turn is not None and turn.state.is_terminal and turn.state.value != "completed"
     ):
