@@ -29,6 +29,7 @@ from xymphony_contracts import (
     ToolType,
     TTSBinding,
 )
+from xymphony_contracts.intelligence import IntelligencePolicy
 
 
 def agent_to_contract(row: AgentRow) -> Agent:
@@ -58,6 +59,9 @@ def version_to_contract(row: AgentVersionRow) -> AgentVersion:
         instructions=row.instructions,
         personality=row.personality,
         require_knowledge=bool(row.require_knowledge),
+        intelligence=IntelligencePolicy.model_validate(row.intelligence)
+        if row.intelligence
+        else None,
         locale=row.locale,
         llm=LLMBinding.model_validate(row.llm),
         stt=STTBinding.model_validate(row.stt),
@@ -84,6 +88,8 @@ def session_to_contract(row: SessionRow) -> Session:
         agent_version_id=row.agent_version_id,
         created_by=row.created_by,
         workflow_version_id=row.workflow_version_id,
+        subject_id=row.subject_id,
+        identity_authority=row.identity_authority,
         deployment_id=row.deployment_id,
         status=SessionStatus(row.status),
         channel=Channel(row.channel),

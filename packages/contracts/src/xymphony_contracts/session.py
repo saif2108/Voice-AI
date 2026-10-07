@@ -37,6 +37,8 @@ class Session(BaseModel):
     agent_id: UUID
     agent_version_id: UUID
     created_by: UUID | None = None
+    subject_id: UUID | None = None
+    identity_authority: str = "anonymous"
     workflow_version_id: UUID | None = None
     deployment_id: UUID | None = None
     status: SessionStatus = SessionStatus.INITIALIZING

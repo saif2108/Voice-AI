@@ -1,0 +1,122 @@
+"use client";
+
+import { useParams } from "next/navigation";
+import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import { projectPagedRequest, projectRequest } from "../../../lib/api";
+import { useProjectWriteAccess } from "../../../lib/m3";
+
+type Version = {
+  id: string; version_n: number; status: string; instructions: string; personality: string;
+  locale: string; require_knowledge: boolean; llm: unknown; stt: unknown; tts: unknown;
+  tools: unknown[]; intelligence: Record<string, unknown> | null;
+};
+type Session = { id: string; agent_id: string; agent_version_id: string; subject_id: string | null; identity_authority: string };
+type Snapshot = {
+  model_request_id: string; turn_id: string; agent_version_id: string;
+  manifest: { estimator: string; estimated_input_tokens: number; output_reserve_tokens: number;
+    input_limit_tokens: number | null; selections: { source: { kind: string; source_id: string; required: boolean }; selected: boolean; reason: string; estimated_tokens: number }[] };
+};
+const DEFAULT_CONTEXT = { context_window_tokens: 16384, max_input_tokens: 8192, output_reserve_tokens: 4096, safety_margin_percent: 20, protocol_tokens_per_message: 8, max_sources: 64 };
+type ContextPolicy = typeof DEFAULT_CONTEXT;
+const LABELS: Record<keyof ContextPolicy, string> = {
+  context_window_tokens: "Model context window", max_input_tokens: "Maximum input estimate",
+  output_reserve_tokens: "Output token reserve", safety_margin_percent: "Estimation safety margin (%)",
+  protocol_tokens_per_message: "Protocol overhead per message", max_sources: "Maximum context sources",
+};
+
+export default function IntelligencePage() {
+  const { id: agentId } = useParams<{ id: string }>();
+  const { canWrite, roleLoading, roleError } = useProjectWriteAccess();
+  const [versions, setVersions] = useState<Version[]>([]);
+  const [selectedId, setSelectedId] = useState("");
+  const [context, setContext] = useState<ContextPolicy>(DEFAULT_CONTEXT);
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [sessionId, setSessionId] = useState("");
+  const [snapshots, setSnapshots] = useState<Snapshot[]>([]);
+  const [nextOffset, setNextOffset] = useState<number | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [inspecting, setInspecting] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const selected = versions.find(v => v.id === selectedId);
+  const session = sessions.find(s => s.id === sessionId);
+
+  const choose = useCallback((version: Version) => {
+    setSelectedId(version.id);
+    setContext({ ...DEFAULT_CONTEXT, ...(version.intelligence?.context as Partial<ContextPolicy> | undefined) });
+  }, []);
+  const load = useCallback(async () => {
+    setLoading(true); setError("");
+    try {
+      const [v, s] = await Promise.all([
+        projectPagedRequest<Version>(`/agents/${agentId}/versions`),
+        projectPagedRequest<Session>("/sessions"),
+      ]);
+      setVersions(v.items);
+      const latest = [...v.items].sort((a, b) => b.version_n - a.version_n)[0];
+      if (latest) choose(latest);
+      setSessions(s.items.filter(item => item.agent_id === agentId));
+    } catch (e) { setError(e instanceof Error ? e.message : "Unable to load intelligence configuration."); }
+    finally { setLoading(false); }
+  }, [agentId, choose]);
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- Load authorized persisted configuration on entry.
+  useEffect(() => { void load(); }, [load]);
+
+  async function save() {
+    if (!selected || !canWrite || saving) return;
+    setSaving(true); setError(""); setNotice("");
+    try {
+      const intelligence = { ...(selected.intelligence ?? {}), schema_version: 1, context };
+      const body = selected.status === "draft" ? { intelligence } : {
+        instructions: selected.instructions, personality: selected.personality, locale: selected.locale,
+        require_knowledge: selected.require_knowledge, llm: selected.llm, stt: selected.stt, tts: selected.tts,
+        tools: selected.tools, intelligence,
+      };
+      const result = await projectRequest<Version>(`/agents/${agentId}/versions${selected.status === "draft" ? `/${selected.id}` : ""}`, {
+        method: selected.status === "draft" ? "PATCH" : "POST", body: JSON.stringify(body),
+      });
+      setVersions(current => [result, ...current.filter(v => v.id !== result.id)]);
+      choose(result);
+      setNotice(`Saved draft v${result.version_n}. Review and publish from Versions; existing sessions keep their pinned policy.`);
+    } catch (e) { setError(e instanceof Error ? e.message : "Unable to save policy."); }
+    finally { setSaving(false); }
+  }
+  async function inspect(offset = 0) {
+    if (!sessionId || inspecting) return;
+    setInspecting(true); setError("");
+    try {
+      const result = await projectRequest<{ items: Snapshot[]; next_offset: number | null }>(`/sessions/${sessionId}/context?limit=20&offset=${offset}`);
+      setSnapshots(current => offset ? [...current, ...result.items] : result.items);
+      setNextOffset(result.next_offset);
+    } catch (e) { setError(e instanceof Error ? e.message : "Unable to inspect context."); }
+    finally { setInspecting(false); }
+  }
+  const inputClass = "mt-1 w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-sm disabled:opacity-50";
+  return <section className="mx-auto max-w-5xl space-y-6 px-5 py-8">
+    <header><h1 className="text-2xl font-semibold">Agent intelligence</h1><p className="mt-2 text-sm text-neutral-600">Version-pinned context limits and persisted selection evidence. Token values are conservative estimates, not billed usage.</p></header>
+    {(error || roleError) && <p role="alert" className="rounded-md bg-red-50 p-3 text-red-800">{error || roleError}</p>}
+    {notice && <p role="status" className="rounded-md bg-emerald-50 p-3 text-emerald-800">{notice}</p>}
+    <button type="button" disabled={loading || saving} onClick={() => void load()} className="rounded-md border px-3 py-2 text-sm disabled:opacity-50">{loading ? "Loading…" : "Refresh configuration"}</button>
+    {!loading && !selected && <p>Save a draft in <Link className="underline" href={`/agents/${agentId}/overview`}>Overview</Link> to configure context.</p>}
+    {selected && <div className="space-y-4 rounded-xl border bg-white p-5">
+      <label className="block text-sm font-medium">Version<select className={inputClass} value={selectedId} disabled={saving} onChange={e => { const v = versions.find(item => item.id === e.target.value); if (v) choose(v); }}>{versions.map(v => <option key={v.id} value={v.id}>v{v.version_n} — {v.status}</option>)}</select></label>
+      {!selected.intelligence && <p className="text-sm text-neutral-600">This version uses legacy budgeting. Saving a policy opts the draft into conservative budgeting.</p>}
+      <div className="grid gap-4 sm:grid-cols-2">{(Object.keys(LABELS) as (keyof ContextPolicy)[]).map(key => <label key={key} className="text-sm">{LABELS[key]}<input type="number" step="1" required className={inputClass} value={context[key]} disabled={!canWrite || saving} onChange={e => setContext(current => ({ ...current, [key]: Number(e.target.value) }))} /></label>)}</div>
+      <p className="text-xs text-neutral-600">Required knowledge and complete tool exchanges cannot be silently dropped. Published versions are immutable.</p>
+      <button type="button" onClick={() => void save()} disabled={!canWrite || roleLoading || saving} className="rounded-md bg-neutral-950 px-4 py-2 text-sm text-white disabled:opacity-50">{saving ? "Saving…" : selected.status === "draft" ? "Save context policy" : "Create draft with this policy"}</button>
+      {!roleLoading && !canWrite && <p className="text-sm text-neutral-500">Your project role allows inspection only.</p>}
+      <Link className="ml-4 text-sm underline" href={`/agents/${agentId}/versions`}>Review and publish</Link>
+    </div>}
+    <div className="space-y-4 rounded-xl border bg-white p-5">
+      <h2 className="text-lg font-semibold">Session context inspection</h2>
+      <label className="block text-sm">Session<select className={inputClass} value={sessionId} disabled={inspecting} onChange={e => { setSessionId(e.target.value); setSnapshots([]); setNextOffset(null); }}><option value="">Select a session</option>{sessions.map(s => <option key={s.id} value={s.id}>{s.id}</option>)}</select></label>
+      {session && <p className="break-all text-xs text-neutral-500">Pinned version: {session.agent_version_id} · Identity: {session.identity_authority} · Subject: {session.subject_id ?? "session only"}</p>}
+      <button type="button" disabled={!sessionId || inspecting} onClick={() => void inspect()} className="rounded-md border px-3 py-2 text-sm disabled:opacity-50">{inspecting ? "Loading evidence…" : "Load context evidence"}</button>
+      {sessionId && !inspecting && snapshots.length === 0 && <p className="text-sm text-neutral-500">No context evidence loaded. New model requests record evidence; historical requests are not backfilled.</p>}
+      {snapshots.map(snapshot => <details key={snapshot.model_request_id} className="rounded-md border p-3"><summary className="cursor-pointer break-all text-sm">Request {snapshot.model_request_id} · Input estimate {snapshot.manifest.estimated_input_tokens} / {snapshot.manifest.input_limit_tokens ?? "unbounded"} · Output reserve {snapshot.manifest.output_reserve_tokens}</summary><p className="mt-2 break-all text-xs text-neutral-500">Turn: {snapshot.turn_id} · Estimator: {snapshot.manifest.estimator}</p><div className="mt-3 overflow-x-auto"><table className="w-full text-left text-xs"><thead><tr><th className="p-2">Source</th><th className="p-2">Selection</th><th className="p-2">Estimate</th></tr></thead><tbody>{snapshot.manifest.selections.map((item, index) => <tr key={index} className="border-t"><td className="break-all p-2">{item.source.kind}: {item.source.source_id}{item.source.required && " (required)"}</td><td className="p-2">{item.selected ? "Included" : "Omitted"} · {item.reason}</td><td className="p-2">{item.estimated_tokens}</td></tr>)}</tbody></table></div></details>)}
+      {nextOffset !== null && <button type="button" disabled={inspecting} className="rounded-md border px-3 py-2 text-sm" onClick={() => void inspect(nextOffset)}>Load older requests</button>}
+    </div>
+  </section>;
+}

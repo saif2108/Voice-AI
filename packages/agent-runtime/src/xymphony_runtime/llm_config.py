@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 
 from pydantic import JsonValue
 
+from xymphony_contracts.intelligence import ContextPolicy
+
 
 @dataclass(frozen=True)
 class LLMRuntimeConfig:
@@ -19,3 +21,4 @@ class LLMRuntimeConfig:
     max_output_tokens: int | None = None
     top_p: float | None = None
     max_tool_iterations: int = 4
+    context_policy: ContextPolicy | None = None

@@ -94,6 +94,25 @@ class MembershipRow(Base):
     )
 
 
+class CallerSubjectRow(Base):
+    __tablename__ = "caller_subjects"
+    __table_args__ = (
+        UniqueConstraint("project_id", "dashboard_actor_id", name="uq_subject_project_actor"),
+    )
+
+    id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    project_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    dashboard_actor_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
 class AgentRow(Base):
     __tablename__ = "agents"
 
@@ -153,6 +172,7 @@ class AgentVersionRow(Base):
     require_knowledge: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
+    intelligence: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     locale: Mapped[str] = mapped_column(String(16), nullable=False, default="en")
     llm: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     stt: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
@@ -206,6 +226,12 @@ class SessionRow(Base):
     )
     workflow_version_id: Mapped[UUID | None] = mapped_column(
         PGUUID(as_uuid=True), ForeignKey("workflow_versions.id", ondelete="RESTRICT"), nullable=True
+    )
+    subject_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("caller_subjects.id", ondelete="SET NULL")
+    )
+    identity_authority: Mapped[str] = mapped_column(
+        String(32), nullable=False, server_default="anonymous", default="anonymous"
     )
     deployment_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="initializing")
@@ -572,6 +598,30 @@ class WorkflowRunRow(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ContextSnapshotRow(Base):
+    __tablename__ = "context_snapshots"
+    __table_args__ = (
+        Index("ix_context_project_session", "project_id", "session_id", "created_at", "id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True, default=uuid4)
+    organization_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    project_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    session_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False
+    )
+    agent_version_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("agent_versions.id", ondelete="RESTRICT"), nullable=False
+    )
+    turn_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    manifest: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
 
 
 class ExecutionOperationRow(Base):

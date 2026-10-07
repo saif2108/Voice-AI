@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 
 from openai import APIError
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from xymphony_api.errors import AppError, ConflictError, NotFoundError
@@ -22,6 +23,7 @@ from xymphony_api.models import (
     AgentVersionKnowledgeBaseRow,
     AgentVersionRow,
     AgentVersionToolRow,
+    CallerSubjectRow,
     DeploymentRow,
     DocumentRow,
     KnowledgeBaseRow,
@@ -58,6 +60,7 @@ from xymphony_contracts import (
     Agent,
     AgentVersion,
     AgentVersionStatus,
+    Channel,
     Message,
     SessionStatus,
     ToolDefinition,
@@ -172,6 +175,14 @@ class AgentService:
             raise NotFoundError("Agent not found")
         now = datetime.now(tz=UTC)
         version_n = self._versions.next_version_n(agent.id)
+        previous = self._versions.get_latest_published_for_agent(
+            agent_id=agent.id,
+            organization_id=project.organization_id,
+            project_id=project.id,
+        )
+        intelligence = body.intelligence
+        if "intelligence" not in body.model_fields_set and previous is not None:
+            intelligence = version_to_contract(previous).intelligence
         snapshot = AgentVersion(
             id=uuid4(),
             organization_id=project.organization_id,
@@ -182,6 +193,7 @@ class AgentService:
             instructions=body.instructions,
             personality=body.personality,
             require_knowledge=body.require_knowledge,
+            intelligence=intelligence,
             locale=body.locale,
             llm=body.llm,
             stt=body.stt,
@@ -200,6 +212,9 @@ class AgentService:
             instructions=snapshot.instructions,
             personality=snapshot.personality,
             require_knowledge=snapshot.require_knowledge,
+            intelligence=snapshot.intelligence.model_dump(mode="json")
+            if snapshot.intelligence
+            else None,
             locale=snapshot.locale,
             llm=snapshot.llm.model_dump(mode="json"),
             stt=snapshot.stt.model_dump(mode="json"),
@@ -210,11 +225,6 @@ class AgentService:
             published_at=None,
         )
         self._versions.add(row)
-        previous = self._versions.get_latest_published_for_agent(
-            agent_id=agent.id,
-            organization_id=project.organization_id,
-            project_id=project.id,
-        )
         if previous is not None:
             for association in self._version_tools.list_for_version(agent_version_id=previous.id):
                 self._version_tools.attach(
@@ -295,6 +305,7 @@ class AgentService:
                     "instructions": body.instructions,
                     "personality": body.personality,
                     "require_knowledge": body.require_knowledge,
+                    "intelligence": body.intelligence,
                     "locale": body.locale,
                     "llm": body.llm,
                     "stt": body.stt,
@@ -308,6 +319,9 @@ class AgentService:
         row.instructions = updated.instructions
         row.personality = updated.personality
         row.require_knowledge = updated.require_knowledge
+        row.intelligence = (
+            updated.intelligence.model_dump(mode="json") if updated.intelligence else None
+        )
         row.locale = updated.locale
         row.llm = updated.llm.model_dump(mode="json")
         row.stt = updated.stt.model_dump(mode="json")
@@ -549,7 +563,29 @@ class SessionService:
                 )
 
         now = datetime.now(tz=UTC)
+        subject_id = None
+        identity_authority = "anonymous"
+        if created_by is not None and body.channel == Channel.PLAYGROUND:
+            # Only the authenticated route supplies created_by; client subject IDs
+            # are intentionally absent from SessionCreateRequest.
+            subject_id = self._session.scalar(
+                insert(CallerSubjectRow)
+                .values(
+                    id=uuid4(),
+                    organization_id=project.organization_id,
+                    project_id=project.id,
+                    dashboard_actor_id=created_by,
+                )
+                .on_conflict_do_update(
+                    constraint="uq_subject_project_actor",
+                    set_={"dashboard_actor_id": created_by},
+                )
+                .returning(CallerSubjectRow.id)
+            )
+            identity_authority = "authenticated_dashboard"
         row = SessionRow(
+            subject_id=subject_id,
+            identity_authority=identity_authority,
             id=uuid4(),
             organization_id=project.organization_id,
             project_id=project.id,

@@ -20,6 +20,7 @@ from xymphony_contracts import (
     ToolType,
     TTSBinding,
 )
+from xymphony_contracts.intelligence import IntelligencePolicy
 
 
 class AgentCreateRequest(BaseModel):
@@ -52,6 +53,7 @@ class AgentVersionCreateRequest(BaseModel):
     instructions: str = Field(min_length=1, max_length=32_000)
     personality: str = Field(default="", max_length=8_000)
     require_knowledge: bool = False
+    intelligence: IntelligencePolicy | None = None
     locale: str = Field(default="en", min_length=2, max_length=16)
     llm: LLMBinding
     stt: STTBinding
@@ -77,6 +79,7 @@ class AgentVersionUpdateRequest(BaseModel):
     instructions: str | None = Field(default=None, min_length=1, max_length=32_000)
     personality: str | None = Field(default=None, max_length=8_000)
     require_knowledge: bool | None = None
+    intelligence: IntelligencePolicy | None = None
     locale: str | None = Field(default=None, min_length=2, max_length=16)
     llm: LLMBinding | None = None
     stt: STTBinding | None = None

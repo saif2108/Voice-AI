@@ -14,6 +14,7 @@ const TABS = [
   { label: "Voice", href: "voice" },
   { label: "Knowledge", href: "knowledge" },
   { label: "Tools", href: "tools" },
+  { label: "Intelligence", href: "intelligence" },
   { label: "Playground", href: "playground" },
   { label: "Versions", href: "versions" },
 ];

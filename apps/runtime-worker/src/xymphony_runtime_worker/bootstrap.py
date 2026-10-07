@@ -12,6 +12,7 @@ from pydantic import JsonValue
 from sqlalchemy.orm import Session as SqlSession
 
 from xymphony_api.config import get_settings
+from xymphony_api.context_manifest import PostgresContextManifestRecorder
 from xymphony_api.db import get_session_factory
 from xymphony_api.mapping import session_to_contract, version_to_contract
 from xymphony_api.models import SessionRow, WorkflowVersionRow
@@ -65,6 +66,7 @@ from xymphony_runtime import (
     STTRuntimeConfig,
     TTSRuntimeConfig,
 )
+from xymphony_runtime.context_manifest import ContextManifestRecorder
 from xymphony_runtime.rag_config import RAGRuntimeConfig, Retriever
 from xymphony_runtime.turn_boundary import TurnBoundary
 from xymphony_runtime.workflow_engine import WorkflowRunStore
@@ -235,6 +237,8 @@ def runtime_context_from_session(session: SessionContract) -> RuntimeContext:
         organization_id=session.organization_id,
         project_id=session.project_id,
         agent_id=session.agent_id,
+        subject_id=session.subject_id,
+        dashboard_actor_id=session.created_by,
         agent_version_id=session.agent_version_id,
         config_hash=session.config_hash,
         deployment_id=session.deployment_id,
@@ -322,6 +326,7 @@ def runtime_configs_from_version(
         LLMRuntimeConfig(
             provider_key=llm_key,
             model=version.llm.model,
+            context_policy=version.intelligence.context if version.intelligence else None,
             system_instructions=version.compiled_system_prompt(),
             params=dict(version.llm.params),
             max_input_tokens=min(_llm_max_input_tokens(version.llm.params) or 8192, 64000),
@@ -394,6 +399,7 @@ def build_voice_worker(
     workflow_run_store: WorkflowRunStore | None = None,
     execution_guard: Callable[[], Awaitable[None]] | None = None,
     turn_boundary: TurnBoundary | None = None,
+    context_manifest_recorder: ContextManifestRecorder | None = None,
 ) -> VoiceWorkerComponents:
     if session.agent_version_id != agent_version.id:
         msg = "session is not pinned to the supplied agent version"
@@ -444,6 +450,7 @@ def build_voice_worker(
         operation_recorder=PostgresOperationRecorder(get_session_factory(get_settings())),
         execution_guard=execution_guard,
         turn_boundary=turn_boundary,
+        context_manifest_recorder=context_manifest_recorder,
     )
 
     resolved_transport = transport or LiveKitMediaTransport()
@@ -544,6 +551,9 @@ def build_voice_worker_from_db(
         session_repository=session_repo,
         conversation_repository=conversation_repo,
         summary_repository=summary_repo,
+        context_manifest_recorder=PostgresContextManifestRecorder(
+            get_session_factory(get_settings()), guard
+        ),
         transport=transport,
         llm_provider=llm_provider,
         stt_provider=stt_provider,

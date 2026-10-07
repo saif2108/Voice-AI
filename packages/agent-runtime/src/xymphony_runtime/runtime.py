@@ -17,6 +17,7 @@ from pydantic import JsonValue
 from xymphony_contracts import Event
 from xymphony_contracts.enums import EventType, MessageRole, SessionEndReason, SessionStatus
 from xymphony_contracts.events import TextRange, TranscriptFramePayload
+from xymphony_contracts.intelligence import ContextSource
 from xymphony_contracts.llm import LLMMessage, LLMProvider, LLMRole, LLMToolCall
 from xymphony_contracts.persistence import (
     ConversationRepository,
@@ -31,6 +32,7 @@ from xymphony_contracts.tts import TTSProvider, TTSRequest
 from xymphony_contracts.workflow import WorkflowGraph, WorkflowNodeType
 from xymphony_runtime.cancellation import EventCancellationToken
 from xymphony_runtime.context import RuntimeContext
+from xymphony_runtime.context_manifest import ContextManifestRecorder
 from xymphony_runtime.conversation import build_text_message
 from xymphony_runtime.dispatch import (
     agent_interrupted_event,
@@ -122,7 +124,9 @@ class AgentRuntime:
         operation_recorder: OperationRecorder | None = None,
         execution_guard: Callable[[], Awaitable[None]] | None = None,
         turn_boundary: TurnBoundary | None = None,
+        context_manifest_recorder: ContextManifestRecorder | None = None,
     ) -> None:
+        self._context_manifest_recorder = context_manifest_recorder
         self._context = context
         self._execution_guard = execution_guard
         self._turn_boundary = turn_boundary
@@ -808,12 +812,13 @@ class AgentRuntime:
         text: str,
         cancel: EventCancellationToken,
         turn_id: UUID,
+        sources: list[ContextSource] | None = None,
     ) -> str | None:
         with observe(
             self._context, "rag.retrieve", recorder=self._operation_recorder, turn_id=turn_id
         ) as outcome:
             return await self._retrieve_knowledge_impl(
-                text=text, cancel=cancel, turn_id=turn_id, outcome=outcome
+                text=text, cancel=cancel, turn_id=turn_id, outcome=outcome, sources=sources
             )
 
     async def _retrieve_knowledge_impl(
@@ -823,6 +828,7 @@ class AgentRuntime:
         cancel: EventCancellationToken,
         turn_id: UUID,
         outcome: ObservationOutcome,
+        sources: list[ContextSource] | None = None,
     ) -> str | None:
         if not self.rag_enabled or not text.strip():
             return None
@@ -877,6 +883,16 @@ class AgentRuntime:
                 raise KnowledgeUnavailableError("Required knowledge has no matching results")
             return None
 
+        if sources is not None:
+            sources.extend(
+                ContextSource(
+                    kind="knowledge",
+                    source_id=result.chunk_id,
+                    revision=result.document_id,
+                    required=self._rag_config.required,
+                )
+                for result in results
+            )
         return format_retrieval_context(results)
 
     async def _recall_memory(
@@ -1033,6 +1049,7 @@ class AgentRuntime:
             assembly_history = preparation.history_for_assembly
 
         knowledge_text: str | None = None
+        knowledge_sources: list[ContextSource] = []
         if include_rag and self._rag_config.required and not self.rag_enabled:
             raise KnowledgeUnavailableError("Required knowledge is not configured")
         if include_rag and self.rag_enabled and text.strip():
@@ -1040,6 +1057,7 @@ class AgentRuntime:
                 text=text,
                 cancel=cancel,
                 turn_id=turn.id,
+                sources=knowledge_sources,
             )
             if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
                 return None
@@ -1066,12 +1084,14 @@ class AgentRuntime:
                 return None
 
             try:
-                request = self._llm_context_assembler.assemble(
+                assembly = self._llm_context_assembler.assemble_result(
                     history=assembly_history,
                     current_user_text=text,
                     config=self._llm_config,
                     summary_text=summary_text,
                     knowledge_text=knowledge_text,
+                    knowledge_required=include_rag and self._rag_config.required,
+                    knowledge_sources=knowledge_sources,
                     memory_text=memory_text,
                     tools=tool_definitions,
                     extra_messages=extra_messages,
@@ -1099,6 +1119,15 @@ class AgentRuntime:
                 )
                 return None
 
+            request = assembly.request
+            model_request_id = uuid4()
+            if self._context_manifest_recorder is not None:
+                model_request_id = await asyncio.to_thread(
+                    self._context_manifest_recorder.record,
+                    self._context,
+                    turn.id,
+                    assembly.manifest,
+                )
             full_text_parts: list[str] = []
             output_chars = 0
             finish_reason = "stop"
@@ -1115,7 +1144,7 @@ class AgentRuntime:
             )
 
             try:
-                self._context.provider_call_id = uuid4().hex
+                self._context.provider_call_id = model_request_id.hex
                 try:
                     with observe(
                         self._context,

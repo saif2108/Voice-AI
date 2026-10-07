@@ -18,6 +18,8 @@ class RuntimeContext:
     agent_version_id: UUID
     config_hash: str
     deployment_id: UUID | None = None
+    subject_id: UUID | None = None
+    dashboard_actor_id: UUID | None = None
     trace_id: str = field(default_factory=lambda: uuid4().hex)
     request_id: str | None = None
     workflow_run_id: UUID | None = None

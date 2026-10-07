@@ -103,6 +103,30 @@ class ScopedSummaryRepository:
         self.factory = factory
         self.guard = guard
 
+    def uncovered_before(
+        self,
+        session_id: UUID,
+        *,
+        organization_id: UUID,
+        through: int,
+        before: int,
+    ) -> tuple[Message, ...]:
+        """Bounded oldest uncovered page, independent of the recent-history window."""
+        with self.factory() as sql:
+            rows = sql.scalars(
+                select(ConversationMessageRow)
+                .where(
+                    ConversationMessageRow.session_id == session_id,
+                    ConversationMessageRow.organization_id == organization_id,
+                    ConversationMessageRow.status == "committed",
+                    ConversationMessageRow.sequence > through,
+                    ConversationMessageRow.sequence < before,
+                )
+                .order_by(ConversationMessageRow.sequence)
+                .limit(200)
+            )
+            return tuple(message_to_contract(row) for row in rows)
+
     def get_latest(
         self, session_id: UUID, *, organization_id: UUID | None = None
     ) -> ConversationSummary | None:

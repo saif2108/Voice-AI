@@ -22,7 +22,7 @@ def ready(session: Session = Depends(get_db_session)) -> HealthResponse:
         session.execute(text("SELECT 1"))
         revision = session.execute(text("SELECT version_num FROM alembic_version")).scalar()
         vector = session.execute(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'"))
-        if revision != "0021_operation_worker_context" or vector.scalar() != 1:
+        if revision != "0022_intelligence_context" or vector.scalar() != 1:
             raise AppError(
                 code="not_ready", message="Database schema is not ready", status_code=503
             )

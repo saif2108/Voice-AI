@@ -9,7 +9,7 @@ from xymphony_api.auth import current_user_id, require_project_access
 from xymphony_api.config import Settings, get_settings
 from xymphony_api.deps import get_db_session, get_session_service
 from xymphony_api.errors import AppError
-from xymphony_api.models import WorkflowRunRow
+from xymphony_api.models import ContextSnapshotRow, WorkflowRunRow
 from xymphony_api.schemas import (
     LiveKitTokenResponse,
     MessageListResponse,
@@ -21,6 +21,7 @@ from xymphony_api.schemas import (
 from xymphony_api.services import SessionService
 from xymphony_api.text_turn import run_text_turn
 from xymphony_api.workflow_store import run_contract
+from xymphony_contracts.intelligence import ContextManifest
 from xymphony_contracts.session import Session
 from xymphony_contracts.workflow import WorkflowRun
 from xymphony_realtime.livekit_token import LiveKitCredentials, mint_participant_token
@@ -34,6 +35,55 @@ router = APIRouter(
 
 class WorkflowRunListResponse(BaseModel):
     items: list[WorkflowRun]
+
+
+class ContextSnapshotView(BaseModel):
+    model_request_id: UUID
+    turn_id: UUID
+    agent_version_id: UUID
+    manifest: ContextManifest
+
+
+class ContextSnapshotList(BaseModel):
+    items: list[ContextSnapshotView]
+    next_offset: int | None = None
+
+
+@router.get("/sessions/{session_id}/context", response_model=ContextSnapshotList)
+def inspect_context(
+    project_id: UUID,
+    session_id: UUID,
+    service: SessionService = Depends(get_session_service),
+    sql: SqlSession = Depends(get_db_session),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> ContextSnapshotList:
+    session = service.get_session(project_id, session_id)
+    rows = list(
+        sql.scalars(
+            select(ContextSnapshotRow)
+            .where(
+                ContextSnapshotRow.project_id == project_id,
+                ContextSnapshotRow.organization_id == session.organization_id,
+                ContextSnapshotRow.session_id == session_id,
+            )
+            .order_by(ContextSnapshotRow.created_at.desc(), ContextSnapshotRow.id.desc())
+            .offset(offset)
+            .limit(limit + 1)
+        )
+    )
+    return ContextSnapshotList(
+        items=[
+            ContextSnapshotView(
+                model_request_id=row.id,
+                turn_id=row.turn_id,
+                agent_version_id=row.agent_version_id,
+                manifest=ContextManifest.model_validate(row.manifest),
+            )
+            for row in rows[:limit]
+        ],
+        next_offset=offset + limit if len(rows) > limit else None,
+    )
 
 
 @router.post("/sessions", response_model=Session, status_code=status.HTTP_201_CREATED)

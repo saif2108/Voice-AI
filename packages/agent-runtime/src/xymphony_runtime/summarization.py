@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -18,6 +19,7 @@ from xymphony_runtime.context_budget import ContextBudgetPolicy
 from xymphony_runtime.conversation import message_sequence, message_text, message_to_llm
 from xymphony_runtime.errors import ContextBudgetExceededError
 from xymphony_runtime.llm_config import LLMRuntimeConfig
+from xymphony_runtime.llm_context import LLMContextAssembler
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +109,81 @@ class ConversationSummarizer:
             return SummaryPreparation(summary_text=None, history_for_assembly=history_tuple)
 
         pairs = _committed_pairs(history_tuple)
+        # Production repositories can recover older uncovered sources without
+        # loading the entire transcript. Coverage advances only after a valid,
+        # uncancelled summary commits. Large backlogs fail explicitly and can
+        # make incremental progress on a later turn; no sequence is skipped.
+        gap_reader = getattr(self._summary_repository, "uncovered_before", None)
+        existing = await asyncio.to_thread(
+            self._summary_repository.get_latest, session_id, organization_id=organization_id
+        )
+        if callable(gap_reader) and pairs:
+            before = _message_seq(pairs[0][0], pairs)
+            for _ in range(4):
+                through = existing.through_sequence if existing else 0
+                missing = await asyncio.to_thread(
+                    gap_reader,
+                    session_id,
+                    organization_id=organization_id,
+                    through=through,
+                    before=before,
+                )
+                if not missing:
+                    break
+                batch: list[Message] = []
+                # Bound source size before generation, preserving its exact
+                # coverage prefix. The assembler performs the final check.
+                allowance = max(128, max_tokens // 2)
+                size = 0
+                for message in missing:
+                    length = len((message_text(message) or "").encode("utf-8")) + 32
+                    if batch and size + length > allowance:
+                        break
+                    batch.append(message)
+                    size += length
+                recovered = await self._generate_summary(
+                    prior_summary=existing.summary_text if existing else None,
+                    messages=batch,
+                    cancel=cancel,
+                    short=True,
+                )
+                if cancel.cancelled or is_turn_cancelled():
+                    return SummaryPreparation(summary_text=None, history_for_assembly=history_tuple)
+                if not recovered.strip():
+                    raise ContextBudgetExceededError("Older history could not be summarized safely")
+                existing = ConversationSummary(
+                    id=existing.id if existing else uuid4(),
+                    session_id=session_id,
+                    organization_id=organization_id,
+                    agent_version_id=agent_version_id,
+                    through_sequence=max(
+                        _message_seq(message, _committed_pairs(batch)) for message in batch
+                    ),
+                    summary_text=recovered.strip(),
+                    source_message_count=len(batch),
+                    created_at=datetime.now(tz=UTC),
+                )
+                await asyncio.to_thread(self._summary_repository.upsert, existing)
+            else:
+                remaining = await asyncio.to_thread(
+                    gap_reader,
+                    session_id,
+                    organization_id=organization_id,
+                    through=existing.through_sequence if existing else 0,
+                    before=before,
+                )
+                if remaining:
+                    raise ContextBudgetExceededError(
+                        "Summary catch-up limit reached; retry to continue"
+                    )
+        if existing is not None:
+            pairs = tuple(
+                (message, llm)
+                for message, llm in pairs
+                if _message_seq(message, _committed_pairs(history_tuple))
+                > existing.through_sequence
+            )
+            history_tuple = tuple(message for message, _ in pairs)
         llm_history = tuple(llm for _, llm in pairs)
         try:
             needs_summary = self._budget_policy.would_drop_history(
@@ -119,7 +196,10 @@ class ConversationSummarizer:
             return SummaryPreparation(summary_text=None, history_for_assembly=history_tuple)
 
         if not needs_summary:
-            return SummaryPreparation(summary_text=None, history_for_assembly=history_tuple)
+            return SummaryPreparation(
+                summary_text=existing.summary_text if existing else None,
+                history_for_assembly=history_tuple,
+            )
 
         selected = self._budget_policy.select_history(
             llm_history,
@@ -132,10 +212,6 @@ class ConversationSummarizer:
         dropped_pairs = pairs[:drop_count]
         recent_messages = tuple(message for message, _ in pairs[drop_count:])
 
-        existing = self._summary_repository.get_latest(
-            session_id,
-            organization_id=organization_id,
-        )
         through = existing.through_sequence if existing is not None else 0
         newly_uncovered = [
             message for message, _ in dropped_pairs if _message_seq(message, pairs) > through
@@ -230,7 +306,7 @@ class ConversationSummarizer:
                 summary_text=existing.summary_text if existing is not None else None,
                 history_for_assembly=recent_messages,
             )
-        self._summary_repository.upsert(summary)
+        await asyncio.to_thread(self._summary_repository.upsert, summary)
         logger.info(
             "conversation_summary_persisted",
             extra={
@@ -288,6 +364,12 @@ class ConversationSummarizer:
             max_output_tokens=self._llm_config.max_output_tokens,
             top_p=self._llm_config.top_p,
         )
+        if self._llm_config.context_policy is not None:
+            request = LLMContextAssembler().assemble(
+                history=(),
+                current_user_text=user_content,
+                config=replace(self._llm_config, system_instructions=request.system),
+            )
         parts: list[str] = []
         async for chunk in self._llm_provider.stream(request, cancel=cancel):
             if cancel.cancelled:

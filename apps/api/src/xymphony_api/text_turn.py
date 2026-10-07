@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 from sqlalchemy.orm import Session as SqlSession
 
 from xymphony_api.config import get_settings
+from xymphony_api.context_manifest import PostgresContextManifestRecorder
 from xymphony_api.db import get_session_factory
 from xymphony_api.errors import AppError, NotFoundError
 from xymphony_api.mapping import session_to_contract, version_to_contract
@@ -90,7 +91,8 @@ class _SessionIsolatedRetriever:
 
 
 def _runtime_llm_config(version: AgentVersionRow) -> LLMRuntimeConfig:
-    binding = version_to_contract(version).llm
+    snapshot = version_to_contract(version)
+    binding = snapshot.llm
     params = binding.params
 
     def integer_param(name: str) -> int | None:
@@ -120,7 +122,8 @@ def _runtime_llm_config(version: AgentVersionRow) -> LLMRuntimeConfig:
     return LLMRuntimeConfig(
         provider_key=normalize_llm_provider_key(binding.provider_key),
         model=binding.model,
-        system_instructions=version_to_contract(version).compiled_system_prompt(),
+        context_policy=snapshot.intelligence.context if snapshot.intelligence else None,
+        system_instructions=snapshot.compiled_system_prompt(),
         params=params,
         max_input_tokens=min(integer_param("max_input_tokens") or 8192, 64000),
         temperature=float_param("temperature", maximum=2.0),
@@ -293,6 +296,8 @@ async def run_text_turn(
         organization_id=session_row.organization_id,
         project_id=session_row.project_id,
         agent_id=session_row.agent_id,
+        subject_id=session_row.subject_id,
+        dashboard_actor_id=session_row.created_by,
         agent_version_id=session_row.agent_version_id,
         config_hash=session_row.config_hash,
         deployment_id=session_row.deployment_id,
@@ -301,11 +306,17 @@ async def run_text_turn(
         channel=session_to_contract(session_row).channel,
         session_status=SessionStatus.ACTIVE,
     )
+    from xymphony_api.persistence.scoped import ScopedSummaryRepository
+
     runtime = AgentRuntime(
         context,
         llm_provider=llm_provider,
         llm_config=llm_config,
         conversation_repository=conversation,
+        summary_repository=ScopedSummaryRepository(get_session_factory(get_settings()), guard),
+        context_manifest_recorder=PostgresContextManifestRecorder(
+            get_session_factory(get_settings()), guard
+        ),
         retriever=cast(Retriever, retriever) if retriever is not None else None,
         rag_config=RAGRuntimeConfig(timeout_seconds=15.0, required=version.require_knowledge),
         tool_registry=tools,
