@@ -212,7 +212,7 @@ class AgentService:
             instructions=snapshot.instructions,
             personality=snapshot.personality,
             require_knowledge=snapshot.require_knowledge,
-            intelligence=snapshot.intelligence.model_dump(mode="json")
+            intelligence=snapshot.intelligence.configuration_snapshot()
             if snapshot.intelligence
             else None,
             locale=snapshot.locale,
@@ -320,7 +320,7 @@ class AgentService:
         row.personality = updated.personality
         row.require_knowledge = updated.require_knowledge
         row.intelligence = (
-            updated.intelligence.model_dump(mode="json") if updated.intelligence else None
+            updated.intelligence.configuration_snapshot() if updated.intelligence else None
         )
         row.locale = updated.locale
         row.llm = updated.llm.model_dump(mode="json")

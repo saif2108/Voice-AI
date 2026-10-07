@@ -19,8 +19,8 @@ type Snapshot = {
 };
 const DEFAULT_CONTEXT = { context_window_tokens: 16384, max_input_tokens: 8192, output_reserve_tokens: 4096, safety_margin_percent: 20, protocol_tokens_per_message: 8, max_sources: 64 };
 type ContextPolicy = typeof DEFAULT_CONTEXT;
-type MemoryPolicy = { enabled: boolean; scope: "session" | "subject"; retention_days: number; recall_limit: number; categories: ("preference" | "fact")[] };
-const DEFAULT_MEMORY: MemoryPolicy = { enabled: false, scope: "session", retention_days: 30, recall_limit: 10, categories: ["preference"] };
+type MemoryPolicy = { enabled: boolean; extraction_enabled: boolean; automatic_activation: boolean; scope: "session" | "subject"; retention_days: number; recall_limit: number; categories: ("preference" | "fact")[] };
+const DEFAULT_MEMORY: MemoryPolicy = { enabled: false, extraction_enabled: false, automatic_activation: false, scope: "session", retention_days: 30, recall_limit: 10, categories: ["preference"] };
 const LABELS: Record<keyof ContextPolicy, string> = {
   context_window_tokens: "Model context window", max_input_tokens: "Maximum input estimate",
   output_reserve_tokens: "Output token reserve", safety_margin_percent: "Estimation safety margin (%)",
@@ -113,12 +113,14 @@ export default function IntelligencePage() {
       <p className="text-xs text-neutral-600">Effective output reserve is the larger of this policy reserve and the model output limit.</p>
       <fieldset className="space-y-3 rounded-md border p-4" disabled={!canWrite || saving}>
         <legend className="px-1 text-sm font-semibold">Persistent memory recall</legend>
-        <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={memory.enabled} onChange={e => setMemory(current => ({ ...current, enabled: e.target.checked }))} />Enable memory recall for this version</label>
+        <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={memory.enabled} onChange={e => setMemory(current => ({ ...current, enabled: e.target.checked, extraction_enabled: e.target.checked && current.extraction_enabled }))} />Enable memory recall for this version</label>
+        <label className="flex items-center gap-2 text-sm"><input type="checkbox" disabled={!memory.enabled} checked={memory.extraction_enabled} onChange={e => setMemory(current => ({ ...current, extraction_enabled: e.target.checked }))} />Extract supported preferences/name statements after committed turns</label>
+        <label className="flex items-center gap-2 text-sm"><input type="checkbox" disabled={!memory.extraction_enabled} checked={memory.automatic_activation} onChange={e => setMemory(current => ({ ...current, automatic_activation: e.target.checked }))} />Automatically activate verbatim “I prefer” statements</label>
         <label className="block text-sm">Recall scope<select className={inputClass} value={memory.scope} onChange={e => setMemory(current => ({ ...current, scope: e.target.value as MemoryPolicy["scope"] }))}><option value="session">This session only</option><option value="subject">Verified caller across sessions</option></select></label>
         <div className="flex flex-wrap gap-4">{(["preference", "fact"] as const).map(category => <label key={category} className="flex items-center gap-2 text-sm"><input type="checkbox" checked={memory.categories.includes(category)} disabled={memory.categories.length === 1 && memory.categories.includes(category)} onChange={e => setMemory(current => ({ ...current, categories: e.target.checked ? [...current.categories, category] : current.categories.filter(value => value !== category) }))} />Recall {category === "preference" ? "preferences" : "facts"}</label>)}</div>
         <p className="text-xs text-neutral-500">At least one category must remain selected.</p>
         <div className="grid gap-3 sm:grid-cols-2"><label className="text-sm">Default retention (days)<input className={inputClass} type="number" min="1" max="3650" value={memory.retention_days} onChange={e => setMemory(current => ({ ...current, retention_days: Number(e.target.value) }))} /></label><label className="text-sm">Recall limit<input className={inputClass} type="number" min="1" max="20" value={memory.recall_limit} onChange={e => setMemory(current => ({ ...current, recall_limit: Number(e.target.value) }))} /></label></div>
-        <p className="text-xs text-neutral-500">Anonymous callers remain session scoped. Preferences are recalled by default. Automatic extraction is not yet available.</p>
+        <p className="text-xs text-neutral-500">Anonymous callers remain session scoped. Extraction needs the background worker. Only bounded, verbatim first-person statements are accepted; inferred items are candidates by default. Sensitive data and instruction-like text are rejected.</p>
         <Link className="text-sm underline" href={`/agents/${agentId}/memory`}>Manage explicit memories</Link>
       </fieldset>
       <button type="button" onClick={() => void save()} disabled={!canWrite || roleLoading || saving} className="rounded-md bg-neutral-950 px-4 py-2 text-sm text-white disabled:opacity-50">{saving ? "Saving…" : selected.status === "draft" ? "Save intelligence policy" : "Create draft with this policy"}</button>

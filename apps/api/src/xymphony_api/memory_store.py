@@ -13,6 +13,7 @@ from xymphony_api.memory_models import (
     MemoryItemRow,
     MemoryLifecycleRow,
     MemoryRevisionRow,
+    MemoryScopeGenerationRow,
     MemorySourceRow,
 )
 from xymphony_api.models import (
@@ -33,6 +34,25 @@ from xymphony_contracts.memory import (
     MemoryView,
 )
 from xymphony_runtime.memory_config import MemoryEntry, MemoryIdentityContext
+
+
+def lock_memory_project(sql: Session, project_id: UUID) -> None:
+    sql.execute(
+        select(func.pg_advisory_xact_lock(func.hashtextextended(f"memory:{project_id}", 0)))
+    )
+
+
+def memory_scope_generation(
+    sql: Session, agent_id: UUID, scope: str, scope_id: UUID
+) -> MemoryScopeGenerationRow:
+    row = sql.get(MemoryScopeGenerationRow, (agent_id, scope, scope_id), with_for_update=True)
+    if row is None:
+        row = MemoryScopeGenerationRow(
+            agent_id=agent_id, scope=scope, scope_id=scope_id, generation=0
+        )
+        sql.add(row)
+        sql.flush()
+    return row
 
 
 def memory_view(row: MemoryItemRow) -> MemoryView:
@@ -59,6 +79,7 @@ class MemoryService:
         )
 
     def _row(self, memory_id: UUID) -> MemoryItemRow:
+        lock_memory_project(self.sql, self.project_id)
         row = self.sql.scalar(self._query().where(MemoryItemRow.id == memory_id).with_for_update())
         if row is None:
             raise NotFoundError("Memory not found")
@@ -97,6 +118,7 @@ class MemoryService:
             self.sql.add(MemorySourceRow(revision_id=revision.id, kind="explicit"))
 
     def _invalidate_summaries(self, row: MemoryItemRow) -> None:
+        memory_scope_generation(self.sql, row.agent_id, row.scope, row.scope_id).generation += 1
         sessions = select(SessionRow.id).where(
             SessionRow.project_id == self.project_id,
             SessionRow.agent_id == self.agent_id,
@@ -110,11 +132,7 @@ class MemoryService:
 
     def create(self, body: MemoryCreate) -> MemoryView:
         # Serialize quota and unique-key checks without a network call in this transaction.
-        self.sql.execute(
-            select(
-                func.pg_advisory_xact_lock(func.hashtextextended(f"memory:{self.project_id}", 0))
-            )
-        )
+        lock_memory_project(self.sql, self.project_id)
         self.sql.scalar(select(AgentRow).where(AgentRow.id == self.agent_id).with_for_update())
         session = self.sql.scalar(
             select(SessionRow).where(
@@ -200,6 +218,7 @@ class MemoryService:
         self.sql.flush()
         self._revision(row, body.source_message_ids)
         self._event(row, "created")
+        memory_scope_generation(self.sql, row.agent_id, row.scope, row.scope_id).generation += 1
         self.sql.flush()
         return memory_view(row)
 

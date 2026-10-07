@@ -97,7 +97,41 @@ an assertion that all intelligence policies are already enforced.
 
 ## Remaining checkpoints
 
-M5.3 durable extraction (including pending-job forgetting invalidation); M5.4
+## Durable extraction foundation (0024)
+
+- Uses the existing background job ledger, leases, retries, provider admission
+  and worker shutdown. Successful exchange persistence enqueues a content-free
+  job atomically with the completed turn receipt. Legacy extraction stays off.
+- Source session/version/hash/user-message/sequence and server-derived scope
+  are checked on both sides of the provider await. A scope generation changed
+  by explicit creation, correction or forgetting fences delayed output.
+- Bounded JSON proposals accept only verbatim first-person preferences/name
+  statements with approved keys and matching committed source IDs. Sensitive
+  and instruction-like transcripts are rejected; this conservative English
+  extractor is intentionally limited, not a general factual inference engine.
+  Inferred items default to candidates. Explicit changes and tombstones win.
+- Session/project quotas and deadline/output bounds are policy pinned.
+  Extraction does not await its provider during foreground conversation.
+  Model requests use the shared context assembler and redacted manifests.
+- Full local suite: **891 passed, 3 skipped, 4 provider tests deselected** before
+  final extraction manifest/hash compatibility additions. Subsequent extraction
+  tests: **10 passed**. Final focused extraction/context/version/memory
+  compatibility suite: **31 passed**. Strict mypy: 148 files passed. Dashboard
+  lint/type/build passed after final UI adjustments, with the existing Voice
+  effect warning.
+- Real browser/Groq `openai/gpt-oss-20b`: v4 published, committed preference
+  conversation, background extraction accepted one candidate, UI showed source
+  message and persisted activation. First job failed while the older worker
+  was still loaded; refreshed worker completed the subsequent job. That earlier
+  failed job remains visible and was not silently reset. Physical voice untested.
+- Additive migration applied after backup and zero active leases; development
+  database is at **0024_memory_extraction**. Existing four audit versions retain
+  matching configuration hashes after default field expansion.
+- Checkpoint commits: context `a6a323a`, explicit memory `79d5d71`; both pushed.
+
+## Remaining implementation
+
+M5.4
 atomic shared execution budgets, capabilities and intent receipts; M5.5 bounded
 durable plans; M5.6 grounded citations, filters and structured datasets; M5.7
 validated model strategies, voice interruption and feedback; M5.8 scenario
@@ -105,5 +139,5 @@ evaluations and complete dashboard integration; M5.9 migration/security/load/
 provider/browser/physical voice acceptance remain pending.
 
 Planning/execution/model/grounding contracts currently define configuration only.
-Memory automatic extraction is also configuration only. Their respective
-checkpoints must wire and validate the behavior before claiming acceptance.
+Their respective checkpoints must wire and validate the behavior before
+claiming acceptance. Extraction physical voice latency/load gates remain pending.

@@ -1,6 +1,6 @@
 """Version-pinned intelligence policies; no credentials or provider SDK types."""
 
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -37,6 +37,10 @@ class MemoryPolicy(Policy):
     retention_days: int = Field(default=30, ge=1, le=3650)
     recall_limit: int = Field(default=10, ge=1, le=20)
     automatic_activation: bool = False
+    extraction_session_quota: int = Field(default=100, ge=1, le=500)
+    extraction_project_pending_quota: int = Field(default=100, ge=1, le=1000)
+    extraction_deadline_seconds: int = Field(default=20, ge=1, le=30)
+    extraction_candidate_limit: int = Field(default=3, ge=1, le=5)
 
     @model_validator(mode="after")
     def extraction_requires_memory(self) -> "MemoryPolicy":
@@ -117,6 +121,19 @@ class IntelligencePolicy(Policy):
     execution: ExecutionPolicy = Field(default_factory=ExecutionPolicy)
     models: ModelStrategy = Field(default_factory=ModelStrategy)
     grounding: GroundingPolicy = Field(default_factory=GroundingPolicy)
+
+    def configuration_snapshot(self) -> dict[str, Any]:
+        """Preserve hashes of pre-extraction snapshots across additive defaults."""
+        snapshot = self.model_dump(mode="json")
+        for key in (
+            "extraction_session_quota",
+            "extraction_project_pending_quota",
+            "extraction_deadline_seconds",
+            "extraction_candidate_limit",
+        ):
+            if key not in self.memory.model_fields_set:
+                del snapshot["memory"][key]
+        return snapshot
 
 
 class CallerIdentity(Policy):

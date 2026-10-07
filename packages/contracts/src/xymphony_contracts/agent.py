@@ -135,7 +135,7 @@ class AgentVersion(BaseModel):
             "tools": [t.model_dump(mode="json") for t in self.tools],
         }
         if self.intelligence is not None:
-            payload["intelligence"] = self.intelligence.model_dump(mode="json")
+            payload["intelligence"] = self.intelligence.configuration_snapshot()
         if self.require_knowledge:
             payload["require_knowledge"] = True
         encoded = dumps(payload, sort_keys=True, separators=(",", ":")).encode()

@@ -121,3 +121,15 @@ class MemoryLifecycleRow(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+
+class MemoryScopeGenerationRow(Base):
+    """Privacy fence shared by explicit changes and background extraction."""
+
+    __tablename__ = "memory_scope_generations"
+    agent_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("agents.id", ondelete="CASCADE"), primary_key=True
+    )
+    scope: Mapped[str] = mapped_column(String(16), primary_key=True)
+    scope_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True)
+    generation: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

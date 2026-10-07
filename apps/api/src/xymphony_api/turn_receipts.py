@@ -140,6 +140,11 @@ class PostgresTurnBoundary:
         row.response = " ".join(str(part.payload.get("text", "")) for part in assistant.parts)
         row.updated_at = now
 
+        from xymphony_api.memory_extraction import enqueue_extraction
+
+        sql.flush()
+        enqueue_extraction(sql, assistant.turn_id)
+
     def finish_failure(self, turn_id: UUID, *, cancelled: bool) -> None:
         with self.factory.begin() as sql:
             if self.guard:

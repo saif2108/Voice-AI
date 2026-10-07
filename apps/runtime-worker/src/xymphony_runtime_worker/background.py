@@ -15,6 +15,7 @@ from xymphony_api.job_models import JobRow
 from xymphony_api.jobs import JobLedger
 from xymphony_api.logging import configure_logging
 from xymphony_api.worker_coordination import WorkerCoordinator
+from xymphony_contracts.provider import ProviderError
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,10 @@ async def execute_job(ledger: JobLedger, job: JobRow) -> None:
 
             async with asyncio.timeout(get_settings().evaluation_deadline_seconds):
                 await execute_evaluation(ledger.factory, job)
+        elif job.kind == "memory_extract":
+            from xymphony_api.memory_extraction import execute_extraction
+
+            await execute_extraction(ledger.factory, job)
         else:
             raise ValueError("unsupported job kind")
 
@@ -45,7 +50,7 @@ async def execute_job(ledger: JobLedger, job: JobRow) -> None:
         await work
         await asyncio.to_thread(ledger.finish, job)
     except asyncio.CancelledError:
-        if job.kind == "evaluation":
+        if job.kind in {"evaluation", "memory_extract"}:
             work.cancel()
         # A CPU thread cannot be cancelled. Keep its capacity occupied until it
         # returns; its fenced publish rejects lost ownership. Supervisor hard
@@ -53,17 +58,21 @@ async def execute_job(ledger: JobLedger, job: JobRow) -> None:
         await asyncio.gather(work, return_exceptions=True)
         raise
     except Exception as exc:
-        if job.kind == "evaluation":
+        if job.kind in {"evaluation", "memory_extract"}:
             work.cancel()
         await asyncio.gather(work, return_exceptions=True)
-        category = exc.code if isinstance(exc, AppError) else "job_execution_failed"
+        category = (
+            str(exc.code) if isinstance(exc, (AppError, ProviderError)) else "job_execution_failed"
+        )
         logger.warning("background_job_failed", extra={"job_id": str(job.id), "code": category})
         try:
             await asyncio.to_thread(
                 ledger.fail,
                 job,
                 category=category,
-                retryable=not isinstance(exc, (AppError, ValueError)),
+                retryable=exc.retryable
+                if isinstance(exc, ProviderError)
+                else not isinstance(exc, (AppError, ValueError)),
             )
         except Exception:
             # Leave the durable lease for another consumer after database recovery.
