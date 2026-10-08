@@ -119,6 +119,12 @@ class AgentVersion(BaseModel):
             part for part in (personality, instructions, language_instruction) if part
         )
 
+    def response_llm(self) -> LLMBinding:
+        """Resolve only immutable published configuration, never environment model overrides."""
+        if self.intelligence and self.intelligence.models.primary:
+            return self.intelligence.models.primary
+        return self.llm
+
     def compute_config_hash(self) -> str:
         """SHA-256 of canonical config fields (no secrets, no timestamps)."""
         payload = {

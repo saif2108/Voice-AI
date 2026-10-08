@@ -193,6 +193,8 @@ class ContextSelection(Policy):
 
 
 class ContextManifest(Policy):
+    provider_key: str | None = Field(default=None, max_length=128)
+    model: str | None = Field(default=None, max_length=256)
     schema_version: Literal[1] = 1
     estimated_input_tokens: int = Field(ge=0)
     output_reserve_tokens: int = Field(ge=0)

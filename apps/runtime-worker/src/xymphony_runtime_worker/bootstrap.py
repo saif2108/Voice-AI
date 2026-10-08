@@ -327,18 +327,19 @@ def runtime_configs_from_version(
     STTRuntimeConfig,
     TTSRuntimeConfig,
 ]:
-    llm_key = normalize_llm_provider_key(version.llm.provider_key)
+    binding = version.response_llm()
+    llm_key = normalize_llm_provider_key(binding.provider_key)
     return (
         LLMRuntimeConfig(
             provider_key=llm_key,
-            model=version.llm.model,
+            model=binding.model,
             context_policy=version.intelligence.context if version.intelligence else None,
             system_instructions=version.compiled_system_prompt(),
-            params=dict(version.llm.params),
-            max_input_tokens=min(_llm_max_input_tokens(version.llm.params) or 8192, 64000),
-            temperature=_llm_temperature(version.llm.params),
-            max_output_tokens=min(_llm_max_output_tokens(version.llm.params) or 4096, 8192),
-            top_p=_llm_top_p(version.llm.params),
+            params=dict(binding.params),
+            max_input_tokens=min(_llm_max_input_tokens(binding.params) or 8192, 64000),
+            temperature=_llm_temperature(binding.params),
+            max_output_tokens=min(_llm_max_output_tokens(binding.params) or 4096, 8192),
+            top_p=_llm_top_p(binding.params),
         ),
         STTRuntimeConfig(
             provider_key=version.stt.provider_key,

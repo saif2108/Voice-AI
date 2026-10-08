@@ -272,3 +272,29 @@ provider/browser/physical voice acceptance remain pending.
 Model strategy currently defines configuration only (extraction selection is
 already wired). Summary/primary/fallback strategies require their M5.7 checkpoint
 before acceptance. No M5 physical microphone-to-speaker loop is claimed.
+
+## M5.7 — in progress, primary selection foundation
+
+Wired IntelligencePolicy.models.primary into text and voice runtime startup;
+legacy/default versions retain their base binding. Context assembly manifests now
+record actual request provider/model, including extraction assembly. Publication
+checks account availability for selected Groq response/extraction models and checks
+production provider authorization for those bindings. Unsupported separate summary,
+fallback and explicit capability strategies are refused with actionable conflict
+codes until their execution/verification paths exist; these are pending M5.7 work,
+not implemented features. Summary-request correlation itself is still pending.
+
+Tests: 311 passed (runtime unit, model strategy, execution controls, versions).
+Strict mypy 154 source files passed; scoped Ruff and diff checks passed.
+The model-strategy tests use a controlled provider and prove pinned primary selection,
+actual request metadata, voice bootstrap selection and publication refusal; they
+are not live provider/physical microphone evidence. No frontend changes or new
+migration in this slice. No M5.7 browser/live model strategy acceptance yet.
+API/background processes are still loaded from the M5.6 startup; restart safely
+once the next integrated strategy slice is ready (after checking leases).
+
+Next: wire separate summary provider/config with correlated request manifests,
+implement bounded conservative fallback with per-attempt budgets and no replay after
+partial output/tool effects/uncertainty; validate capabilities/account availability,
+expose strategy editor/evidence; feedback persistence/UI; voice intelligence and
+physical acceptance. Then M5.8 scenarios and M5.9 final gates.

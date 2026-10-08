@@ -352,36 +352,59 @@ class AgentService:
                 "pricing_unavailable",
                 "Cost limits require validated pricing; remove the cost limit before publishing",
             )
-        llm = snapshot.llm
+        llm = snapshot.response_llm()
+        strategy = snapshot.intelligence.models if snapshot.intelligence else None
+        if strategy and strategy.summary is not None:
+            raise ConflictError(
+                "summary_strategy_not_available",
+                "A separate summary model is not wired yet; remove it before publishing",
+            )
+        if strategy and strategy.fallbacks:
+            raise ConflictError(
+                "fallback_not_available",
+                "Fallback requires safe execution recovery; remove fallbacks before publishing",
+            )
+        if strategy and strategy.required_capabilities:
+            raise ConflictError(
+                "capability_validation_unavailable",
+                "Explicit capability requirements cannot yet be verified for all selected models",
+            )
+        bindings = [llm]
+        if strategy:
+            bindings.extend(b for b in (strategy.summary, strategy.extraction) if b is not None)
         from xymphony_api.config import get_settings
 
         settings = get_settings()
         enabled = {normalize_llm_provider_key(key) for key in settings.enabled_llm_providers}
-        if (
-            settings.xymphony_env == "production"
-            and normalize_llm_provider_key(llm.provider_key) not in enabled
+        if settings.xymphony_env == "production" and any(
+            normalize_llm_provider_key(b.provider_key) not in enabled for b in bindings
         ):
             raise ConflictError(
                 "provider_disabled",
                 "Enable the configured LLM provider before publishing this version",
             )
         expected_hash = row.config_hash
-        if normalize_llm_provider_key(llm.provider_key) == "groq":
+        groq_models = {
+            b.model for b in bindings if normalize_llm_provider_key(b.provider_key) == "groq"
+        }
+        if groq_models:
             self._session.commit()
-            model = llm.model
-            try:
-                available = groq_model_available(model=model, api_key=os.getenv("GROQ_API_KEY", ""))
-            except APIError as exc:
-                raise AppError(
-                    code="provider_validation_unavailable",
-                    message="Groq model availability could not be verified; try publishing again",
-                    status_code=503,
-                ) from exc
-            if not available:
-                raise ConflictError(
-                    "groq_model_unavailable",
-                    "The configured Groq model is unavailable to this account",
-                )
+            for model in sorted(groq_models):
+                try:
+                    available = groq_model_available(
+                        model=model, api_key=os.getenv("GROQ_API_KEY", "")
+                    )
+                except APIError as exc:
+                    raise AppError(
+                        code="provider_validation_unavailable",
+                        message="Groq model availability could not be verified; retry publishing",
+                        status_code=503,
+                    ) from exc
+                if not available:
+                    raise ConflictError(
+                        "groq_model_unavailable",
+                        "A configured Groq model is unavailable to this account",
+                    )
         # No network calls while holding publication locks. Re-check membership
         # after the provider validation transaction gap before mutating anything.
         from xymphony_api.auth import revalidate_write_authorization

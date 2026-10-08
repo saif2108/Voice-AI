@@ -98,7 +98,7 @@ class _SessionIsolatedRetriever:
 
 def _runtime_llm_config(version: AgentVersionRow) -> LLMRuntimeConfig:
     snapshot = version_to_contract(version)
-    binding = snapshot.llm
+    binding = snapshot.response_llm()
     params = binding.params
 
     def integer_param(name: str) -> int | None:

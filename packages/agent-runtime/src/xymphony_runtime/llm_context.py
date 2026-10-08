@@ -312,6 +312,8 @@ class LLMContextAssembler:
             top_p=config.top_p,
         )
         manifest = ContextManifest(
+            provider_key=request.provider_key,
+            model=request.model,
             estimated_input_tokens=fixed + sum(cost(m) for m in selected),
             output_reserve_tokens=reserve,
             input_limit_tokens=limit,
