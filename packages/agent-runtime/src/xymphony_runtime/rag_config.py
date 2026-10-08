@@ -13,6 +13,7 @@ class RetrievalResult:
     score: float
     document_id: str
     chunk_id: str
+    generation_id: str | None = None
 
 
 class Retriever(Protocol):
@@ -38,5 +39,13 @@ def format_retrieval_context(results: Sequence[RetrievalResult]) -> str:
     for i, res in enumerate(results, 1):
         content = res.content.strip()
         if content:
-            parts.append(f"[{i}] {content}")
+            reference = (
+                (
+                    f" [source:{res.chunk_id}] document={res.document_id} "
+                    f"generation={res.generation_id}"
+                )
+                if res.generation_id
+                else ""
+            )
+            parts.append(f"[{i}]{reference} {content}")
     return "\n\n".join(parts)

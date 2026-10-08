@@ -1,6 +1,7 @@
 """Index extracted text outside transactions and publish a complete generation."""
 
 from hashlib import sha256
+from pathlib import PurePath
 from uuid import UUID
 
 from sqlalchemy import delete, func, select
@@ -91,6 +92,12 @@ def execute_index(factory: sessionmaker[Session], job: JobRow) -> None:
         ):
             raise NotFoundError("Document is outside the job project")
         content = document.content
+        extension = PurePath(document.name).suffix.lower()
+    dataset = None
+    if extension in {".csv", ".json"}:
+        from xymphony_api.structured_data import parse_dataset
+
+        dataset = parse_dataset(content, extension)
     chunks = chunk_text(content)
     from xymphony_api.text_turn import _embedding_provider
 
@@ -110,6 +117,27 @@ def execute_index(factory: sessionmaker[Session], job: JobRow) -> None:
             raise NotFoundError("Document removed during indexing")
         if generation.content_hash != sha256(document.content.encode()).hexdigest():
             raise ValueError("document changed during indexing")
+        if dataset is not None:
+            from xymphony_api.knowledge_models import DatasetGenerationRow, DatasetRecordRow
+
+            schema, rows = dataset
+            sql.execute(
+                delete(DatasetGenerationRow).where(
+                    DatasetGenerationRow.generation_id == generation_id
+                )
+            )
+            sql.add(
+                DatasetGenerationRow(
+                    generation_id=generation_id, schema_types=schema, row_count=len(rows)
+                )
+            )
+            sql.flush()
+            sql.add_all(
+                [
+                    DatasetRecordRow(generation_id=generation_id, row_number=i, values=row)
+                    for i, row in enumerate(rows, 1)
+                ]
+            )
         sql.execute(delete(DocumentChunkRow).where(DocumentChunkRow.generation_id == generation_id))
         sql.add_all(
             [

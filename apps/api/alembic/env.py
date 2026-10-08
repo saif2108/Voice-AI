@@ -6,6 +6,7 @@ from sqlalchemy import engine_from_config, pool
 from xymphony_api import (
     execution_models,  # noqa: F401
     job_models,  # noqa: F401
+    knowledge_models,  # noqa: F401
     memory_models,  # noqa: F401
     plan_models,  # noqa: F401
 )

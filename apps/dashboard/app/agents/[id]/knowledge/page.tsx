@@ -6,6 +6,7 @@ import { useParams } from "next/navigation";
 import { BookOpen, Database, FileText, LoaderCircle, Plus, RefreshCw } from "lucide-react";
 import { API_BASE_URL, getProjectId, pagedItems, responseError } from "../../../lib/api";
 import { useProjectWriteAccess } from "../../../lib/m3";
+import DatasetInspector from "../../../components/dataset-inspector";
 
 type KnowledgeBase = { id: string; project_id: string; name: string; description: string; created_at: string };
 type Document = { id: string; name: string; created_at: string; indexed?: boolean; chunk_count?: number; indexing_status?: string; job_id?: string | null };
@@ -18,6 +19,8 @@ const SUPPORTED_FILE_TYPES: Record<string, string[]> = {
   docx: ["application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
   txt: ["text/plain"],
   md: ["text/plain", "text/markdown"],
+  csv: ["text/csv", "application/csv", "application/vnd.ms-excel", "text/plain"],
+  json: ["application/json", "text/json", "text/plain"],
 };
 
 function formatDate(value: string) {
@@ -248,13 +251,16 @@ export default function KnowledgePage() {
     const allowedMimeTypes = SUPPORTED_FILE_TYPES[extension];
     if (!allowedMimeTypes || (file.type && !allowedMimeTypes.includes(file.type))) {
       setUploadFile(null);
-      setUploadError("Choose a PDF, DOCX, TXT, or MD file.");
+      setUploadError("Choose a PDF, DOCX, TXT, MD, CSV, or JSON file.");
       return;
     }
     if (file.size > MAX_UPLOAD_SIZE) {
       setUploadFile(null);
       setUploadError("The file is larger than 10 MB. Choose a smaller file.");
       return;
+    }
+    if (["csv", "json"].includes(extension) && file.size > 2 * 1024 * 1024) {
+      setUploadFile(null); setUploadError("CSV/JSON datasets must be 2 MB or smaller."); return;
     }
     if (file.size === 0) {
       setUploadFile(null);
@@ -383,7 +389,7 @@ export default function KnowledgePage() {
           </form>
           <div className="mt-5 border-t border-neutral-100 pt-5">
             <h3 className="text-sm font-semibold">Upload Document</h3>
-            <p className="mt-1 text-xs leading-5 text-neutral-500">Choose a text-based PDF, DOCX, TXT, or MD file (up to 10 MB). Scanned PDFs require OCR.</p>
+            <p className="mt-1 text-xs leading-5 text-neutral-500">Choose a text-based PDF, DOCX, TXT, MD, CSV, or JSON file (up to 10 MB). Scanned PDFs require OCR.</p>
             <div
               onDragEnter={(event) => { event.preventDefault(); setIsDraggingFile(true); }}
               onDragOver={(event) => { event.preventDefault(); setIsDraggingFile(true); }}
@@ -391,7 +397,7 @@ export default function KnowledgePage() {
               onDrop={handleFileDrop}
               className={`mt-3 rounded-lg border border-dashed p-4 transition-colors sm:p-5 ${isDraggingFile ? "border-neutral-900 bg-neutral-100" : "border-neutral-300 bg-neutral-50"}`}
             >
-              <input ref={fileInput} id="document-file-input" type="file" accept=".pdf,.docx,.txt,.md" onChange={handleFileInput} disabled={pending !== null} className="sr-only" aria-label="Choose a PDF, DOCX, TXT, or MD document" />
+              <input ref={fileInput} id="document-file-input" type="file" accept=".pdf,.docx,.txt,.md,.csv,.json" onChange={handleFileInput} disabled={pending !== null} className="sr-only" aria-label="Choose a PDF, DOCX, TXT, MD, CSV, or JSON document" />
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div className="min-w-0">
                   {uploadFile ? <>
@@ -399,7 +405,7 @@ export default function KnowledgePage() {
                     <p className="mt-1 text-xs text-neutral-500">{uploadFile.type || `${uploadFile.name.split(".").pop()?.toUpperCase()} file`} · {formatFileSize(uploadFile.size)}</p>
                   </> : <>
                     <p className="text-sm font-medium text-neutral-800">Drag a file here</p>
-                    <p className="mt-1 text-xs text-neutral-500">PDF, DOCX, TXT, or MD · Maximum 10 MB</p>
+                    <p className="mt-1 text-xs text-neutral-500">PDF, DOCX, TXT, MD, CSV, or JSON · Maximum 10 MB</p>
                   </>}
                 </div>
                 <div className="flex shrink-0 flex-wrap gap-2">
@@ -439,5 +445,6 @@ export default function KnowledgePage() {
         </>}
       </aside>
     </section>
+    <DatasetInspector versions={versions} />
   </section>;
 }

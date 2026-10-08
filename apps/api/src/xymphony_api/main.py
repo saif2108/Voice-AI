@@ -19,6 +19,7 @@ from xymphony_api.ingress import BodyLimitMiddleware
 from xymphony_api.logging import configure_logging
 from xymphony_api.routes.agents import router as agents_router
 from xymphony_api.routes.auth import router as auth_router
+from xymphony_api.routes.datasets import router as datasets_router
 from xymphony_api.routes.deployments import router as deployments_router
 from xymphony_api.routes.dev_livekit import router as dev_livekit_router
 from xymphony_api.routes.dev_pages import router as dev_pages_router
@@ -26,6 +27,7 @@ from xymphony_api.routes.documents import router as documents_router
 from xymphony_api.routes.evaluations import router as evaluations_router
 from xymphony_api.routes.execution import router as execution_router
 from xymphony_api.routes.execution_controls import router as execution_controls_router
+from xymphony_api.routes.grounding import router as grounding_router
 from xymphony_api.routes.health import router as health_router
 from xymphony_api.routes.jobs import router as jobs_router
 from xymphony_api.routes.knowledge_bases import router as knowledge_bases_router
@@ -123,6 +125,8 @@ def create_app() -> FastAPI:
     app.include_router(memory_router)
     app.include_router(execution_controls_router)
     app.include_router(plans_router)
+    app.include_router(datasets_router)
+    app.include_router(grounding_router)
     app.include_router(overview_router)
     app.include_router(documents_router)
     app.include_router(execution_router)

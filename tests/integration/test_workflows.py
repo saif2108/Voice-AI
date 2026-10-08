@@ -351,3 +351,50 @@ def test_interrupted_workflow_rejects_different_text_without_losing_checkpoint(
         assert run.status == "paused"
         assert run.current_node_id == "llm"
         assert run.variables["input"] == "original input"
+
+
+def test_workflow_checkpoint_preserves_grounding_references(client, project_id, test_engine):
+    from datetime import UTC, datetime
+
+    from xymphony_api.workflow_store import PostgresWorkflowRunStore
+    from xymphony_contracts.grounding import GroundingSource
+    from xymphony_contracts.workflow import WorkflowRun, WorkflowRunStatus
+
+    agent_id, version_id = _published_agent(client, project_id)
+    root = f"/v1/projects/{project_id}/workflows"
+    workflow = client.post(root, json={"name": "Checkpoint provenance"}).json()
+    draft = client.post(f"{root}/{workflow['id']}/versions").json()
+    session = client.post(
+        f"/v1/projects/{project_id}/sessions",
+        json={
+            "agent_id": agent_id,
+            "agent_version_id": version_id,
+        },
+    ).json()
+    source = GroundingSource(
+        chunk_id=uuid4(),
+        document_id=uuid4(),
+        generation_id=uuid4(),
+        content_sha256="a" * 64,
+        start=0,
+        end=10,
+    )
+    run = WorkflowRun(
+        id=uuid4(),
+        organization_id=UUID(session["organization_id"]),
+        project_id=UUID(project_id),
+        session_id=UUID(session["id"]),
+        workflow_version_id=UUID(draft["id"]),
+        status=WorkflowRunStatus.PAUSED,
+        grounding_sources=(source,),
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
+    )
+    store = PostgresWorkflowRunStore(
+        sessionmaker(bind=test_engine),
+        organization_id=run.organization_id,
+        project_id=run.project_id,
+    )
+    store.save(run)
+    restored = store.active_run(run.session_id, run.workflow_version_id)
+    assert restored is not None and restored.grounding_sources == (source,)

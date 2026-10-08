@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 
 from pydantic import JsonValue
 
+from xymphony_contracts.grounding import GroundingSource
 from xymphony_contracts.workflow import (
     WorkflowEdge,
     WorkflowGraph,
@@ -59,6 +60,7 @@ class WorkflowEngine:
         operation_recorder: OperationRecorder | None = None,
         step_guard: Callable[[str], Awaitable[None]] | None = None,
         checkpoint_loaded: Callable[[WorkflowRun], None] | None = None,
+        grounding_sources: Callable[[], tuple[GroundingSource, ...]] | None = None,
     ) -> None:
         errors = validate_workflow_graph(graph)
         if errors:
@@ -76,6 +78,7 @@ class WorkflowEngine:
         self._operation_recorder = operation_recorder
         self._step_guard = step_guard
         self._checkpoint_loaded = checkpoint_loaded
+        self._grounding_sources = grounding_sources
         self._nodes = {node.id: node for node in graph.nodes}
         self._edges: dict[str, list[WorkflowEdge]] = {node.id: [] for node in graph.nodes}
         for edge in graph.edges:
@@ -153,6 +156,9 @@ class WorkflowEngine:
                         "current_node_id": next_id,
                         "completed_node_ids": (*run.completed_node_ids, node.id),
                         "outputs": outputs,
+                        "grounding_sources": self._grounding_sources()
+                        if self._grounding_sources
+                        else run.grounding_sources,
                         "variables": variables,
                         "updated_at": now,
                         "status": (

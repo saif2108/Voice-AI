@@ -21,6 +21,7 @@ from xymphony_api.models import (
     SessionRow,
     ToolDefinitionRow,
 )
+from xymphony_contracts.intelligence import RetrievalFilters
 
 
 class TenantRepository:
@@ -557,6 +558,7 @@ class DocumentChunkRepository:
         query: str,
         query_embedding: list[float],
         limit: int = 5,
+        filters: RetrievalFilters | None = None,
     ) -> list[tuple[DocumentChunkRow, float]]:
         from xymphony_api.job_models import VersionIndexGenerationRow
 
@@ -614,6 +616,11 @@ class DocumentChunkRepository:
             .limit(limit)
         )
 
+        if filters is not None:
+            if filters.document_ids:
+                stmt = stmt.where(DocumentRow.id.in_(filters.document_ids))
+            if filters.knowledge_base_ids:
+                stmt = stmt.where(DocumentRow.knowledge_base_id.in_(filters.knowledge_base_ids))
         return [(row, float(score)) for row, score in self._session.execute(stmt).all()]
 
     def delete_for_document(self, *, document_id: UUID) -> None:

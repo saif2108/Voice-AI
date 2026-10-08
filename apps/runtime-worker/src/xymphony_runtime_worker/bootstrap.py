@@ -15,6 +15,7 @@ from xymphony_api.config import get_settings
 from xymphony_api.context_manifest import PostgresContextManifestRecorder
 from xymphony_api.db import get_session_factory
 from xymphony_api.execution_control import PostgresExecutionControl
+from xymphony_api.grounding import PostgresGroundingRepository
 from xymphony_api.mapping import session_to_contract, version_to_contract
 from xymphony_api.memory_store import PostgresMemoryStore
 from xymphony_api.models import SessionRow, WorkflowVersionRow
@@ -449,6 +450,14 @@ def build_voice_worker(
         plan_repository=PostgresPlanRepository(execution_control)
         if isinstance(execution_control, PostgresExecutionControl)
         else None,
+        grounding_policy=agent_version.intelligence.grounding
+        if agent_version.intelligence
+        else None,
+        grounding_repository=PostgresGroundingRepository(
+            execution_control.factory, execution_control.guard
+        )
+        if isinstance(execution_control, PostgresExecutionControl)
+        else None,
         execution_policy=agent_version.intelligence.execution
         if agent_version.intelligence
         else None,
@@ -538,6 +547,9 @@ def build_voice_worker_from_db(
     catalog = tool_registry
     if catalog is None and any(b.enabled for b in agent_version.tools):
         catalog = create_default_tool_registry()
+        from xymphony_api.dataset_tool import register_dataset_tool
+
+        register_dataset_tool(catalog)
 
     retriever: Retriever | None = None
     if AgentVersionKnowledgeBaseRepository(sql).list_for_version(agent_version_id=agent_version.id):
@@ -547,6 +559,9 @@ def build_voice_worker_from_db(
             _SessionIsolatedRetriever(
                 session_factory=get_session_factory(get_settings()),
                 agent_version_id=agent_version.id,
+                filters=agent_version.intelligence.grounding.filters
+                if agent_version.intelligence
+                else None,
             ),
         )
 

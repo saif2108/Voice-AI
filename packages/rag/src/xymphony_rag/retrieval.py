@@ -10,6 +10,7 @@ class RetrievalResult:
     score: float
     document_id: str
     chunk_id: str
+    generation_id: str | None = None
 
 
 class Retriever(Protocol):

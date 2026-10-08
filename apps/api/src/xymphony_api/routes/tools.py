@@ -27,6 +27,9 @@ router = APIRouter(
 def tool_capabilities(project_id: UUID) -> dict[str, ToolCapability]:
     catalog = create_default_tool_registry()
     register_builtin_tools(catalog)
+    from xymphony_api.dataset_tool import register_dataset_tool
+
+    register_dataset_tool(catalog)
     return {tool.name: tool.capability for tool in catalog.list_tools()}
 
 

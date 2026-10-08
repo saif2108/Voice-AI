@@ -409,7 +409,10 @@ class AgentService:
             raise ConflictError(
                 "knowledge_not_indexed", "Wait for attached documents to finish indexing"
             )
-        if row.require_knowledge and not generations:
+        if (
+            row.require_knowledge
+            or (snapshot.intelligence and snapshot.intelligence.grounding.citations_required)
+        ) and not generations:
             raise ConflictError(
                 "knowledge_required", "Attach and index knowledge before publishing this version"
             )
@@ -1239,6 +1242,21 @@ class DocumentService:
         body: DocumentCreateRequest,
     ) -> DocumentRow:
         knowledge_base = self.require_knowledge_base(knowledge_base_id)
+
+        from pathlib import Path
+
+        from xymphony_api.structured_data import parse_dataset
+
+        extension = Path(body.name).suffix.lower()
+        if extension in {".csv", ".json"}:
+            try:
+                parse_dataset(body.content, extension)
+            except ValueError:
+                raise AppError(
+                    code="invalid_dataset",
+                    message="Dataset must contain bounded, consistently typed flat records",
+                    status_code=422,
+                ) from None
 
         from xymphony_api.config import get_settings
 

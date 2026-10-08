@@ -588,6 +588,9 @@ class WorkflowRunRow(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     current_node_id: Mapped[str | None] = mapped_column(String(128))
     completed_node_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    grounding_sources: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default="[]"
+    )
     outputs: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     variables: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     error_code: Mapped[str | None] = mapped_column(String(128))

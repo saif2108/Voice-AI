@@ -3,12 +3,12 @@ from __future__ import annotations
 from typing import Protocol
 from uuid import UUID
 
+from xymphony_contracts.intelligence import RetrievalFilters
 from xymphony_rag.retrieval import RetrievalResult, Retriever
 
 
 class EmbeddingProvider(Protocol):
-    def embed(self, text: str) -> list[float]:
-        ...
+    def embed(self, text: str) -> list[float]: ...
 
 
 class RetrievedChunk(Protocol):
@@ -25,8 +25,8 @@ class ScoredChunkRepository(Protocol):
         query: str,
         query_embedding: list[float],
         limit: int = 5,
-    ) -> list[tuple[RetrievedChunk, float]]:
-        ...
+        filters: RetrievalFilters | None = None,
+    ) -> list[tuple[RetrievedChunk, float]]: ...
 
 
 class DatabaseRetriever(Retriever):
@@ -36,10 +36,12 @@ class DatabaseRetriever(Retriever):
         repository: ScoredChunkRepository,
         embedding_provider: EmbeddingProvider,
         agent_version_id: UUID,
+        filters: RetrievalFilters | None = None,
     ) -> None:
         self._repository = repository
         self._embedding_provider = embedding_provider
         self._agent_version_id = agent_version_id
+        self._filters = filters
 
     def retrieve(
         self,
@@ -53,6 +55,7 @@ class DatabaseRetriever(Retriever):
             query=query,
             query_embedding=query_embedding,
             limit=limit,
+            **({"filters": self._filters} if self._filters is not None else {}),
         )
 
         return [
@@ -61,6 +64,9 @@ class DatabaseRetriever(Retriever):
                 score=score,
                 document_id=str(row.document_id),
                 chunk_id=str(row.id),
+                generation_id=str(getattr(row, "generation_id", None))
+                if getattr(row, "generation_id", None) is not None
+                else None,
             )
             for row, score in rows
         ]

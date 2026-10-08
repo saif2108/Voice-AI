@@ -91,7 +91,9 @@ class PostgresExecutionControl:
         ):
             raise ExecutionControlError("Execution budget scope mismatch")
         self._check_scope(sql, turn_id)
-        if row.policy != self.policy.model_dump(mode="json"):
+        if IntelligencePolicy.model_validate(row.policy).model_dump(
+            mode="json"
+        ) != self.policy.model_dump(mode="json"):
             raise ExecutionControlError("Execution policy changed")
         if anchor is not None:
             from xymphony_api.plan_models import PlanExecutionRow

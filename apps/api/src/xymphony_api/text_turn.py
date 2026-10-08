@@ -34,6 +34,7 @@ from xymphony_api.turn_receipts import PostgresTurnBoundary
 from xymphony_api.workflow_store import PostgresWorkflowRunStore
 from xymphony_contracts import AgentToolBinding
 from xymphony_contracts.enums import AgentVersionStatus, EventType, SessionStatus
+from xymphony_contracts.intelligence import RetrievalFilters
 from xymphony_contracts.provider import ProviderError
 from xymphony_contracts.workflow import WorkflowGraph, WorkflowVersionStatus
 from xymphony_providers.registry import create_llm_provider, normalize_llm_provider_key
@@ -73,9 +74,11 @@ class _SessionIsolatedRetriever:
         *,
         session_factory: Callable[[], SqlSession],
         agent_version_id: UUID,
+        filters: RetrievalFilters | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._agent_version_id = agent_version_id
+        self._filters = filters
 
     async def retrieve(self, *, query: str, limit: int = 5) -> list[RetrievalResult]:
         from xymphony_api.bounded_work import bounded_retrieval
@@ -88,6 +91,7 @@ class _SessionIsolatedRetriever:
                 repository=cast(ScoredChunkRepository, DocumentChunkRepository(retrieval_session)),
                 embedding_provider=_embedding_provider(),
                 agent_version_id=self._agent_version_id,
+                filters=self._filters,
             )
             return retriever.retrieve(query=query, limit=limit)
 
@@ -157,6 +161,9 @@ def _tool_registry(sql: SqlSession, version: AgentVersionRow) -> ToolRegistry | 
     # Also include the existing customer/weather built-ins. Both catalogs are
     # explicit allow-lists; arbitrary dashboard-defined functions are never executed.
     register_builtin_tools(catalog)
+    from xymphony_api.dataset_tool import register_dataset_tool
+
+    register_dataset_tool(catalog)
     return build_agent_tool_registry(catalog, bindings, strict=True)
 
 
@@ -292,6 +299,7 @@ async def run_text_turn(
         retriever = _SessionIsolatedRetriever(
             session_factory=get_session_factory(get_settings()),
             agent_version_id=version.id,
+            filters=version.intelligence.grounding.filters if version.intelligence else None,
         )
     context = RuntimeContext(
         session_id=session_row.id,
@@ -313,6 +321,7 @@ async def run_text_turn(
     policy = version.intelligence
     memory_policy = policy.memory if policy else None
     from xymphony_api.execution_control import PostgresExecutionControl
+    from xymphony_api.grounding import PostgresGroundingRepository
     from xymphony_api.plan_store import PostgresPlanRepository
 
     control = (
@@ -350,6 +359,10 @@ async def run_text_turn(
         execution_policy=policy.execution if policy else None,
         planning_policy=policy.planning if policy else None,
         plan_repository=PostgresPlanRepository(control) if control else None,
+        grounding_policy=policy.grounding if policy else None,
+        grounding_repository=PostgresGroundingRepository(get_session_factory(get_settings()), guard)
+        if policy
+        else None,
     )
     channel_adapter = TextChannelAdapter(runtime)
     try:

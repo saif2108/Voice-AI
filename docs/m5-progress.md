@@ -210,11 +210,65 @@ an assertion that all intelligence policies are already enforced.
   repair loop. Typed numeric template coercion and recursive orchestration are
   unsupported. Source/citation manifests for planned retrieval are M5.6 work.
 
-M5.6 grounded citations, filters and structured datasets; M5.7
-validated model strategies, voice interruption and feedback; M5.8 scenario
+## M5.6 — grounded knowledge and typed datasets
+
+Implemented source/generation identities through retrieval, context selection,
+model requests and answer validation. Sources resolve against published KB and
+index-generation bindings, project/org scope, passage hashes and bounds. Required
+citations fail before response persistence/playback if missing or fabricated.
+Grounding inspection shows actual selected passages; source identity does not
+prove that every generated claim is true. Allowlisted document/KB UUID filters
+can only narrow the existing scope. Ordinary workflow and plan checkpoints retain
+source references and revalidate them on recovery.
+
+CSV/JSON ingestion reuses durable index jobs and publishes typed records with
+chunks atomically. PostgreSQL is authoritative. Limits: 2 MB, 10,000 rows,
+32 columns, scalar consistently typed records, 4,000 characters per cell.
+JSON duplicate keys/nested objects/nonfinite values and malformed CSV are rejected;
+formula-like strings remain inert. The typed interface supports lookup, projection,
+filter, sort, count, sum, average, minimum, maximum and bounded grouping. It executes
+no generated SQL/code. Results contain stable row IDs, pinned generation and a
+contributing-row digest. Numeric aggregation uses binary floating point, not a
+financial decimal guarantee. Results are capped at 32 KB. The approved query_dataset
+tool derives project/version from the trusted session and obeys execution budgets.
+Viewer reads use GET; mutation-method permissions remain unchanged.
+
+- Live browser: ingested docs/sample-m5-orders.csv through the document text form;
+  background indexing completed, SQL dataset rows = 3. The in-app file chooser
+  timed out; browser multipart upload is not claimed. Multipart CSV upload and
+  JSON ingestion were validated by integration tests.
+- Published v7 8e91b4d2-608e-4043-8ea5-4b35aad7eda1, session
+  695dba82-e68b-4cb6-97f1-372380a2807c. Dataset UI returned sum 128 and
+  exact lookup M5-BETA amount 23 / row 2. Real Groq openai/gpt-oss-20b returned
+  ORCHID-FJORD-M4-739 with the real chunk reference and a tool-backed total 128
+  with the dataset passage reference. Both responses survived browser refresh;
+  the Grounding inspector resolved the latter to all three original CSV rows.
+- Fixed nested tool JSON-schema $defs placement after a real Groq rejection.
+  The dataset turn made three model requests and two tool attempts: one invalid
+  projection/aggregate combination failed safely, then the corrected query
+  returned 128. The failed attempt remains persisted. Added an actionable safe
+  invalid-query result without exposing submitted values.
+- Added migration 0029 to persist grounding references in ordinary workflows;
+  0028 adds datasets/manifests. Dev/test at 0029. Pre-0029 backup outside Git
+  SHA256 37AC2CD7478948444A3D5A9AD183CA4D024D2C4E67E1487A07E9395378E2DC22.
+  Zero active leases were checked before migration/restarts; readiness passed.
+- Focused runtime/tools/datasets/grounding/plans/controls/workflows/versions/
+  migration suite: 532 passed. Final dataset/grounding scoping and viewer checks:
+  3 passed (SQL filters narrow scope, viewer GET succeeds and POST is forbidden).
+  Strict mypy: 154 source files passed. Dashboard
+  lint: zero errors, one existing Voice effect warning. TypeScript and production
+  Webpack build passed. Seven existing published version hashes still match.
+- Excel deferred: the repository has no configured XLSX parser/security dependency.
+  Safe support needs ZIP expansion bounds, XML hardening, macro/external-link
+  rejection and explicit formula/cache policy; it is not claimed by this slice.
+- Query rewriting/reranking were not enabled without comparative measurements.
+  Physical M5 voice and production load/latency acceptance remain pending.
+
+## Remaining sequence
+
+M5.7 validated model strategies, voice interruption and feedback; M5.8 scenario
 evaluations and complete dashboard integration; M5.9 migration/security/load/
 provider/browser/physical voice acceptance remain pending.
-
-Model/grounding contracts currently define configuration only.
-Their respective checkpoints must wire and validate the behavior before
-claiming acceptance. Extraction physical voice latency/load gates remain pending.
+Model strategy currently defines configuration only (extraction selection is
+already wired). Summary/primary/fallback strategies require their M5.7 checkpoint
+before acceptance. No M5 physical microphone-to-speaker loop is claimed.

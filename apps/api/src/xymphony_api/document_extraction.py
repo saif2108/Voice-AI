@@ -16,23 +16,30 @@ MAX_TEXT_CHARS = 1_000_000
 def extract_document(filename: str, data: bytes) -> str:
     if not filename.strip() or len(filename) > 255:
         raise AppError(
-            code="invalid_document_name", message="Filename must contain 1 to 255 characters.",
+            code="invalid_document_name",
+            message="Filename must contain 1 to 255 characters.",
             status_code=422,
         )
     extension = PurePath(filename).suffix.lower()
-    if extension not in {".txt", ".md", ".pdf", ".docx"}:
+    if extension not in {".txt", ".md", ".pdf", ".docx", ".csv", ".json"}:
         raise AppError(
-            code="unsupported_document", message="Choose TXT, MD, PDF or DOCX.", status_code=415
+            code="unsupported_document",
+            message="Choose TXT, MD, PDF, DOCX, CSV or JSON.",
+            status_code=415,
         )
     if len(data) > MAX_UPLOAD_BYTES:
         raise AppError(
             code="document_too_large", message="Maximum upload size is 10 MB.", status_code=413
         )
     try:
-        if extension in {".txt", ".md"}:
+        if extension in {".txt", ".md", ".csv", ".json"}:
             content = data.decode("utf-8-sig")
             if "\x00" in content:
                 raise ValueError("Binary content")
+            if extension in {".csv", ".json"}:
+                from xymphony_api.structured_data import parse_dataset
+
+                parse_dataset(content, extension)
         elif extension == ".pdf":
             if not data.startswith(b"%PDF-"):
                 raise ValueError("Invalid PDF signature")

@@ -8,6 +8,8 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, field_validator
 
+from xymphony_contracts.grounding import GroundingSource
+
 
 class WorkflowVersionStatus(StrEnum):
     DRAFT = "draft"
@@ -110,6 +112,7 @@ class WorkflowVersion(BaseModel):
 
 class WorkflowRun(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+    grounding_sources: tuple[GroundingSource, ...] = Field(default=(), max_length=100)
 
     id: UUID
     organization_id: UUID

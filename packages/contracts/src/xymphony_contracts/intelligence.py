@@ -108,9 +108,15 @@ class ModelStrategy(Policy):
     required_capabilities: tuple[Literal["tools", "streaming", "structured_output"], ...] = ()
 
 
+class RetrievalFilters(Policy):
+    document_ids: tuple[UUID, ...] = Field(default=(), max_length=10)
+    knowledge_base_ids: tuple[UUID, ...] = Field(default=(), max_length=10)
+
+
 class GroundingPolicy(Policy):
     citations_required: bool = False
     max_sources: int = Field(default=5, ge=1, le=10)
+    filters: RetrievalFilters = Field(default_factory=RetrievalFilters)
 
 
 class IntelligencePolicy(Policy):
@@ -125,6 +131,8 @@ class IntelligencePolicy(Policy):
     def configuration_snapshot(self) -> dict[str, Any]:
         """Preserve hashes of pre-extraction snapshots across additive defaults."""
         snapshot = self.model_dump(mode="json")
+        if "filters" not in self.grounding.model_fields_set:
+            del snapshot["grounding"]["filters"]
         for key in (
             "extraction_session_quota",
             "extraction_project_pending_quota",

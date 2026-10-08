@@ -93,7 +93,7 @@ def test_complete_database_backup_restore(
         with test_engine.connect() as before, restored_engine.connect() as after:
             assert (
                 after.scalar(text("SELECT version_num FROM alembic_version"))
-                == "0027_durable_plans"
+                == "0029_workflow_grounding"
             )
             for table in tables:
                 original = before.scalar(text(f"SELECT count(*) FROM {table}"))

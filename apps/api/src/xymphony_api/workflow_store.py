@@ -13,6 +13,7 @@ from sqlalchemy.orm import sessionmaker
 from xymphony_api.errors import ConflictError
 from xymphony_api.models import WorkflowRunRow
 from xymphony_api.persistence.scoped import Guard
+from xymphony_contracts.grounding import GroundingSource
 from xymphony_contracts.workflow import WorkflowRun, WorkflowRunStatus
 
 
@@ -26,6 +27,7 @@ def run_contract(row: WorkflowRunRow) -> WorkflowRun:
         status=WorkflowRunStatus(row.status),
         current_node_id=row.current_node_id,
         completed_node_ids=tuple(row.completed_node_ids),
+        grounding_sources=tuple(GroundingSource.model_validate(v) for v in row.grounding_sources),
         outputs=row.outputs,
         variables=row.variables,
         error_code=row.error_code,
@@ -108,6 +110,7 @@ class PostgresWorkflowRunStore:
                 row.status = run.status.value
                 row.current_node_id = run.current_node_id
                 row.completed_node_ids = list(run.completed_node_ids)
+                row.grounding_sources = [v.model_dump(mode="json") for v in run.grounding_sources]
                 row.outputs = dict(run.outputs)
                 row.variables = dict(run.variables)
                 row.error_code = run.error_code
