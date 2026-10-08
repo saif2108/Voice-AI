@@ -49,6 +49,7 @@ from xymphony_contracts.persistence import (
     CreateSessionRequest,
     SessionRepository,
 )
+from xymphony_contracts.providers import LLMBinding
 from xymphony_contracts.session import Message
 from xymphony_contracts.session import Session as SessionContract
 from xymphony_contracts.stt import STTProvider
@@ -322,12 +323,14 @@ def _llm_max_output_tokens(params: Mapping[str, JsonValue]) -> int | None:
 
 def runtime_configs_from_version(
     version: AgentVersion,
+    *,
+    llm_binding: LLMBinding | None = None,
 ) -> tuple[
     LLMRuntimeConfig,
     STTRuntimeConfig,
     TTSRuntimeConfig,
 ]:
-    binding = version.response_llm()
+    binding = llm_binding or version.response_llm()
     llm_key = normalize_llm_provider_key(binding.provider_key)
     return (
         LLMRuntimeConfig(
@@ -442,10 +445,37 @@ def build_voice_worker(
     else:
         resolved_tool_registry = tool_registry if not agent_version.tools else None
 
+    summary_config = None
+    summary_provider = None
+    if agent_version.intelligence and agent_version.intelligence.models.summary:
+        summary_config, _, _ = runtime_configs_from_version(
+            agent_version, llm_binding=agent_version.intelligence.models.summary
+        )
+        from xymphony_api.provider_admission import admitted
+
+        summary_provider = admitted(
+            create_llm_provider(summary_config.provider_key, model=summary_config.model)
+        )
+    fallback_llm = None
+    if agent_version.intelligence and agent_version.intelligence.models.fallbacks:
+        fallback_config, _, _ = runtime_configs_from_version(
+            agent_version, llm_binding=agent_version.intelligence.models.fallbacks[0]
+        )
+        from xymphony_api.provider_admission import admitted
+
+        fallback_llm = (
+            admitted(
+                create_llm_provider(fallback_config.provider_key, model=fallback_config.model)
+            ),
+            fallback_config,
+        )
     runtime = AgentRuntime(
         context,
         llm_provider=resolved_llm,
         llm_config=llm_config,
+        summary_llm_provider=summary_provider,
+        summary_llm_config=summary_config,
+        fallback_llm=fallback_llm,
         execution_control=execution_control,
         planning_policy=agent_version.intelligence.planning if agent_version.intelligence else None,
         plan_repository=PostgresPlanRepository(execution_control)

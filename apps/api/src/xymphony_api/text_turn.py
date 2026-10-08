@@ -36,6 +36,7 @@ from xymphony_contracts import AgentToolBinding
 from xymphony_contracts.enums import AgentVersionStatus, EventType, SessionStatus
 from xymphony_contracts.intelligence import RetrievalFilters
 from xymphony_contracts.provider import ProviderError
+from xymphony_contracts.providers import LLMBinding
 from xymphony_contracts.workflow import WorkflowGraph, WorkflowVersionStatus
 from xymphony_providers.registry import create_llm_provider, normalize_llm_provider_key
 from xymphony_rag.embeddings import LocalEmbeddingProvider
@@ -96,9 +97,11 @@ class _SessionIsolatedRetriever:
             return retriever.retrieve(query=query, limit=limit)
 
 
-def _runtime_llm_config(version: AgentVersionRow) -> LLMRuntimeConfig:
+def _runtime_llm_config(
+    version: AgentVersionRow, *, binding: LLMBinding | None = None
+) -> LLMRuntimeConfig:
     snapshot = version_to_contract(version)
-    binding = snapshot.response_llm()
+    binding = binding or snapshot.response_llm()
     params = binding.params
 
     def integer_param(name: str) -> int | None:
@@ -330,10 +333,29 @@ async def run_text_turn(
         else None
     )
 
+    summary_config = None
+    summary_provider = None
+    if policy and policy.models.summary:
+        summary_config = _runtime_llm_config(version_row, binding=policy.models.summary)
+        summary_provider = admitted(
+            create_llm_provider(summary_config.provider_key, model=summary_config.model)
+        )
+    fallback_llm = None
+    if policy and policy.models.fallbacks:
+        fallback_config = _runtime_llm_config(version_row, binding=policy.models.fallbacks[0])
+        fallback_llm = (
+            admitted(
+                create_llm_provider(fallback_config.provider_key, model=fallback_config.model)
+            ),
+            fallback_config,
+        )
     runtime = AgentRuntime(
         context,
         llm_provider=llm_provider,
         llm_config=llm_config,
+        summary_llm_provider=summary_provider,
+        summary_llm_config=summary_config,
+        fallback_llm=fallback_llm,
         conversation_repository=conversation,
         summary_repository=ScopedSummaryRepository(get_session_factory(get_settings()), guard),
         context_manifest_recorder=PostgresContextManifestRecorder(
@@ -387,9 +409,7 @@ async def run_text_turn(
         ) from exc
 
     finally:
-        close = getattr(llm_provider, "aclose", None)
-        if close is not None:
-            await close()
+        await runtime.aclose()
 
     response = next(
         (
@@ -403,6 +423,16 @@ async def run_text_turn(
     if not response or (
         turn is not None and turn.state.is_terminal and turn.state.value != "completed"
     ):
+        if turn is not None and turn.error_code == "context_budget_exceeded":
+            sql.rollback()
+            raise AppError(
+                code="context_budget_exceeded",
+                message=(
+                    "Context or summary cannot fit this turn; "
+                    "shorten input or publish larger context limits"
+                ),
+                status_code=409,
+            )
         if turn is not None and turn.error_code == "execution_control_rejected":
             detail = next(
                 (

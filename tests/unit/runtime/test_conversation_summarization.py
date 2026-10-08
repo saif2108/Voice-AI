@@ -506,3 +506,94 @@ def test_memory_append_assigns_sequence_without_mutating_ledger_roles() -> None:
     assert stored.metadata["sequence"] == 1
     assert stored.role == MessageRole.USER
     assert len(repo.list_messages(SESSION_ID)) == 1
+
+
+@pytest.mark.asyncio
+async def test_separate_summary_model_records_request_and_restores_correlation():
+    from tests.helpers import AGENT_ID, PROJECT
+
+    from xymphony_providers.fake_llm import FakeLLMProvider
+    from xymphony_runtime.context import RuntimeContext
+
+    provider = FakeLLMProvider(chunks=["A bounded factual summary."])
+    context = RuntimeContext(
+        session_id=SESSION_ID,
+        organization_id=ORG,
+        project_id=PROJECT,
+        agent_id=AGENT_ID,
+        agent_version_id=VERSION_ID,
+        config_hash="test",
+    )
+    context.provider_call_id = "old"
+    turn_id, request_id = uuid4(), uuid4()
+    records = []
+
+    class Recorder:
+        def record(self, ctx, turn, manifest):
+            records.append((ctx.session_id, turn, manifest))
+            return request_id
+
+    summarizer = ConversationSummarizer(
+        llm_provider=provider,
+        llm_config=_config(model="primary"),
+        generation_config=_config(model="summary"),
+        summary_repository=InMemoryConversationSummaryRepository(),
+        context=context,
+        current_turn=lambda: turn_id,
+        manifest_recorder=Recorder(),
+    )
+    result = await summarizer._generate_summary(
+        prior_summary=None, messages=_bulky_history(), cancel=EventCancellationToken(), short=True
+    )
+    assert result == "A bounded factual summary."
+    assert provider.requests[0].model == "summary"
+    assert records[0][1] == turn_id and records[0][2].model == "summary"
+    assert context.provider_call_id == "old"
+
+
+@pytest.mark.asyncio
+async def test_m5_summary_triggers_before_conservative_assembler_drops_history():
+    from xymphony_contracts.intelligence import ContextPolicy
+    from xymphony_providers.fake_llm import FakeLLMProvider
+
+    policy = ContextPolicy(max_input_tokens=2048, output_reserve_tokens=64, safety_margin_percent=0)
+    config = _config(max_input_tokens=2048, max_output_tokens=64, context_policy=policy)
+    history = (
+        _text_message(MessageRole.USER, "Checkpoint AMBER-M57. " + "a" * 950, sequence=1),
+        _text_message(MessageRole.ASSISTANT, "Noted.", sequence=2),
+        _text_message(MessageRole.USER, "b" * 950, sequence=3),
+        _text_message(MessageRole.ASSISTANT, "Noted.", sequence=4),
+    )
+    provider = FakeLLMProvider(chunks=["Checkpoint AMBER-M57."])
+    repository = InMemoryConversationSummaryRepository()
+    summarizer = ConversationSummarizer(
+        llm_provider=provider,
+        llm_config=config,
+        generation_config=_config(
+            model="dedicated-summary",
+            max_input_tokens=2048,
+            max_output_tokens=64,
+            context_policy=policy,
+        ),
+        summary_repository=repository,
+    )
+    result = await summarizer.prepare(
+        session_id=SESSION_ID,
+        organization_id=ORG,
+        agent_version_id=VERSION_ID,
+        history=history,
+        current_user_text="c" * 950,
+        cancel=EventCancellationToken(),
+        is_turn_cancelled=lambda: False,
+    )
+    assert result.summary_text == "Checkpoint AMBER-M57."
+    assert provider.requests and provider.requests[0].model == "dedicated-summary"
+    saved = repository.get_latest(SESSION_ID, organization_id=ORG)
+    assert saved is not None and saved.through_sequence == 1
+    assembly = LLMContextAssembler().assemble_result(
+        history=result.history_for_assembly,
+        current_user_text="c" * 950,
+        config=config,
+        summary_text=result.summary_text,
+    )
+    assert any(s.selected and s.source.kind == "summary" for s in assembly.manifest.selections)

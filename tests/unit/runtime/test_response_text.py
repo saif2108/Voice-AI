@@ -54,3 +54,11 @@ async def test_split_markdown_has_one_final_display_storage_and_speech_answer() 
     )
     assert message_text(messages[-1]) == final.payload.text
     assert len(runtime._tts_provider.requests) == 1
+
+
+def test_source_provenance_is_preserved_in_text_but_not_read_aloud():
+    from xymphony_runtime.response_text import speech_response
+
+    text = "The project is ORCHID-FJORD-482.\n[source:599e19f0-b142-4c34-8fab-df4456c7efe8]"
+    assert "[source:" in normalize_response(text)
+    assert speech_response(normalize_response(text)) == "The project is ORCHID-FJORD-482."

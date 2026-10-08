@@ -27,6 +27,7 @@ from xymphony_api.routes.documents import router as documents_router
 from xymphony_api.routes.evaluations import router as evaluations_router
 from xymphony_api.routes.execution import router as execution_router
 from xymphony_api.routes.execution_controls import router as execution_controls_router
+from xymphony_api.routes.feedback import router as feedback_router
 from xymphony_api.routes.grounding import router as grounding_router
 from xymphony_api.routes.health import router as health_router
 from xymphony_api.routes.jobs import router as jobs_router
@@ -111,6 +112,7 @@ def create_app() -> FastAPI:
     app.add_middleware(BodyLimitMiddleware, limit=settings.request_body_bytes)
     register_exception_handlers(app)
     app.include_router(health_router)
+    app.include_router(feedback_router)
     app.include_router(jobs_router)
     app.include_router(metrics_router)
     app.include_router(auth_router)

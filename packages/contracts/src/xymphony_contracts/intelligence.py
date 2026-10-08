@@ -193,6 +193,8 @@ class ContextSelection(Policy):
 
 
 class ContextManifest(Policy):
+    fallback_from_request_id: UUID | None = None
+    fallback_reason: Literal["auth", "invalid_request", "rate_limit"] | None = None
     provider_key: str | None = Field(default=None, max_length=128)
     model: str | None = Field(default=None, max_length=256)
     schema_version: Literal[1] = 1

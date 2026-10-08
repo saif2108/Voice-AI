@@ -91,7 +91,7 @@ from xymphony_runtime.rag_config import (
     Retriever,
     format_retrieval_context,
 )
-from xymphony_runtime.response_text import normalize_response
+from xymphony_runtime.response_text import normalize_response, speech_response
 from xymphony_runtime.streaming import IncrementalOutputSink, RuntimeStreamChunk
 from xymphony_runtime.stt_config import STTRuntimeConfig
 from xymphony_runtime.summarization import ConversationSummarizer
@@ -132,6 +132,9 @@ class AgentRuntime:
         session_repository: SessionRepository | None = None,
         conversation_repository: ConversationRepository | None = None,
         summary_repository: ConversationSummaryRepository | None = None,
+        summary_llm_provider: LLMProvider | None = None,
+        summary_llm_config: LLMRuntimeConfig | None = None,
+        fallback_llm: tuple[LLMProvider, LLMRuntimeConfig] | None = None,
         tool_registry: ToolRegistry | None = None,
         tool_timeout_seconds: float = 10.0,
         retriever: Retriever | None = None,
@@ -198,6 +201,33 @@ class AgentRuntime:
             if llm_provider is not None and execution_control is not None
             else llm_provider
         )
+        default_summary_provider = self._llm_provider
+        if fallback_llm:
+            from xymphony_runtime.model_strategy import ConservativeFallbackProvider
+
+            if (
+                self._llm_provider is None
+                or execution_control is None
+                or context_manifest_recorder is None
+            ):
+                raise ValueError("Fallback requires fenced budgets and request evidence")
+            self._llm_provider = ConservativeFallbackProvider(
+                self._llm_provider,
+                fallback_llm,
+                execution_control,
+                context,
+                lambda: self._current_turn_id,
+                context_manifest_recorder,
+            )
+        if (summary_llm_provider is None) != (summary_llm_config is None):
+            raise ValueError("summary provider and config must be supplied together")
+        self._summary_llm_provider = (
+            ControlledLLMProvider(
+                summary_llm_provider, execution_control, context, lambda: self._current_turn_id
+            )
+            if summary_llm_provider is not None and execution_control is not None
+            else summary_llm_provider
+        )
         self._llm_config = llm_config
         self._stt_provider = stt_provider
         self._stt_config = stt_config
@@ -222,9 +252,15 @@ class AgentRuntime:
         self._summarizer: ConversationSummarizer | None = None
         if llm_provider is not None and llm_config is not None and summary_repository is not None:
             assert self._llm_provider is not None
+            assert default_summary_provider is not None
             self._summarizer = ConversationSummarizer(
-                llm_provider=self._llm_provider,
+                llm_provider=self._summary_llm_provider or default_summary_provider,
                 llm_config=llm_config,
+                generation_config=summary_llm_config,
+                context=self._context,
+                current_turn=lambda: self._current_turn_id,
+                manifest_recorder=context_manifest_recorder,
+                operation_recorder=operation_recorder,
                 summary_repository=summary_repository,
             )
 
@@ -282,10 +318,22 @@ class AgentRuntime:
         self._tts_output_waiter = waiter
 
     async def aclose(self) -> None:
-        for provider in (self._llm_provider, self._stt_provider, self._tts_provider):
+        for provider in (
+            self._llm_provider,
+            self._summary_llm_provider,
+            self._stt_provider,
+            self._tts_provider,
+        ):
             close = getattr(provider, "aclose", None)
             if close is not None:
-                await close()
+                try:
+                    await close()
+                except Exception as exc:
+                    # Cleanup must continue for the remaining providers and must
+                    # not replace the turn's original failure with SDK details.
+                    logger.warning(
+                        "provider_cleanup_failed", extra={"error_type": type(exc).__name__}
+                    )
 
     async def start(self) -> None:
         if self._running:
@@ -437,6 +485,18 @@ class AgentRuntime:
                     self._context,
                     turn_id=turn.id,
                     code="execution_control_rejected",
+                    message=str(exc),
+                    retryable=False,
+                )
+            )
+        except ContextBudgetExceededError as exc:
+            cancel_token.cancel()
+            turn.fail(error_code="context_budget_exceeded")
+            self.admit_event(
+                error_event(
+                    self._context,
+                    turn_id=turn.id,
+                    code="context_budget_exceeded",
                     message=str(exc),
                     retryable=False,
                 )
@@ -1699,6 +1759,9 @@ class AgentRuntime:
         if self._tts_provider is None or self._tts_config is None:
             return
 
+        text = speech_response(text)
+        if not text:
+            return
         request = TTSRequest(
             provider_key=self._tts_config.provider_key,
             voice_ref=self._tts_config.voice_ref,

@@ -210,7 +210,7 @@ an assertion that all intelligence policies are already enforced.
   repair loop. Typed numeric template coercion and recursive orchestration are
   unsupported. Source/citation manifests for planned retrieval are M5.6 work.
 
-## M5.6 — grounded knowledge and typed datasets
+## M5.6 â€” grounded knowledge and typed datasets
 
 Implemented source/generation identities through retrieval, context selection,
 model requests and answer validation. Sources resolve against published KB and
@@ -273,7 +273,7 @@ Model strategy currently defines configuration only (extraction selection is
 already wired). Summary/primary/fallback strategies require their M5.7 checkpoint
 before acceptance. No M5 physical microphone-to-speaker loop is claimed.
 
-## M5.7 — in progress, primary selection foundation
+## M5.7 â€” in progress, primary selection foundation
 
 Wired IntelligencePolicy.models.primary into text and voice runtime startup;
 legacy/default versions retain their base binding. Context assembly manifests now
@@ -298,3 +298,57 @@ implement bounded conservative fallback with per-attempt budgets and no replay a
 partial output/tool effects/uncertainty; validate capabilities/account availability,
 expose strategy editor/evidence; feedback persistence/UI; voice intelligence and
 physical acceptance. Then M5.8 scenarios and M5.9 final gates.
+
+
+## M5.7 strategy and feedback checkpoint (2026-10-08)
+
+Wired separate summary models in text/voice with actual request manifests and
+correlated operations. Extraction retains its existing job path. Added a small
+typed capability allowlist and account access validation for explicit selections.
+Strict structured output remains explicitly unsupported by the streaming adapters.
+Access metadata does not guarantee billing/quota for an actual chat request.
+
+One configured fallback is admitted only after an auth/invalid-request/rate-limit
+rejection of the first request, before any stream output, plan step, prior model
+reservation or tool receipt. Timeouts/unknown errors, partial output, cancellation,
+uncertain actions and stale owners cannot trigger it. Failed debits are retained;
+new attempt uses the same aggregate budget/deadline. Actual provider/model,
+parent request and reason are persisted in forked context/grounding manifests.
+
+Added 0030_response_feedback: authenticated actor ratings of committed assistant
+responses, durable project/session/turn/version linkage, viewer restrictions and
+safe 404 scoping. Feedback never mutates policy or immutable versions. Added
+strategy editor and feedback inspector. Speech omits machine citation UUID labels;
+normalized stored text retains citations.
+
+Live testing found and fixed the legacy summary trigger/conservative M5 assembly
+mismatch. Summary triggering now uses assembly evidence, bounded complete-message
+batches (at most four, shared budget) and durable prefix coverage. A source that
+cannot fit fails explicitly; context_budget_exceeded has an actionable API error.
+Original uncertainty/replay protections remain intact.
+
+Live browser project 42c3ef6c-2781-4c68-8c20-44f8340125b6, agent
+2f8e4466-58a5-482a-badc-2c302e7eceda, published v2
+98fcd11c-3b58-4c5b-be93-5420fe0acb96, session
+1eca3e03-3dab-42f1-9f14-e90ae43ea775. Groq primary openai/gpt-oss-20b and
+summary openai/gpt-oss-120b returned AMBER-M57 from older history. Both models
+appear in request manifests; the turn consumed two model calls. Helpful/correctness
+feedback for response 00d45c95-45f7-4008-81fa-76aa5e295a83 survived reload,
+linked to turn 0eda142c-2a1c-4d35-bd0b-023da0e631fb. The original small-limit
+session preserves the pre-fix incorrect answer and failed receipt as audit evidence.
+Fallback forced-rejection checks are controlled integration evidence, not live
+provider-error evidence. No physical M5 microphone-to-speaker proof yet.
+
+Validation: 422 focused runtime/worker/context/strategy/feedback/control/plan/
+grounding/migration/backup tests passed. Final context-error mapping/scoping checks
+passed: 15 tests with zero failures. Strict mypy passed 159 source files. Scoped Ruff
+and diff checks passed. Dashboard TypeScript and production Webpack build passed;
+ESLint zero errors, one existing voice effect warning. Dev/test head 0030.
+Pre-0030 backup outside Git SHA256:
+65F0297312E82157B27420011F87B93FBB04C176DE1091927DEF50A2628F8DF6.
+Zero leases checked before migration/restarts. Latest context-error mapping needs
+next safe process reload. Corrected the existing non-UTF8 dash in this progress file.
+
+Continue M5.8 multi-turn scenarios, deterministic constraints, resumable scenario
+steps and inspection; then M5.9 full regression/live/physical voice gates. Reuse
+these browser fixtures. Overall M5 remains partial until final acceptance.

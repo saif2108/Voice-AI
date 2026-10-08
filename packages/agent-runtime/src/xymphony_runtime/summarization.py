@@ -10,16 +10,19 @@ from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from xymphony_contracts.enums import MessageStatus
-from xymphony_contracts.llm import LLMMessage, LLMProvider, LLMRequest, LLMRole
+from xymphony_contracts.llm import LLMMessage, LLMProvider
 from xymphony_contracts.persistence import ConversationSummaryRepository
 from xymphony_contracts.provider import CancellationToken, ProviderError
 from xymphony_contracts.session import Message
 from xymphony_contracts.summary import ConversationSummary
+from xymphony_runtime.context import RuntimeContext
 from xymphony_runtime.context_budget import ContextBudgetPolicy
+from xymphony_runtime.context_manifest import ContextManifestRecorder
 from xymphony_runtime.conversation import message_sequence, message_text, message_to_llm
 from xymphony_runtime.errors import ContextBudgetExceededError
 from xymphony_runtime.llm_config import LLMRuntimeConfig
-from xymphony_runtime.llm_context import LLMContextAssembler
+from xymphony_runtime.llm_context import ContextAssemblyResult, LLMContextAssembler
+from xymphony_runtime.observability import OperationRecorder, observe
 
 logger = logging.getLogger(__name__)
 
@@ -86,9 +89,17 @@ class ConversationSummarizer:
         llm_config: LLMRuntimeConfig,
         summary_repository: ConversationSummaryRepository,
         budget_policy: ContextBudgetPolicy | None = None,
+        generation_config: LLMRuntimeConfig | None = None,
+        context: RuntimeContext | None = None,
+        current_turn: Callable[[], UUID | None] | None = None,
+        manifest_recorder: ContextManifestRecorder | None = None,
+        operation_recorder: OperationRecorder | None = None,
     ) -> None:
         self._llm_provider = llm_provider
         self._llm_config = llm_config
+        self._generation_config = generation_config or llm_config
+        self._context, self._current_turn = context, current_turn
+        self._manifest_recorder, self._operation_recorder = manifest_recorder, operation_recorder
         self._summary_repository = summary_repository
         self._budget_policy = budget_policy or ContextBudgetPolicy()
 
@@ -186,12 +197,27 @@ class ConversationSummarizer:
             history_tuple = tuple(message for message, _ in pairs)
         llm_history = tuple(llm for _, llm in pairs)
         try:
-            needs_summary = self._budget_policy.would_drop_history(
-                llm_history,
-                current_user_text=current_user_text,
-                system_instructions=self._llm_config.system_instructions,
-                max_input_tokens=max_tokens,
-            )
+            if self._llm_config.context_policy:
+                assembly = LLMContextAssembler().assemble_result(
+                    history=history_tuple,
+                    current_user_text=current_user_text,
+                    config=self._llm_config,
+                    summary_text=existing.summary_text if existing else None,
+                )
+                dropped = sum(
+                    not item.selected
+                    for item in assembly.manifest.selections
+                    if item.source.kind == "history"
+                )
+                selected = llm_history[dropped:]
+            else:
+                selected = self._budget_policy.select_history(
+                    llm_history,
+                    current_user_text=current_user_text,
+                    system_instructions=self._llm_config.system_instructions,
+                    max_input_tokens=max_tokens,
+                )
+            needs_summary = len(selected) < len(llm_history)
         except ContextBudgetExceededError:
             return SummaryPreparation(summary_text=None, history_for_assembly=history_tuple)
 
@@ -201,13 +227,6 @@ class ConversationSummarizer:
                 history_for_assembly=history_tuple,
             )
 
-        selected = self._budget_policy.select_history(
-            llm_history,
-            current_user_text=current_user_text,
-            system_instructions=self._llm_config.system_instructions,
-            max_input_tokens=max_tokens,
-            summary_text=None,
-        )
         drop_count = len(llm_history) - len(selected)
         dropped_pairs = pairs[:drop_count]
         recent_messages = tuple(message for message, _ in pairs[drop_count:])
@@ -216,6 +235,60 @@ class ConversationSummarizer:
         newly_uncovered = [
             message for message, _ in dropped_pairs if _message_seq(message, pairs) > through
         ]
+        if self._generation_config.context_policy and newly_uncovered:
+            for _ in range(4):
+                summary_batch: list[Message] = []
+                for message in newly_uncovered:
+                    try:
+                        self._summary_request(
+                            existing.summary_text if existing else None,
+                            [*summary_batch, message],
+                            short=True,
+                        )
+                    except ContextBudgetExceededError:
+                        break
+                    summary_batch.append(message)
+                if not summary_batch:
+                    raise ContextBudgetExceededError(
+                        "A complete history message cannot fit a summary"
+                    )
+                summary_text = await self._generate_summary(
+                    prior_summary=existing.summary_text if existing else None,
+                    messages=summary_batch,
+                    cancel=cancel,
+                    short=True,
+                )
+                if cancel.cancelled or is_turn_cancelled():
+                    return SummaryPreparation(summary_text=None, history_for_assembly=history_tuple)
+                if not summary_text.strip() or not self._summary_fits(
+                    summary_text, current_user_text=current_user_text, max_tokens=max_tokens
+                ):
+                    raise ContextBudgetExceededError(
+                        "Generated summary cannot fit the response context"
+                    )
+                covered = max(_message_seq(message, pairs) for message in summary_batch)
+                existing = ConversationSummary(
+                    id=existing.id if existing else uuid4(),
+                    session_id=session_id,
+                    organization_id=organization_id,
+                    agent_version_id=agent_version_id,
+                    through_sequence=covered,
+                    summary_text=summary_text.strip(),
+                    source_message_count=len(summary_batch),
+                    created_at=datetime.now(tz=UTC),
+                )
+                await asyncio.to_thread(self._summary_repository.upsert, existing)
+                newly_uncovered = newly_uncovered[len(summary_batch) :]
+                if not newly_uncovered:
+                    return SummaryPreparation(
+                        summary_text=existing.summary_text,
+                        history_for_assembly=tuple(
+                            message
+                            for message, _ in pairs
+                            if _message_seq(message, pairs) > covered
+                        ),
+                    )
+            raise ContextBudgetExceededError("Summary catch-up limit reached; retry to continue")
 
         if not newly_uncovered:
             return SummaryPreparation(
@@ -328,6 +401,17 @@ class ConversationSummarizer:
         max_tokens: int,
     ) -> bool:
         try:
+            if self._llm_config.context_policy:
+                assembly = LLMContextAssembler().assemble_result(
+                    history=(),
+                    current_user_text=current_user_text,
+                    config=self._llm_config,
+                    summary_text=summary_text,
+                )
+                return any(
+                    item.selected and item.source.kind == "summary"
+                    for item in assembly.manifest.selections
+                )
             self._budget_policy.select_history(
                 (),
                 current_user_text=current_user_text,
@@ -339,6 +423,29 @@ class ConversationSummarizer:
             return False
         return True
 
+    def _summary_request(
+        self, prior_summary: str | None, messages: Sequence[Message], *, short: bool
+    ) -> ContextAssemblyResult:
+        body_parts: list[str] = []
+        if prior_summary:
+            body_parts.append(f"Previous summary:\n{prior_summary}")
+        transcript = format_messages_for_summary(messages)
+        if transcript:
+            body_parts.append(f"New conversation turns:\n{transcript}")
+        user_content = "\n\n".join(body_parts) if body_parts else "No new turns."
+        config = self._generation_config
+        return LLMContextAssembler().assemble_result(
+            history=(),
+            current_user_text=user_content,
+            config=replace(
+                config,
+                max_input_tokens=config.max_input_tokens if config.context_policy else None,
+                system_instructions=_SUMMARY_SYSTEM_PROMPT_SHORT
+                if short
+                else _SUMMARY_SYSTEM_PROMPT,
+            ),
+        )
+
     async def _generate_summary(
         self,
         *,
@@ -347,33 +454,44 @@ class ConversationSummarizer:
         cancel: CancellationToken,
         short: bool,
     ) -> str:
-        body_parts: list[str] = []
-        if prior_summary:
-            body_parts.append(f"Previous summary:\n{prior_summary}")
-        transcript = format_messages_for_summary(messages)
-        if transcript:
-            body_parts.append(f"New conversation turns:\n{transcript}")
-        user_content = "\n\n".join(body_parts) if body_parts else "No new turns."
-        request = LLMRequest(
-            provider_key=self._llm_config.provider_key,
-            model=self._llm_config.model,
-            messages=(LLMMessage(role=LLMRole.USER, content=user_content),),
-            system=_SUMMARY_SYSTEM_PROMPT_SHORT if short else _SUMMARY_SYSTEM_PROMPT,
-            params=self._llm_config.params,
-            temperature=self._llm_config.temperature,
-            max_output_tokens=self._llm_config.max_output_tokens,
-            top_p=self._llm_config.top_p,
-        )
-        if self._llm_config.context_policy is not None:
-            request = LLMContextAssembler().assemble(
-                history=(),
-                current_user_text=user_content,
-                config=replace(self._llm_config, system_instructions=request.system),
+        assembly = self._summary_request(prior_summary, messages, short=short)
+        request = assembly.request
+        turn_id = self._current_turn() if self._current_turn else None
+        context = self._context
+        previous_call = context.provider_call_id if context else None
+        if self._manifest_recorder and context and turn_id:
+            request_id = await asyncio.to_thread(
+                self._manifest_recorder.record, context, turn_id, assembly.manifest
             )
+            context.provider_call_id = request_id.hex
         parts: list[str] = []
-        async for chunk in self._llm_provider.stream(request, cancel=cancel):
-            if cancel.cancelled:
-                return "".join(parts)
-            if chunk.delta:
-                parts.append(chunk.delta)
+        iterator = self._llm_provider.stream(request, cancel=cancel)
+        try:
+            if context and turn_id:
+                with observe(
+                    context,
+                    "llm.summary",
+                    recorder=self._operation_recorder,
+                    turn_id=turn_id,
+                    attributes={"provider": request.provider_key, "model": request.model},
+                ):
+                    async for chunk in iterator:
+                        if cancel.cancelled:
+                            break
+                        if chunk.tool_calls:
+                            raise ValueError("Summary model must not call tools")
+                        parts.append(chunk.delta)
+            else:
+                async for chunk in iterator:
+                    if cancel.cancelled:
+                        break
+                    if chunk.tool_calls:
+                        raise ValueError("Summary model must not call tools")
+                    parts.append(chunk.delta)
+        finally:
+            close = getattr(iterator, "aclose", None)
+            if close is not None:
+                await close()
+            if context:
+                context.provider_call_id = previous_call
         return "".join(parts)

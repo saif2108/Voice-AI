@@ -352,26 +352,10 @@ class AgentService:
                 "pricing_unavailable",
                 "Cost limits require validated pricing; remove the cost limit before publishing",
             )
-        llm = snapshot.response_llm()
         strategy = snapshot.intelligence.models if snapshot.intelligence else None
-        if strategy and strategy.summary is not None:
-            raise ConflictError(
-                "summary_strategy_not_available",
-                "A separate summary model is not wired yet; remove it before publishing",
-            )
-        if strategy and strategy.fallbacks:
-            raise ConflictError(
-                "fallback_not_available",
-                "Fallback requires safe execution recovery; remove fallbacks before publishing",
-            )
-        if strategy and strategy.required_capabilities:
-            raise ConflictError(
-                "capability_validation_unavailable",
-                "Explicit capability requirements cannot yet be verified for all selected models",
-            )
-        bindings = [llm]
-        if strategy:
-            bindings.extend(b for b in (strategy.summary, strategy.extraction) if b is not None)
+        from xymphony_api.model_capabilities import openai_model_available, validate_strategy
+
+        bindings = validate_strategy(snapshot)
         from xymphony_api.config import get_settings
 
         settings = get_settings()
@@ -382,6 +366,12 @@ class AgentService:
             raise ConflictError(
                 "provider_disabled",
                 "Enable the configured LLM provider before publishing this version",
+            )
+        if strategy and any(
+            normalize_llm_provider_key(b.provider_key) not in enabled for b in strategy.fallbacks
+        ):
+            raise ConflictError(
+                "provider_disabled", "Fallback provider is not enabled by server policy"
             )
         expected_hash = row.config_hash
         groq_models = {
@@ -405,6 +395,33 @@ class AgentService:
                         "groq_model_unavailable",
                         "A configured Groq model is unavailable to this account",
                     )
+        if strategy and any(
+            (
+                strategy.primary,
+                strategy.summary,
+                strategy.extraction,
+                strategy.fallbacks,
+                strategy.required_capabilities,
+            )
+        ):
+            openai_models = {
+                b.model for b in bindings if normalize_llm_provider_key(b.provider_key) == "openai"
+            }
+            if openai_models:
+                self._session.commit()
+                for model in sorted(openai_models):
+                    try:
+                        available = openai_model_available(model, os.getenv("OPENAI_API_KEY", ""))
+                    except APIError as exc:
+                        raise AppError(
+                            code="provider_validation_unavailable",
+                            message="OpenAI model access cannot be verified; retry publishing",
+                            status_code=503,
+                        ) from exc
+                    if not available:
+                        raise ConflictError(
+                            "model_unavailable", "A selected OpenAI model is unavailable"
+                        )
         # No network calls while holding publication locks. Re-check membership
         # after the provider validation transaction gap before mutating anything.
         from xymphony_api.auth import revalidate_write_authorization

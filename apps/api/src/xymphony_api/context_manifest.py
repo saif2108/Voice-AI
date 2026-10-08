@@ -44,3 +44,56 @@ class PostgresContextManifestRecorder:
                 )
             )
         return request_id
+
+    def fork(
+        self,
+        context: RuntimeContext,
+        turn_id: UUID,
+        previous_request_id: UUID,
+        provider_key: str,
+        model: str,
+        reason: str,
+    ) -> UUID:
+        from xymphony_api.knowledge_models import GroundingManifestRow
+
+        with self.factory.begin() as sql:
+            if self.guard:
+                self.guard(sql)
+            previous = sql.get(ContextSnapshotRow, previous_request_id)
+            if (
+                previous is None
+                or previous.session_id != context.session_id
+                or previous.project_id != context.project_id
+                or previous.organization_id != context.organization_id
+                or previous.agent_version_id != context.agent_version_id
+                or previous.turn_id != turn_id
+            ):
+                raise ValueError("Fallback request scope mismatch")
+            manifest = ContextManifest.model_validate(
+                {
+                    **previous.manifest,
+                    "provider_key": provider_key,
+                    "model": model,
+                    "fallback_from_request_id": str(previous_request_id),
+                    "fallback_reason": reason,
+                }
+            )
+            request_id = uuid4()
+            sql.add(
+                ContextSnapshotRow(
+                    id=request_id,
+                    organization_id=context.organization_id,
+                    project_id=context.project_id,
+                    session_id=context.session_id,
+                    agent_version_id=context.agent_version_id,
+                    turn_id=turn_id,
+                    manifest=manifest.model_dump(mode="json"),
+                )
+            )
+            sql.flush()
+            grounding = sql.get(GroundingManifestRow, previous_request_id)
+            if grounding is not None:
+                sql.add(
+                    GroundingManifestRow(request_id=request_id, manifest=dict(grounding.manifest))
+                )
+            return request_id

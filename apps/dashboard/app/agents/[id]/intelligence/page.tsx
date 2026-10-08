@@ -6,6 +6,7 @@ import Link from "next/link";
 import { projectPagedRequest, projectRequest } from "../../../lib/api";
 import { useProjectWriteAccess } from "../../../lib/m3";
 import PlanInspector from "../../../components/plan-inspector";
+import FeedbackInspector from "../../../components/feedback-inspector";
 import GroundingInspector from "../../../components/grounding-inspector";
 
 type Version = {
@@ -16,7 +17,7 @@ type Version = {
 type Session = { id: string; agent_id: string; agent_version_id: string; subject_id: string | null; identity_authority: string };
 type Snapshot = {
   model_request_id: string; turn_id: string; agent_version_id: string;
-  manifest: { estimator: string; estimated_input_tokens: number; output_reserve_tokens: number;
+  manifest: { provider_key?: string; model?: string; fallback_from_request_id?: string; fallback_reason?: string; estimator: string; estimated_input_tokens: number; output_reserve_tokens: number;
     input_limit_tokens: number | null; selections: { source: { kind: string; source_id: string; required: boolean }; selected: boolean; reason: string; estimated_tokens: number }[] };
 };
 const DEFAULT_CONTEXT = { context_window_tokens: 16384, max_input_tokens: 8192, output_reserve_tokens: 4096, safety_margin_percent: 20, protocol_tokens_per_message: 8, max_sources: 64 };
@@ -40,6 +41,7 @@ export default function IntelligencePage() {
   const [memory, setMemory] = useState<MemoryPolicy>(DEFAULT_MEMORY);
   const [executionJson, setExecutionJson] = useState(JSON.stringify(DEFAULT_EXECUTION, null, 2));
   const [planningMode, setPlanningMode] = useState<"direct" | "explicit">("direct");
+  const [modelJson, setModelJson] = useState("{}");
   const [groundingJson, setGroundingJson] = useState('{"citations_required":false,"max_sources":5}');
   const [execution, setExecution] = useState<Execution | null>(null);
   const [executionLoading, setExecutionLoading] = useState(false);
@@ -57,6 +59,7 @@ export default function IntelligencePage() {
 
   const choose = useCallback((version: Version) => {
     setSelectedId(version.id);
+    setModelJson(JSON.stringify(version.intelligence?.models ?? {}, null, 2));
     setContext({ ...DEFAULT_CONTEXT, ...(version.intelligence?.context as Partial<ContextPolicy> | undefined) });
     setMemory({ ...DEFAULT_MEMORY, ...(version.intelligence?.memory as Partial<MemoryPolicy> | undefined) });
     setExecutionJson(JSON.stringify(version.intelligence?.execution ?? DEFAULT_EXECUTION, null, 2));
@@ -84,13 +87,15 @@ export default function IntelligencePage() {
     if (!selected || !canWrite || saving) return;
     setSaving(true); setError(""); setNotice("");
     try {
+      const parsedModels: unknown = JSON.parse(modelJson);
+      if (!parsedModels || typeof parsedModels !== "object" || Array.isArray(parsedModels)) throw new Error("Model strategy must be a JSON object.");
       const parsedExecution: unknown = JSON.parse(executionJson);
       const parsedGrounding: unknown = JSON.parse(groundingJson);
       if (!parsedGrounding || typeof parsedGrounding !== "object" || Array.isArray(parsedGrounding)) throw new Error("Grounding policy must be a JSON object.");
       if (!parsedExecution || typeof parsedExecution !== "object" || Array.isArray(parsedExecution)) throw new Error("Execution policy must be a JSON object.");
       const intelligence = { ...(selected.intelligence ?? {}), schema_version: 1, context,
         memory: { ...(selected.intelligence?.memory as Record<string, unknown> | undefined), ...memory }, execution: parsedExecution,
-        planning: { ...(selected.intelligence?.planning as Record<string, unknown> | undefined), mode: planningMode }, grounding: parsedGrounding };
+        planning: { ...(selected.intelligence?.planning as Record<string, unknown> | undefined), mode: planningMode }, grounding: parsedGrounding, models: parsedModels };
       const body = selected.status === "draft" ? { intelligence } : {
         instructions: selected.instructions, personality: selected.personality, locale: selected.locale,
         require_knowledge: selected.require_knowledge, llm: selected.llm, stt: selected.stt, tts: selected.tts,
@@ -154,6 +159,8 @@ export default function IntelligencePage() {
         <legend className="px-1 text-sm font-semibold">Execution limits and tool permissions</legend>
         <label className="block text-sm">Planning mode<select className={inputClass} value={planningMode} onChange={e => setPlanningMode(e.target.value as "direct" | "explicit")}><option value="direct">Direct</option><option value="explicit">Explicit /plan tasks</option></select></label>
         <label className="block text-sm">Execution policy (JSON)<textarea className={`${inputClass} min-h-64 font-mono`} value={executionJson} onChange={e => setExecutionJson(e.target.value)} spellCheck={false} /></label>
+        <label className="block text-sm">Model strategy (JSON)<textarea className={`${inputClass} min-h-32 font-mono`} value={modelJson} onChange={e => setModelJson(e.target.value)} spellCheck={false} /></label>
+        <p className="text-xs text-neutral-600">Optional primary, summary, extraction and one fallback binding use provider_key, model and params. Primary defaults to the version LLM. Fallback is limited to a rejected first model request before output or actions, with the original budget/deadline. Strict structured output is unsupported by the streaming adapters. Account access and verified capabilities are checked before publication.</p>
         <label className="block text-sm">Grounding policy (JSON)<textarea className={`${inputClass} min-h-32 font-mono`} value={groundingJson} onChange={e => setGroundingJson(e.target.value)} spellCheck={false} /></label>
         <p className="text-xs text-neutral-600">citations_required rejects final answers without a valid source reference. max_sources bounds retrieval. Optional filters.document_ids and filters.knowledge_base_ids contain UUID lists; they can only narrow the published knowledge scope.</p>
         <p className="text-xs text-neutral-600">Limits apply across model calls, tools, and resumed workflow steps. Token counts are estimates. External tools need an explicit named permission; write methods require write risk. Approval-required actions are refused because an approval service is unavailable. Cost limits are unavailable without validated pricing; leave estimated_cost_microunits null.</p>
@@ -168,7 +175,7 @@ export default function IntelligencePage() {
       {session && <p className="break-all text-xs text-neutral-500">Pinned version: {session.agent_version_id} · Identity: {session.identity_authority} · Subject: {session.subject_id ?? "session only"}</p>}
       <button type="button" disabled={!sessionId || inspecting} onClick={() => void inspect()} className="rounded-md border px-3 py-2 text-sm disabled:opacity-50">{inspecting ? "Loading evidence…" : "Load context evidence"}</button>
       {sessionId && !inspecting && snapshots.length === 0 && <p className="text-sm text-neutral-500">No context evidence loaded. New model requests record evidence; historical requests are not backfilled.</p>}
-      {snapshots.map(snapshot => <details key={snapshot.model_request_id} className="rounded-md border p-3"><summary className="cursor-pointer break-all text-sm">Request {snapshot.model_request_id} · Input estimate {snapshot.manifest.estimated_input_tokens} / {snapshot.manifest.input_limit_tokens ?? "unbounded"} · Output reserve {snapshot.manifest.output_reserve_tokens}</summary><p className="mt-2 break-all text-xs text-neutral-500">Turn: {snapshot.turn_id} · Estimator: {snapshot.manifest.estimator}</p><div className="mt-3 overflow-x-auto"><table className="w-full text-left text-xs"><thead><tr><th className="p-2">Source</th><th className="p-2">Selection</th><th className="p-2">Estimate</th></tr></thead><tbody>{snapshot.manifest.selections.map((item, index) => <tr key={index} className="border-t"><td className="break-all p-2">{item.source.kind}: {item.source.source_id}{item.source.required && " (required)"}</td><td className="p-2">{item.selected ? "Included" : "Omitted"} · {item.reason}</td><td className="p-2">{item.estimated_tokens}</td></tr>)}</tbody></table></div></details>)}
+      {snapshots.map(snapshot => <details key={snapshot.model_request_id} className="rounded-md border p-3"><summary className="cursor-pointer break-all text-sm">Request {snapshot.model_request_id} · Input estimate {snapshot.manifest.estimated_input_tokens} / {snapshot.manifest.input_limit_tokens ?? "unbounded"} · Output reserve {snapshot.manifest.output_reserve_tokens}</summary><p className="mt-2 break-all text-xs text-neutral-500">Model: {snapshot.manifest.provider_key ?? "historical unknown"} / {snapshot.manifest.model ?? "historical unknown"}{snapshot.manifest.fallback_reason && ` · Fallback: ${snapshot.manifest.fallback_reason} from ${snapshot.manifest.fallback_from_request_id}`} · Turn: {snapshot.turn_id} · Estimator: {snapshot.manifest.estimator}</p><div className="mt-3 overflow-x-auto"><table className="w-full text-left text-xs"><thead><tr><th className="p-2">Source</th><th className="p-2">Selection</th><th className="p-2">Estimate</th></tr></thead><tbody>{snapshot.manifest.selections.map((item, index) => <tr key={index} className="border-t"><td className="break-all p-2">{item.source.kind}: {item.source.source_id}{item.source.required && " (required)"}</td><td className="p-2">{item.selected ? "Included" : "Omitted"} · {item.reason}</td><td className="p-2">{item.estimated_tokens}</td></tr>)}</tbody></table></div></details>)}
       {nextOffset !== null && <button type="button" disabled={inspecting} className="rounded-md border px-3 py-2 text-sm" onClick={() => void inspect(nextOffset)}>Load older requests</button>}
       {snapshots.length > 0 && <div className="flex flex-wrap gap-2">{[...new Set(snapshots.map(snapshot => snapshot.turn_id))].map(turnId => <button type="button" key={turnId} disabled={executionLoading} className="rounded-md border px-3 py-2 text-xs disabled:opacity-50" onClick={() => void inspectExecution(turnId)}>Inspect execution {turnId}</button>)}</div>}
       {executionLoading && <p role="status">Loading execution evidence...</p>}
@@ -176,5 +183,6 @@ export default function IntelligencePage() {
     </div>
     <PlanInspector sessionId={sessionId} canWrite={canWrite} />
     <GroundingInspector sessionId={sessionId} />
+    <FeedbackInspector key={sessionId} sessionId={sessionId} canWrite={canWrite} />
   </section>;
 }

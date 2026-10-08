@@ -1,5 +1,7 @@
 """One plain-text answer for conversation storage, display, and speech."""
 
+import re
+
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
 
@@ -51,3 +53,9 @@ def normalize_response(text: str) -> str:
         if line or (result and result[-1]):
             result.append(line)
     return "\n".join(result).strip()
+
+
+def speech_response(text: str) -> str:
+    """Omit machine-readable provenance labels; keep the normalized answer's facts."""
+    text = re.sub(r"\[source:[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}\]", "", text)
+    return "\n".join(line.strip() for line in text.splitlines() if line.strip()).strip()

@@ -203,6 +203,46 @@ class PostgresExecutionControl:
                 row.consumed = consumed
             reservation.status = "completed" if completed else "uncertain"
 
+    def permit_fallback(self, turn_id: UUID, rejected_request_id: UUID) -> bool:
+        """Only a definitively rejected first model dispatch, before any action/output."""
+        if not self.policy.models.fallbacks:
+            return False
+        with self.factory.begin() as sql:
+            row = self._row(sql, turn_id)
+            self._remaining(sql, row)
+            reservation = sql.get(
+                ExecutionReservationRow, rejected_request_id, with_for_update=True
+            )
+            if (
+                reservation is None
+                or reservation.execution_id != row.id
+                or reservation.status != "uncertain"
+                or reservation.kind != "model"
+            ):
+                return False
+            reservations = list(
+                sql.scalars(
+                    select(ExecutionReservationRow).where(
+                        ExecutionReservationRow.execution_id == row.id
+                    )
+                )
+            )
+            if (
+                len(reservations) != 1
+                or row.consumed.get("plan_steps", 0)
+                or sql.scalar(
+                    select(ToolInvocationRow.execution_id)
+                    .where(ToolInvocationRow.execution_id == row.id)
+                    .limit(1)
+                )
+                is not None
+            ):
+                return False
+            # Retain every reservation/token debit. The next model must obtain a
+            # new reservation under the same deadline and aggregate budget.
+            reservation.status = "rejected"
+            return True
+
     def begin_tool(self, turn_id: UUID, call: LLMToolCall, side_effect: str) -> None:
         try:
             canonical = json.dumps(

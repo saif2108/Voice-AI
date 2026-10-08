@@ -30,6 +30,7 @@ class ExecutionControl(Protocol):
     def settle_model(
         self, turn_id: UUID, request_id: UUID, output_estimate: int, completed: bool
     ) -> None: ...
+    def permit_fallback(self, turn_id: UUID, rejected_request_id: UUID) -> bool: ...
     def begin_tool(self, turn_id: UUID, call: LLMToolCall, side_effect: str) -> None: ...
     def dispatch_tool(self, turn_id: UUID, invocation_id: str) -> float: ...
     def settle_tool(
@@ -97,3 +98,8 @@ class ControlledLLMProvider:
             await asyncio.to_thread(
                 self.controller.settle_model, turn_id, request_id, output_estimate, completed
             )
+
+    async def aclose(self) -> None:
+        close = getattr(self.provider, "aclose", None)
+        if close is not None:
+            await close()
