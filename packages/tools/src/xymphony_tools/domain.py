@@ -9,6 +9,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from xymphony_contracts.llm import LLMToolDefinition
+from xymphony_contracts.tools import ToolCapability
 
 __all__ = [
     "Tool",
@@ -50,6 +51,7 @@ class Tool:
         parameters: dict[str, JsonValue] | None = None,
         handler: ToolHandler,
         expose_error_details: bool = False,
+        capability: ToolCapability | None = None,
     ) -> None:
         if not name or not name.strip():
             raise ValueError("Tool name must not be empty.")
@@ -65,6 +67,7 @@ class Tool:
         )
         self._handler = handler
         self._expose_error_details = expose_error_details
+        self.capability = capability or ToolCapability()
 
     @property
     def name(self) -> str:

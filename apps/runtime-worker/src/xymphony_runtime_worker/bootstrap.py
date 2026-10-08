@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session as SqlSession
 from xymphony_api.config import get_settings
 from xymphony_api.context_manifest import PostgresContextManifestRecorder
 from xymphony_api.db import get_session_factory
+from xymphony_api.execution_control import PostgresExecutionControl
 from xymphony_api.mapping import session_to_contract, version_to_contract
 from xymphony_api.memory_store import PostgresMemoryStore
 from xymphony_api.models import SessionRow, WorkflowVersionRow
@@ -68,6 +69,7 @@ from xymphony_runtime import (
     TTSRuntimeConfig,
 )
 from xymphony_runtime.context_manifest import ContextManifestRecorder
+from xymphony_runtime.execution_control import ExecutionControl
 from xymphony_runtime.memory_config import MemoryRuntimeConfig, MemoryStore
 from xymphony_runtime.rag_config import RAGRuntimeConfig, Retriever
 from xymphony_runtime.turn_boundary import TurnBoundary
@@ -403,12 +405,16 @@ def build_voice_worker(
     turn_boundary: TurnBoundary | None = None,
     context_manifest_recorder: ContextManifestRecorder | None = None,
     memory_store: MemoryStore | None = None,
+    execution_control: ExecutionControl | None = None,
 ) -> VoiceWorkerComponents:
     if session.agent_version_id != agent_version.id:
         msg = "session is not pinned to the supplied agent version"
         raise ValueError(msg)
 
     context = runtime_context_from_session(session)
+    if isinstance(execution_control, PostgresExecutionControl):
+        # The worker fills lease identity on this same context after bootstrap.
+        execution_control.context = context
     llm_config, stt_config, tts_config = runtime_configs_from_version(agent_version)
     resolved_llm, resolved_stt, resolved_tts = create_providers_from_version(
         agent_version,
@@ -437,6 +443,10 @@ def build_voice_worker(
         context,
         llm_provider=resolved_llm,
         llm_config=llm_config,
+        execution_control=execution_control,
+        execution_policy=agent_version.intelligence.execution
+        if agent_version.intelligence
+        else None,
         stt_provider=resolved_stt,
         stt_config=stt_config,
         tts_provider=resolved_tts,
@@ -579,4 +589,12 @@ def build_voice_worker_from_db(
         workflow_run_store=workflow_store,
         execution_guard=execution_guard,
         turn_boundary=boundary,
+        execution_control=PostgresExecutionControl(
+            get_session_factory(get_settings()),
+            runtime_context_from_session(session),
+            agent_version.intelligence,
+            guard,
+        )
+        if agent_version.intelligence
+        else None,
     )

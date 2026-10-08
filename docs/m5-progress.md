@@ -131,13 +131,48 @@ an assertion that all intelligence policies are already enforced.
 
 ## Remaining implementation
 
-M5.4
-atomic shared execution budgets, capabilities and intent receipts; M5.5 bounded
+## Execution controls (0025–0026)
+
+- PostgreSQL aggregate reservations cover model calls, conservative input/output
+  estimates, tool calls/results, deadlines, workflow steps and replan counts.
+  Workflow turn links preserve the root budget/deadline across resumed turns.
+  Concurrent reservations serialize; uncertain model dispatch keeps its reserve.
+- Durable tool intents precede dispatch. Canonical argument hashes and stable
+  workflow step keys prevent replay under a new model call ID. Ownership is
+  rechecked at dispatch/settlement. Interrupted dispatched writes remain uncertain;
+  synchronous handler cancellation cannot guarantee that its thread stopped.
+- Trusted catalog capabilities describe source, risk, effects, idempotency,
+  approval, timeout, output bounds and optional result schema. External actions
+  require named method/action policies. Unsupported approvals are denied.
+  Cost limits fail closed and cannot publish without validated pricing.
+- Both application bootstraps wire execution controls only for opted-in versions;
+  legacy direct behavior remains available. The dashboard edits version-pinned
+  execution JSON, loads content-free budget/receipt inspection and obtains tool
+  metadata from the backend catalog. Customer/weather handlers are labeled demo.
+- Regression suite: **904 passed, 7 skipped** before final explicit error/cost
+  publication checks. Subsequent runtime/tool/version/control tests:
+  **493 passed**. Migration/backup/control checks: **9 passed**. Strict mypy:
+  **138 files passed** with explicit API/runtime/worker/contracts/tools packages.
+  Dashboard lint/type/production Webpack build passed; existing Voice effect
+  lint warning remains. Scoped Ruff and diff whitespace checks passed.
+- Real browser Groq `openai/gpt-oss-20b`: calculator answer **351**; execution
+  `f98bf5e2-1be6-4932-8d3e-18d9d0702857` records **2 model calls, 1 completed
+  tool, 169 tool-result bytes**. UI inspector displayed these persisted values.
+  Saved/published v5 (`efaa0658-f025-49f3-a44d-783fb1b13792`) with one model call;
+  session `74f02dd8-6520-4702-bdab-39a6dd4654fa` was refused before the second
+  model dispatch. Fixed its initially generic API error; browser now shows
+  **Aggregate model_calls budget exceeded**, with no fabricated assistant message.
+- Backed up outside Git (SHA256
+  `FD3851F24B18E0126CB490177A0A0AA60412CE3FF161593B66C2EC227F198A14`),
+  confirmed zero active leases and applied additive migrations. Development DB
+  is **0026_execution_links**; readiness passed. Physical M5 voice remains untested.
+
+M5.5 bounded
 durable plans; M5.6 grounded citations, filters and structured datasets; M5.7
 validated model strategies, voice interruption and feedback; M5.8 scenario
 evaluations and complete dashboard integration; M5.9 migration/security/load/
 provider/browser/physical voice acceptance remain pending.
 
-Planning/execution/model/grounding contracts currently define configuration only.
+Planning/model/grounding contracts currently define configuration only.
 Their respective checkpoints must wire and validate the behavior before
 claiming acceptance. Extraction physical voice latency/load gates remain pending.

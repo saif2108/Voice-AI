@@ -22,8 +22,7 @@ const EMPTY_CONFIG = "{}";
 const EMPTY_FORM: ToolForm = { name: "", description: "", tool_type: "function", parameters: EMPTY_SCHEMA, config: EMPTY_CONFIG, enabled: true };
 const PAGE_SIZE = 20;
 
-// These are the names currently registered by the runtime tool catalog; they are not tool_type values.
-const REGISTERED_HANDLERS = ["calculate", "get_current_time", "text_stats", "calculator", "customer_lookup", "weather_lookup"];
+type Capability = { source: string; risk: string; side_effect: string; idempotent: boolean; timeout_seconds: number; output_limit_bytes: number };
 
 function toForm(tool?: ToolDefinition): ToolForm {
   if (!tool) return { ...EMPTY_FORM };
@@ -48,6 +47,7 @@ export default function ToolsPage() {
   const projectId = getProjectId();
   const projectPath = `/v1/projects/${projectId}`;
   const [tools, setTools] = useState<ToolDefinition[]>([]);
+  const [capabilities, setCapabilities] = useState<Record<string, Capability>>({});
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [cursorHistory, setCursorHistory] = useState<(string | undefined)[]>([undefined]);
   const [pageIndex, setPageIndex] = useState(0);
@@ -76,11 +76,14 @@ export default function ToolsPage() {
     try {
       const query = new URLSearchParams({ limit: String(PAGE_SIZE) });
       if (cursor) query.set("cursor", cursor);
-      const [toolsResponse, versionItems] = await Promise.all([
+      const [toolsResponse, versionItems, capabilityResponse] = await Promise.all([
         fetch(`${API_BASE_URL}${projectPath}/tools?${query}`),
         pagedItems<Version>(`${API_BASE_URL}${projectPath}/agents/${agentId}/versions`),
+        fetch(`${API_BASE_URL}${projectPath}/tool-capabilities`),
       ]);
       if (!toolsResponse.ok) throw await responseError(toolsResponse);
+      if (!capabilityResponse.ok) throw await responseError(capabilityResponse);
+      setCapabilities(await capabilityResponse.json());
       const toolData: ToolPage = await toolsResponse.json();
       const versionData = { items: versionItems };
       const draft = versionData.items.find((version) => version.status === "draft") ?? null;
@@ -211,7 +214,7 @@ export default function ToolsPage() {
     {notice && <p role="status" className="mt-4 rounded border border-green-200 bg-green-50 p-3 text-sm text-green-800">{notice}</p>}
 
     <form onSubmit={createTool} className="mt-5 space-y-4 rounded-xl border p-4 sm:p-5">
-      <div><h3 className="font-semibold">Create a tool definition</h3><p className="mt-1 text-sm text-neutral-500">Only registered runtime handlers can execute. Current handlers: {REGISTERED_HANDLERS.join(", ")}.</p></div>
+      <div><h3 className="font-semibold">Create a tool definition</h3><p className="mt-1 text-sm text-neutral-500">Only registered runtime handlers can execute. Current handlers: {Object.keys(capabilities).join(", ") || "Loading catalog"}. Customer and weather lookups are local demonstrations, not live external services.</p></div>
       <div className="grid gap-3 md:grid-cols-2">{formFields(createForm, setCreateForm, "New tool")}</div>
       <button disabled={creating} className="rounded bg-neutral-950 px-3 py-2 text-sm text-white disabled:cursor-not-allowed disabled:opacity-50">{creating ? "Creating…" : "Create tool"}</button>
     </form>
@@ -229,12 +232,14 @@ export default function ToolsPage() {
       {listError && <div role="alert" className="rounded border border-red-200 bg-red-50 p-4 text-sm text-red-700"><p>{listError}</p><button type="button" onClick={() => void load(cursorHistory[pageIndex], pageIndex)} className="mt-2 rounded border border-red-300 px-3 py-1.5 font-medium">Retry</button></div>}
       {loading ? <p role="status" className="rounded border p-5 text-sm text-neutral-500">Loading tool definitions…</p> : !listError && tools.length === 0 ? <p className="rounded border border-dashed p-5 text-sm text-neutral-500">{pageIndex > 0 ? "No tools on this page." : "No persisted tool definitions yet. Create one above to get started."}</p> : !listError && <div className="space-y-3">{tools.map((tool) => {
         const attached = attachedIds.includes(tool.id);
-        const hasHandler = REGISTERED_HANDLERS.includes(tool.name);
+        const capability = capabilities[tool.name];
+        const hasHandler = Boolean(capability);
         return <article key={tool.id} className="min-w-0 rounded-xl border p-4">
           <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
             <div className="min-w-0 flex-1"><div className="flex flex-wrap items-center gap-2"><h4 className="break-all font-mono text-sm font-semibold">{tool.name}</h4><span className="rounded bg-neutral-100 px-2 py-0.5 text-xs text-neutral-600">{tool.tool_type}</span><span className={`rounded px-2 py-0.5 text-xs ${tool.enabled ? "bg-green-50 text-green-800" : "bg-neutral-100 text-neutral-600"}`}>{tool.enabled ? "Enabled" : "Disabled"}</span></div><p className="mt-1 break-words text-sm text-neutral-500">{tool.description || "No description"}</p><p className="mt-2 text-xs text-neutral-500">{hasHandler ? "Registered runtime handler" : "Definition only · no registered runtime handler"} · {attached ? "Attached to this draft" : "Not attached to this draft"}</p></div>
             <div className="flex flex-wrap gap-2 sm:justify-end"><button type="button" onClick={() => { setEditing(tool); setEditForm(toForm(tool)); setMutationError(""); }} className="rounded border px-3 py-2 text-sm">Edit</button><button type="button" disabled={!draftVersion || !hasHandler || pendingAssociation === tool.id} onClick={() => void toggleAssociation(tool)} className="rounded border px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-40">{pendingAssociation === tool.id ? "Updating…" : attached ? "Detach from draft" : "Attach to draft"}</button><button type="button" disabled={pendingDelete === tool.id} onClick={() => void deleteTool(tool)} className="rounded border border-red-300 px-3 py-2 text-sm text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50">{pendingDelete === tool.id ? "Deleting…" : "Delete"}</button></div>
           </div>
+          {capability && <p className="mt-3 text-xs text-neutral-600">Source: {capability.source} | Risk: {capability.risk} | Side effect: {capability.side_effect} | Idempotent: {capability.idempotent ? "yes" : "no"} | Timeout: {capability.timeout_seconds}s | Output limit: {capability.output_limit_bytes} bytes</p>}
         </article>;
       })}</div>}
       <div className="mt-4 flex items-center justify-between gap-3"><button type="button" disabled={loading || pageIndex === 0} onClick={() => changePage(-1)} className="rounded border px-3 py-2 text-sm disabled:opacity-40">Previous</button><span className="text-sm text-neutral-500">Page {pageIndex + 1}</span><button type="button" disabled={loading || !nextCursor} onClick={() => changePage(1)} className="rounded border px-3 py-2 text-sm disabled:opacity-40">Next</button></div>

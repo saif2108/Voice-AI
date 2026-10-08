@@ -25,6 +25,7 @@ from xymphony_api.routes.dev_pages import router as dev_pages_router
 from xymphony_api.routes.documents import router as documents_router
 from xymphony_api.routes.evaluations import router as evaluations_router
 from xymphony_api.routes.execution import router as execution_router
+from xymphony_api.routes.execution_controls import router as execution_controls_router
 from xymphony_api.routes.health import router as health_router
 from xymphony_api.routes.jobs import router as jobs_router
 from xymphony_api.routes.knowledge_bases import router as knowledge_bases_router
@@ -119,6 +120,7 @@ def create_app() -> FastAPI:
     app.include_router(knowledge_bases_router)
     app.include_router(memberships_router)
     app.include_router(memory_router)
+    app.include_router(execution_controls_router)
     app.include_router(overview_router)
     app.include_router(documents_router)
     app.include_router(execution_router)

@@ -12,12 +12,22 @@ from xymphony_api.schemas import (
 )
 from xymphony_api.services import ToolService
 from xymphony_contracts import ToolDefinition
+from xymphony_contracts.tools import ToolCapability
+from xymphony_tools.builtins import create_default_tool_registry
+from xymphony_tools.handlers.catalog import register_builtin_tools
 
 router = APIRouter(
     prefix="/v1/projects/{project_id}",
     tags=["tools"],
     dependencies=[Depends(require_project_access)],
 )
+
+
+@router.get("/tool-capabilities", response_model=dict[str, ToolCapability])
+def tool_capabilities(project_id: UUID) -> dict[str, ToolCapability]:
+    catalog = create_default_tool_registry()
+    register_builtin_tools(catalog)
+    return {tool.name: tool.capability for tool in catalog.list_tools()}
 
 
 @router.post("/tools", response_model=ToolDefinition, status_code=status.HTTP_201_CREATED)

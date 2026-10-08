@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from xymphony_contracts.tools import ToolCapability
 from xymphony_tools.domain import Tool
 
 _DEFAULT_CUSTOMERS = [
@@ -87,8 +88,8 @@ def create_customer_lookup_tool(customers: list[dict[str, Any]] | None = None) -
     return Tool(
         name="customer_lookup",
         description=(
-            "Looks up customer profile, account details, and subscription status "
-            "by customer ID, email, or phone number."
+            "DEMO/local data: looks up sample customer profiles by ID, email or phone. "
+            "This capability is not connected to a live CRM."
         ),
         parameters={
             "type": "object",
@@ -113,4 +114,5 @@ def create_customer_lookup_tool(customers: list[dict[str, Any]] | None = None) -
             "additionalProperties": False,
         },
         handler=_handler,
+        capability=ToolCapability(source="demo", risk="read", side_effect="none"),
     )

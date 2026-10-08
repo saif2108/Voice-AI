@@ -18,7 +18,7 @@ import aiohttp
 from aiohttp.abc import AbstractResolver, ResolveResult
 from pydantic import JsonValue
 
-from xymphony_contracts.tools import ToolErrorCode
+from xymphony_contracts.tools import ToolCapability, ToolErrorCode
 from xymphony_tools.domain import Tool, ToolExecutionContext, ToolOutput
 from xymphony_tools.errors import ToolExecutionFailure
 
@@ -597,4 +597,9 @@ def create_http_tool(
         "required": ["url"],
         "additionalProperties": False,
     }
-    return Tool(name=name, description=description, parameters=parameters, handler=handler)
+    return Tool(
+        name=name, description=description, parameters=parameters, handler=handler,
+        capability=ToolCapability(
+            source="external", risk="write", side_effect="write", idempotent=False
+        ),
+    )

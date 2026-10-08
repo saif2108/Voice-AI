@@ -17,7 +17,7 @@ from pydantic import JsonValue
 from xymphony_contracts import Event
 from xymphony_contracts.enums import EventType, MessageRole, SessionEndReason, SessionStatus
 from xymphony_contracts.events import TextRange, TranscriptFramePayload
-from xymphony_contracts.intelligence import ContextSource
+from xymphony_contracts.intelligence import ContextSource, ExecutionPolicy
 from xymphony_contracts.llm import LLMMessage, LLMProvider, LLMRole, LLMToolCall
 from xymphony_contracts.persistence import (
     ConversationRepository,
@@ -53,6 +53,11 @@ from xymphony_runtime.errors import (
     KnowledgeUnavailableError,
     RuntimeNotRunningError,
     StaleTurnEventError,
+)
+from xymphony_runtime.execution_control import (
+    ControlledLLMProvider,
+    ExecutionControl,
+    ExecutionControlError,
 )
 from xymphony_runtime.input import RuntimeInput, RuntimeInputKind
 from xymphony_runtime.llm_config import LLMRuntimeConfig
@@ -125,11 +130,14 @@ class AgentRuntime:
         execution_guard: Callable[[], Awaitable[None]] | None = None,
         turn_boundary: TurnBoundary | None = None,
         context_manifest_recorder: ContextManifestRecorder | None = None,
+        execution_control: ExecutionControl | None = None,
+        execution_policy: ExecutionPolicy | None = None,
     ) -> None:
         self._context_manifest_recorder = context_manifest_recorder
         self._context = context
         self._execution_guard = execution_guard
         self._turn_boundary = turn_boundary
+        self._execution_control = execution_control
         self._operation_recorder = operation_recorder
         self._output_sink = output_sink
         self._session_repository = session_repository
@@ -137,7 +145,9 @@ class AgentRuntime:
         self._summary_repository = summary_repository
         self._tool_registry = tool_registry
         self._tool_executor = (
-            ToolExecutor(tool_registry, timeout_seconds=tool_timeout_seconds)
+            ToolExecutor(
+                tool_registry, timeout_seconds=tool_timeout_seconds, policy=execution_policy
+            )
             if tool_registry is not None
             else None
         )
@@ -152,7 +162,13 @@ class AgentRuntime:
         self._workflow_graph = workflow_graph
         self._workflow_version_id = workflow_version_id
         self._workflow_run_store = workflow_run_store
-        self._llm_provider = llm_provider
+        self._llm_provider = (
+            ControlledLLMProvider(
+                llm_provider, execution_control, context, lambda: self._current_turn_id
+            )
+            if llm_provider is not None and execution_control is not None
+            else llm_provider
+        )
         self._llm_config = llm_config
         self._stt_provider = stt_provider
         self._stt_config = stt_config
@@ -176,8 +192,9 @@ class AgentRuntime:
         self._llm_context_assembler = LLMContextAssembler()
         self._summarizer: ConversationSummarizer | None = None
         if llm_provider is not None and llm_config is not None and summary_repository is not None:
+            assert self._llm_provider is not None
             self._summarizer = ConversationSummarizer(
-                llm_provider=llm_provider,
+                llm_provider=self._llm_provider,
                 llm_config=llm_config,
                 summary_repository=summary_repository,
             )
@@ -360,6 +377,8 @@ class AgentRuntime:
         self._tts_cancel_tokens[turn.id] = cancel_token
         stage = "llm"
         try:
+            if self._execution_control is not None:
+                await asyncio.to_thread(self._execution_control.begin, turn.id)
             async with asyncio.timeout(_LLM_STAGE_TIMEOUT_SECONDS):
                 if self._workflow_graph is not None:
                     assistant_text = await self._run_workflow(turn, user_text, cancel_token)
@@ -375,6 +394,18 @@ class AgentRuntime:
                 return
             await asyncio.to_thread(self._persist_turn_exchange, turn, user_text, assistant_text)
             await self._complete_turn(turn)
+        except ExecutionControlError as exc:
+            cancel_token.cancel()
+            turn.fail(error_code="execution_control_rejected")
+            self.admit_event(
+                error_event(
+                    self._context,
+                    turn_id=turn.id,
+                    code="execution_control_rejected",
+                    message=str(exc),
+                    retryable=False,
+                )
+            )
         except TimeoutError:
             cancel_token.cancel()
             self._fail_provider_turn(turn, stage=stage, category="timeout")
@@ -502,6 +533,12 @@ class AgentRuntime:
                 )
             return result.result if result.result is not None else result.output
 
+        async def step_guard(node_id: str) -> None:
+            assert self._execution_control is not None
+            await asyncio.to_thread(
+                self._execution_control.reserve_operation, turn.id, node_id, "plan_steps"
+            )
+
         engine = WorkflowEngine(
             graph=self._workflow_graph,
             workflow_version_id=self._workflow_version_id,
@@ -514,12 +551,15 @@ class AgentRuntime:
             tool=tool,
             operation_context=self._context,
             operation_recorder=self._operation_recorder,
+            step_guard=step_guard if self._execution_control else None,
         )
         try:
             with observe(
                 self._context, "workflow.run", recorder=self._operation_recorder, turn_id=turn.id
             ):
                 _run, answer = await engine.execute(user_text)
+        except ExecutionControlError:
+            raise
         except WorkflowExecutionError as exc:
             if not turn.state.is_terminal:
                 turn.fail(error_code=exc.code)
@@ -1348,15 +1388,33 @@ class AgentRuntime:
         assert self._tool_executor is not None
         previous = self._context.tool_call_id
         self._context.tool_call_id = call.id
+        intent_started = False
         try:
+            if self._execution_control is not None:
+                tool = self._tool_executor.registry.get(call.name)
+                await asyncio.to_thread(
+                    self._execution_control.begin_tool,
+                    turn_id,
+                    call,
+                    tool.capability.side_effect if tool else "none",
+                )
+                intent_started = True
+
+            async def dispatch_guard() -> float:
+                await self.assert_execution_owner()
+                assert self._execution_control is not None
+                return await asyncio.to_thread(
+                    self._execution_control.dispatch_tool, turn_id, call.id
+                )
+
             with observe(
                 self._context,
                 "tool.execute",
                 recorder=self._operation_recorder,
                 turn_id=turn_id,
                 attributes={"tool_name": call.name},
-            ):
-                return await self._tool_executor.execute(
+            ) as outcome:
+                result = await self._tool_executor.execute(
                     call,
                     context=ToolExecutionContext(
                         tool_call_id=call.id,
@@ -1365,7 +1423,29 @@ class AgentRuntime:
                         project_id=str(self._context.project_id),
                     ),
                     cancel=cancel,
+                    dispatch_guard=dispatch_guard if self._execution_control else None,
                 )
+                if self._execution_control is not None:
+                    settled = await asyncio.to_thread(
+                        self._execution_control.settle_tool, turn_id, call, result
+                    )
+                    intent_started = False
+                    assert settled is not None
+                    if not settled.success:
+                        outcome.fail(str(settled.error_code or "tool_failed"))
+                    return settled
+                if not result.success:
+                    outcome.fail(str(result.error_code or "tool_failed"))
+                return result
+        except BaseException:
+            if self._execution_control is not None and intent_started:
+                try:
+                    await asyncio.to_thread(
+                        self._execution_control.settle_tool, turn_id, call, None
+                    )
+                except ExecutionControlError:
+                    logger.warning("tool_receipt_settlement_lost", extra={"turn_id": str(turn_id)})
+            raise
         finally:
             self._context.tool_call_id = previous
 

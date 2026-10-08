@@ -4,6 +4,7 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from xymphony_api import (
+    execution_models,  # noqa: F401
     job_models,  # noqa: F401
     memory_models,  # noqa: F401
 )

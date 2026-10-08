@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
@@ -19,6 +20,23 @@ class ToolErrorCode(StrEnum):
     EXECUTION_FAILED = "execution_failed"
     CANCELLED = "cancelled"
     TIMEOUT = "timeout"
+    POLICY_DENIED = "policy_denied"
+    OUTPUT_LIMIT = "output_limit"
+
+
+class ToolCapability(BaseModel):
+    """Trusted catalog metadata; never supplied by a model tool call."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    source: Literal["real", "demo", "local", "external"] = "local"
+    risk: Literal["read", "deterministic", "write"] = "deterministic"
+    side_effect: Literal["none", "read", "write"] = "none"
+    idempotent: bool = True
+    retry_policy: Literal["never"] = "never"
+    approval_required: bool = False
+    timeout_seconds: int = Field(default=10, ge=1, le=30)
+    output_limit_bytes: int = Field(default=1_500_000, ge=128, le=1_500_000)
+    output_schema: dict[str, JsonValue] | None = None
 
 
 class ToolResult(BaseModel):

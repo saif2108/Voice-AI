@@ -343,7 +343,16 @@ class AgentService:
             raise NotFoundError("Agent version not found")
         if row.status == AgentVersionStatus.PUBLISHED.value:
             return version_to_contract(row)
-        llm = version_to_contract(row).llm
+        snapshot = version_to_contract(row)
+        if (
+            snapshot.intelligence
+            and snapshot.intelligence.execution.budget.estimated_cost_microunits is not None
+        ):
+            raise ConflictError(
+                "pricing_unavailable",
+                "Cost limits require validated pricing; remove the cost limit before publishing",
+            )
+        llm = snapshot.llm
         from xymphony_api.config import get_settings
 
         settings = get_settings()

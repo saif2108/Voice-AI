@@ -6,11 +6,12 @@ import asyncio
 import inspect
 import json
 import math
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from pydantic import JsonValue
 
+from xymphony_contracts.intelligence import ExecutionPolicy
 from xymphony_contracts.llm import CancellationToken, LLMToolCall
 from xymphony_contracts.tools import ToolErrorCode, ToolResult
 from xymphony_tools.domain import ToolExecutionContext, ToolOutput
@@ -39,11 +40,18 @@ class ToolExecutor:
     code that is already running in its thread.
     """
 
-    def __init__(self, registry: ToolRegistry, *, timeout_seconds: float = 10.0) -> None:
+    def __init__(
+        self,
+        registry: ToolRegistry,
+        *,
+        timeout_seconds: float = 10.0,
+        policy: ExecutionPolicy | None = None,
+    ) -> None:
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be a finite positive number")
         self._registry = registry
         self._timeout_seconds = timeout_seconds
+        self._policy = policy
         self._pending_handlers: set[asyncio.Task[Any]] = set()
 
     @property
@@ -61,6 +69,7 @@ class ToolExecutor:
         *,
         context: ToolExecutionContext | None = None,
         cancel: CancellationToken | None = None,
+        dispatch_guard: Callable[[], Awaitable[float]] | None = None,
     ) -> ToolResult:
         """Execute a tool call and return a normalized ToolResult.
 
@@ -123,6 +132,46 @@ class ToolExecutor:
             )
 
         # 5. Pre-invocation cancellation check
+        timeout = self._timeout_seconds
+        if self._policy is not None:
+            capability = next(
+                (item for item in self._policy.tools if item.tool_name == tool_call.name), None
+            )
+            method = str(parsed_args.get("method", "GET")).upper()
+            action = parsed_args.get("action")
+            forbidden = (
+                tool.capability.approval_required
+                or (capability is not None and capability.approval_required)
+                or (
+                    tool.capability.source == "external"
+                    and (capability is None or method not in capability.allowed_http_methods)
+                )
+                or (
+                    method in {"POST", "PUT", "PATCH", "DELETE"}
+                    and (capability is None or capability.risk != "write")
+                )
+                or (
+                    tool.capability.risk == "write"
+                    and tool.capability.source != "external"
+                    and (capability is None or capability.risk != "write")
+                )
+                or (
+                    action is not None
+                    and (capability is None or action not in capability.allowed_actions)
+                )
+            )
+            if forbidden:
+                return ToolResult.failure_result(
+                    tool_call_id=tool_call.id,
+                    tool_name=tool_call.name,
+                    error="Tool policy denied this action or requires unavailable approval.",
+                    error_code=ToolErrorCode.POLICY_DENIED,
+                )
+            timeout = min(
+                timeout,
+                tool.capability.timeout_seconds,
+                capability.timeout_seconds if capability else 10,
+            )
         if cancel is not None and cancel.cancelled:
             return ToolResult.failure_result(
                 tool_call_id=tool_call.id,
@@ -149,11 +198,14 @@ class ToolExecutor:
             pass
 
         # 7. Execute the handler with one deadline and cancellation watcher.
+        if dispatch_guard is not None:
+            timeout = min(timeout, await dispatch_guard())
         try:
             raw_output = await self._invoke_with_deadline(
                 tool.handler,
                 kwargs,
                 cancel=cancel,
+                timeout_seconds=timeout,
             )
         except _ToolTimedOut:
             return ToolResult.failure_result(
@@ -227,6 +279,20 @@ class ToolExecutor:
         else:
             output_str = str(raw_output)
 
+        result_bytes = len(output_str.encode())
+        if self._policy is not None:
+            result_bytes += len(json.dumps(structured_result, ensure_ascii=False).encode())
+        output_limit = tool.capability.output_limit_bytes
+        if self._policy is not None:
+            output_limit = min(output_limit, self._policy.budget.tool_result_bytes)
+        if result_bytes > output_limit:
+            return ToolResult.failure_result(
+                tool_call_id=tool_call.id,
+                tool_name=tool_call.name,
+                error="Tool output limit exceeded; result withheld.",
+                error_code=ToolErrorCode.OUTPUT_LIMIT,
+            )
+
         return ToolResult.success_result(
             tool_call_id=tool_call.id,
             tool_name=tool_call.name,
@@ -240,6 +306,7 @@ class ToolExecutor:
         kwargs: dict[str, Any],
         *,
         cancel: CancellationToken | None,
+        timeout_seconds: float,
     ) -> Any:
         async def invoke() -> Any:
             if inspect.iscoroutinefunction(handler):
@@ -263,7 +330,7 @@ class ToolExecutor:
         try:
             done, _ = await asyncio.wait(
                 wait_set,
-                timeout=self._timeout_seconds,
+                timeout=timeout_seconds,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if cancel is not None and cancel.cancelled:

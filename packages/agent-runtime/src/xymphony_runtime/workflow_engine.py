@@ -57,6 +57,7 @@ class WorkflowEngine:
         tool: Callable[[str, dict[str, JsonValue]], Awaitable[JsonValue]],
         operation_context: RuntimeContext | None = None,
         operation_recorder: OperationRecorder | None = None,
+        step_guard: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         errors = validate_workflow_graph(graph)
         if errors:
@@ -72,6 +73,7 @@ class WorkflowEngine:
         self._tool = tool
         self._operation_context = operation_context
         self._operation_recorder = operation_recorder
+        self._step_guard = step_guard
         self._nodes = {node.id: node for node in graph.nodes}
         self._edges: dict[str, list[WorkflowEdge]] = {node.id: [] for node in graph.nodes}
         for edge in graph.edges:
@@ -211,6 +213,8 @@ class WorkflowEngine:
     async def _execute_node_traced(
         self, node: WorkflowNode, variables: dict[str, JsonValue]
     ) -> JsonValue | None:
+        if self._step_guard is not None:
+            await self._step_guard(node.id)
         context = self._operation_context
         if context is None:
             return await self._execute_node(node, variables)

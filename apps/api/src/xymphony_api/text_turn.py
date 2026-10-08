@@ -312,6 +312,7 @@ async def run_text_turn(
 
     policy = version.intelligence
     memory_policy = policy.memory if policy else None
+    from xymphony_api.execution_control import PostgresExecutionControl
 
     runtime = AgentRuntime(
         context,
@@ -338,6 +339,12 @@ async def run_text_turn(
         operation_recorder=PostgresOperationRecorder(get_session_factory(get_settings())),
         turn_boundary=boundary,
         execution_guard=execution_guard,
+        execution_control=PostgresExecutionControl(
+            get_session_factory(get_settings()), context, policy, guard
+        )
+        if policy
+        else None,
+        execution_policy=policy.execution if policy else None,
     )
     channel_adapter = TextChannelAdapter(runtime)
     try:
@@ -378,6 +385,18 @@ async def run_text_turn(
     if not response or (
         turn is not None and turn.state.is_terminal and turn.state.value != "completed"
     ):
+        if turn is not None and turn.error_code == "execution_control_rejected":
+            detail = next(
+                (
+                    getattr(event.payload, "message", "Execution policy rejected this turn")
+                    for event in reversed(runtime.admitted_events)
+                    if event.type == EventType.ERROR
+                    and getattr(event.payload, "code", None) == "execution_control_rejected"
+                ),
+                "Execution policy rejected this turn",
+            )
+            sql.rollback()
+            raise AppError(code="execution_control_rejected", message=detail, status_code=409)
         if turn is not None and turn.error_code == "knowledge_unavailable":
             sql.rollback()
             raise AppError(

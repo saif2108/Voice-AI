@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
+from xymphony_contracts.tools import ToolCapability
 from xymphony_tools.domain import Tool
 
 # Deterministic base conditions for known cities
@@ -111,8 +112,8 @@ def create_weather_lookup_tool() -> Tool:
     return Tool(
         name="weather_lookup",
         description=(
-            "Retrieves current weather conditions, temperature, humidity, "
-            "and wind speed for a specified city."
+            "DEMO: returns deterministic local sample weather, not live conditions. "
+            "Temperature, humidity and wind for supported sample cities."
         ),
         parameters={
             "type": "object",
@@ -133,4 +134,5 @@ def create_weather_lookup_tool() -> Tool:
             "additionalProperties": False,
         },
         handler=lookup_weather,
+        capability=ToolCapability(source="demo", risk="read", side_effect="none"),
     )

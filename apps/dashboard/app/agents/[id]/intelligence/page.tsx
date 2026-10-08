@@ -18,6 +18,8 @@ type Snapshot = {
     input_limit_tokens: number | null; selections: { source: { kind: string; source_id: string; required: boolean }; selected: boolean; reason: string; estimated_tokens: number }[] };
 };
 const DEFAULT_CONTEXT = { context_window_tokens: 16384, max_input_tokens: 8192, output_reserve_tokens: 4096, safety_margin_percent: 20, protocol_tokens_per_message: 8, max_sources: 64 };
+const DEFAULT_EXECUTION = { budget: { model_calls: 6, tool_calls: 8, input_tokens: 64000, output_tokens: 16384, tool_result_bytes: 32768, deadline_seconds: 60, estimated_cost_microunits: null }, tools: [] };
+type Execution = { id: string; consumed: Record<string, number>; deadline_at: string; invocations: { invocation_id: string; tool_name: string; status: string; side_effect: string; error_category: string | null }[]; next_offset: number | null };
 type ContextPolicy = typeof DEFAULT_CONTEXT;
 type MemoryPolicy = { enabled: boolean; extraction_enabled: boolean; automatic_activation: boolean; scope: "session" | "subject"; retention_days: number; recall_limit: number; categories: ("preference" | "fact")[] };
 const DEFAULT_MEMORY: MemoryPolicy = { enabled: false, extraction_enabled: false, automatic_activation: false, scope: "session", retention_days: 30, recall_limit: 10, categories: ["preference"] };
@@ -34,6 +36,9 @@ export default function IntelligencePage() {
   const [selectedId, setSelectedId] = useState("");
   const [context, setContext] = useState<ContextPolicy>(DEFAULT_CONTEXT);
   const [memory, setMemory] = useState<MemoryPolicy>(DEFAULT_MEMORY);
+  const [executionJson, setExecutionJson] = useState(JSON.stringify(DEFAULT_EXECUTION, null, 2));
+  const [execution, setExecution] = useState<Execution | null>(null);
+  const [executionLoading, setExecutionLoading] = useState(false);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sessionId, setSessionId] = useState("");
   const [snapshots, setSnapshots] = useState<Snapshot[]>([]);
@@ -50,6 +55,7 @@ export default function IntelligencePage() {
     setSelectedId(version.id);
     setContext({ ...DEFAULT_CONTEXT, ...(version.intelligence?.context as Partial<ContextPolicy> | undefined) });
     setMemory({ ...DEFAULT_MEMORY, ...(version.intelligence?.memory as Partial<MemoryPolicy> | undefined) });
+    setExecutionJson(JSON.stringify(version.intelligence?.execution ?? DEFAULT_EXECUTION, null, 2));
   }, []);
   const load = useCallback(async () => {
     setLoading(true); setError("");
@@ -72,8 +78,10 @@ export default function IntelligencePage() {
     if (!selected || !canWrite || saving) return;
     setSaving(true); setError(""); setNotice("");
     try {
+      const parsedExecution: unknown = JSON.parse(executionJson);
+      if (!parsedExecution || typeof parsedExecution !== "object" || Array.isArray(parsedExecution)) throw new Error("Execution policy must be a JSON object.");
       const intelligence = { ...(selected.intelligence ?? {}), schema_version: 1, context,
-        memory: { ...(selected.intelligence?.memory as Record<string, unknown> | undefined), ...memory } };
+        memory: { ...(selected.intelligence?.memory as Record<string, unknown> | undefined), ...memory }, execution: parsedExecution };
       const body = selected.status === "draft" ? { intelligence } : {
         instructions: selected.instructions, personality: selected.personality, locale: selected.locale,
         require_knowledge: selected.require_knowledge, llm: selected.llm, stt: selected.stt, tts: selected.tts,
@@ -99,6 +107,16 @@ export default function IntelligencePage() {
     finally { setInspecting(false); }
   }
   const inputClass = "mt-1 w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-sm disabled:opacity-50";
+  async function inspectExecution(turnId: string, offset = 0) {
+    if (executionLoading) return;
+    setExecutionLoading(true); setError("");
+    if (!offset) setExecution(null);
+    try {
+      const result = await projectRequest<Execution>(`/executions/${turnId}?offset=${offset}`);
+      setExecution(current => offset && current?.id === result.id ? { ...result, invocations: [...current.invocations, ...result.invocations] } : result);
+    } catch (e) { setError(e instanceof Error ? e.message : "Unable to inspect execution. Historical turns may have no budget record."); }
+    finally { setExecutionLoading(false); }
+  }
   return <section className="mx-auto max-w-5xl space-y-6 px-5 py-8">
     <header><h1 className="text-2xl font-semibold">Agent intelligence</h1><p className="mt-2 text-sm text-neutral-600">Version-pinned context limits and persisted selection evidence. Token values are conservative estimates, not billed usage.</p></header>
     {(error || roleError) && <p role="alert" className="rounded-md bg-red-50 p-3 text-red-800">{error || roleError}</p>}
@@ -123,18 +141,26 @@ export default function IntelligencePage() {
         <p className="text-xs text-neutral-500">Anonymous callers remain session scoped. Extraction needs the background worker. Only bounded, verbatim first-person statements are accepted; inferred items are candidates by default. Sensitive data and instruction-like text are rejected.</p>
         <Link className="text-sm underline" href={`/agents/${agentId}/memory`}>Manage explicit memories</Link>
       </fieldset>
+      <fieldset className="space-y-3 rounded-md border p-4" disabled={!canWrite || saving}>
+        <legend className="px-1 text-sm font-semibold">Execution limits and tool permissions</legend>
+        <label className="block text-sm">Execution policy (JSON)<textarea className={`${inputClass} min-h-64 font-mono`} value={executionJson} onChange={e => setExecutionJson(e.target.value)} spellCheck={false} /></label>
+        <p className="text-xs text-neutral-600">Limits apply across model calls, tools, and resumed workflow steps. Token counts are estimates. External tools need an explicit named permission; write methods require write risk. Approval-required actions are refused because an approval service is unavailable. Cost limits are unavailable without validated pricing; leave estimated_cost_microunits null.</p>
+      </fieldset>
       <button type="button" onClick={() => void save()} disabled={!canWrite || roleLoading || saving} className="rounded-md bg-neutral-950 px-4 py-2 text-sm text-white disabled:opacity-50">{saving ? "Saving…" : selected.status === "draft" ? "Save intelligence policy" : "Create draft with this policy"}</button>
       {!roleLoading && !canWrite && <p className="text-sm text-neutral-500">Your project role allows inspection only.</p>}
       <Link className="ml-4 text-sm underline" href={`/agents/${agentId}/versions`}>Review and publish</Link>
     </div>}
     <div className="space-y-4 rounded-xl border bg-white p-5">
       <h2 className="text-lg font-semibold">Session context inspection</h2>
-      <label className="block text-sm">Session<select className={inputClass} value={sessionId} disabled={inspecting} onChange={e => { setSessionId(e.target.value); setSnapshots([]); setNextOffset(null); }}><option value="">Select a session</option>{sessions.map(s => <option key={s.id} value={s.id}>{s.id}</option>)}</select></label>
+      <label className="block text-sm">Session<select className={inputClass} value={sessionId} disabled={inspecting} onChange={e => { setSessionId(e.target.value); setSnapshots([]); setNextOffset(null); setExecution(null); }}><option value="">Select a session</option>{sessions.map(s => <option key={s.id} value={s.id}>{s.id}</option>)}</select></label>
       {session && <p className="break-all text-xs text-neutral-500">Pinned version: {session.agent_version_id} · Identity: {session.identity_authority} · Subject: {session.subject_id ?? "session only"}</p>}
       <button type="button" disabled={!sessionId || inspecting} onClick={() => void inspect()} className="rounded-md border px-3 py-2 text-sm disabled:opacity-50">{inspecting ? "Loading evidence…" : "Load context evidence"}</button>
       {sessionId && !inspecting && snapshots.length === 0 && <p className="text-sm text-neutral-500">No context evidence loaded. New model requests record evidence; historical requests are not backfilled.</p>}
       {snapshots.map(snapshot => <details key={snapshot.model_request_id} className="rounded-md border p-3"><summary className="cursor-pointer break-all text-sm">Request {snapshot.model_request_id} · Input estimate {snapshot.manifest.estimated_input_tokens} / {snapshot.manifest.input_limit_tokens ?? "unbounded"} · Output reserve {snapshot.manifest.output_reserve_tokens}</summary><p className="mt-2 break-all text-xs text-neutral-500">Turn: {snapshot.turn_id} · Estimator: {snapshot.manifest.estimator}</p><div className="mt-3 overflow-x-auto"><table className="w-full text-left text-xs"><thead><tr><th className="p-2">Source</th><th className="p-2">Selection</th><th className="p-2">Estimate</th></tr></thead><tbody>{snapshot.manifest.selections.map((item, index) => <tr key={index} className="border-t"><td className="break-all p-2">{item.source.kind}: {item.source.source_id}{item.source.required && " (required)"}</td><td className="p-2">{item.selected ? "Included" : "Omitted"} · {item.reason}</td><td className="p-2">{item.estimated_tokens}</td></tr>)}</tbody></table></div></details>)}
       {nextOffset !== null && <button type="button" disabled={inspecting} className="rounded-md border px-3 py-2 text-sm" onClick={() => void inspect(nextOffset)}>Load older requests</button>}
+      {snapshots.length > 0 && <div className="flex flex-wrap gap-2">{[...new Set(snapshots.map(snapshot => snapshot.turn_id))].map(turnId => <button type="button" key={turnId} disabled={executionLoading} className="rounded-md border px-3 py-2 text-xs disabled:opacity-50" onClick={() => void inspectExecution(turnId)}>Inspect execution {turnId}</button>)}</div>}
+      {executionLoading && <p role="status">Loading execution evidence...</p>}
+      {execution && <div className="space-y-2 rounded-md border p-3"><h3 className="break-all text-sm font-semibold">Execution {execution.id}</h3><p className="text-xs">Deadline: {execution.deadline_at}</p><pre className="overflow-x-auto text-xs">{JSON.stringify(execution.consumed, null, 2)}</pre><ul className="space-y-2 text-xs">{execution.invocations.map(item => <li key={item.invocation_id}>{item.tool_name} / {item.invocation_id}: {item.status} (effect: {item.side_effect}){item.error_category && ` / ${item.error_category}`}</li>)}</ul><p className="text-xs text-neutral-500">Uncertain invocations are not automatically replayed. Inputs and result content are omitted from this inspection.</p>{execution.next_offset !== null && <button type="button" disabled={executionLoading} className="rounded-md border px-3 py-2 text-xs" onClick={() => void inspectExecution(execution.id, execution.next_offset!)}>Load more invocations</button>}</div>}
     </div>
   </section>;
 }
