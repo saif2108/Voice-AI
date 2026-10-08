@@ -6,6 +6,7 @@ No transport/STT/LLM/TTS mocks are used. Requires configured provider credential
 import asyncio
 import os
 import sys
+from datetime import UTC, datetime
 from uuid import UUID
 
 import pytest
@@ -13,13 +14,13 @@ from sqlalchemy import select
 
 from tests.integration.job_helpers import indexed_document
 from tests.integration.test_document_upload import FACTS
-from xymphony_api.models import ExecutionOperationRow, WorkerAssignmentRow
+from xymphony_api.models import ContextSnapshotRow, ExecutionOperationRow, WorkerAssignmentRow
 from xymphony_contracts.media_transport import MediaTransportConfig, TransportAudioOutputFrame
 from xymphony_contracts.tts import TTSRequest
 from xymphony_providers.registry import create_tts_provider
 from xymphony_realtime import LiveKitMediaTransport
-from xymphony_runtime.cancellation import EventCancellationToken
 from xymphony_runtime import AgentRuntime
+from xymphony_runtime.cancellation import EventCancellationToken
 from xymphony_runtime_worker.main import run_worker
 
 
@@ -40,6 +41,10 @@ def test_real_groq_follows_pinned_language(client, project_id, locale):
             "llm": {"provider_key": "groq", "model": "openai/gpt-oss-20b", "params": {}},
             "stt": {"provider_key": "assemblyai", "model": "universal-streaming", "params": {}},
             "tts": {"provider_key": "elevenlabs", "voice_ref": "voice_default", "params": {}},
+            "intelligence": {
+                "models": {"primary": {"provider_key": "groq", "model": "openai/gpt-oss-20b"}},
+                "memory": {"enabled": True, "categories": ["preference", "fact"]},
+            },
         },
     ).json()
     assert client.post(versions + f"/{version['id']}/publish").status_code == 200
@@ -65,11 +70,23 @@ def test_real_groq_follows_pinned_language(client, project_id, locale):
 )
 async def test_real_audio_stt_rag_groq_tts_and_cleanup(client, project_id, db_session, monkeypatch):
     failures = []
+    finished_turns = []
+    original_pipeline = AgentRuntime._run_assistant_pipeline
+
+    async def record_pipeline_finished(runtime, turn, text):
+        try:
+            return await original_pipeline(runtime, turn, text)
+        finally:
+            finished_turns.append(str(turn.id))
+
+    monkeypatch.setattr(AgentRuntime, "_run_assistant_pipeline", record_pipeline_finished)
     original_failure = AgentRuntime._fail_provider_turn
 
     def record_failure(runtime, turn, *, stage, category):
         exception = sys.exc_info()[1]
-        failures.append((stage, category, type(exception).__name__, getattr(exception, "code", None)))
+        failures.append(
+            (stage, category, type(exception).__name__, getattr(exception, "code", None))
+        )
         return original_failure(runtime, turn, stage=stage, category=category)
 
     monkeypatch.setattr(AgentRuntime, "_fail_provider_turn", record_failure)
@@ -84,6 +101,10 @@ async def test_real_audio_stt_rag_groq_tts_and_cleanup(client, project_id, db_se
             "llm": {"provider_key": "groq", "model": "openai/gpt-oss-20b", "params": {}},
             "stt": {"provider_key": "assemblyai", "model": "universal-streaming", "params": {}},
             "tts": {"provider_key": "elevenlabs", "voice_ref": "voice_default", "params": {}},
+            "intelligence": {
+                "models": {"primary": {"provider_key": "groq", "model": "openai/gpt-oss-20b"}},
+                "memory": {"enabled": True, "categories": ["preference", "fact"]},
+            },
         },
     ).json()
     kb = client.post(
@@ -126,10 +147,23 @@ async def test_real_audio_stt_rag_groq_tts_and_cleanup(client, project_id, db_se
     ).json()
     session_id = UUID(session["id"])
     path = f"/v1/projects/{project_id}/sessions/{session_id}"
+    memory_path = f"/v1/projects/{project_id}/agents/{agent['id']}/memories"
+    seeded = client.post(
+        memory_path,
+        json={
+            "session_id": str(session_id),
+            "key": "voice.labels",
+            "content": "I prefer amber labels.",
+        },
+    )
+    assert seeded.status_code == 201
+    memory_id = seeded.json()["id"]
     question_provider = create_tts_provider("elevenlabs", voice_ref="voice_default")
     utterances = []
     for question, expected in [
         ("Hello, introduce yourself briefly.", ""),
+        ("What label color do I prefer?", "amber"),
+        ("What label color do I prefer now?", "teal"),
         ("What is the project code mentioned in your knowledge base?", "4821"),
         ("What is the primary deployment region?", "hyderabad"),
         ("Project code?", "4821"),
@@ -186,7 +220,16 @@ async def test_real_audio_stt_rag_groq_tts_and_cleanup(client, project_id, db_se
             assert browser.room.remote_participants
             # Give track subscription time to finish before transmitting the utterance.
             await asyncio.sleep(1)
-            for utterance, expected in utterances if cycle == 0 else [utterances[1]]:
+            for utterance, expected in utterances if cycle == 0 else [utterances[3]]:
+                if expected == "teal":
+                    corrected = client.patch(
+                        memory_path + f"/{memory_id}",
+                        json={
+                            "expected_revision": 1,
+                            "content": "I prefer teal labels.",
+                        },
+                    )
+                    assert corrected.status_code == 200
                 received_before = len(received)
                 for index, offset in enumerate(range(0, len(utterance), 640)):
                     data = utterance[offset : offset + 640].ljust(640, b"\x00")
@@ -208,12 +251,14 @@ async def test_real_audio_stt_rag_groq_tts_and_cleanup(client, project_id, db_se
                     history = client.get(path + "/messages").json()["items"]
                     if (
                         len(history) >= 2 * (completed_turns + 1)
+                        and len(finished_turns) >= completed_turns + 1
                         and len(received) > received_before
                     ):
                         break
                     await asyncio.sleep(0.1)
                 assert len(history) >= 2 * (completed_turns + 1), (
-                    "No persisted real voice exchange", failures
+                    "No persisted real voice exchange",
+                    failures,
                 )
                 user_text = history[-2]["parts"][0]["payload"]["text"]
                 answer = history[-1]["parts"][0]["payload"]["text"]
@@ -230,7 +275,10 @@ async def test_real_audio_stt_rag_groq_tts_and_cleanup(client, project_id, db_se
                 assert len(received) > received_before and any(
                     frame.data for frame in received[received_before:]
                 ), "No remote TTS audio received"
-                await asyncio.sleep(3)  # Finish playback and exercise an idle boundary.
+                assert len(finished_turns) >= completed_turns
+                # Persistence occurs before streamed TTS finishes. Only start the
+                # next utterance after real pipeline/output completion and buffer drain.
+                await asyncio.sleep(3)
             db_session.expire_all()
             rag = list(
                 db_session.scalars(
@@ -244,11 +292,42 @@ async def test_real_audio_stt_rag_groq_tts_and_cleanup(client, project_id, db_se
                 operation.status == "ok" and operation.attributes.get("chunk_count", 0) > 0
                 for operation in rag
             ), "No successful voice retrieval returned an indexed chunk"
+            contexts = list(
+                db_session.scalars(
+                    select(ContextSnapshotRow).where(
+                        ContextSnapshotRow.session_id == session_id,
+                    )
+                )
+            )
+            assert contexts and all(
+                row.manifest["model"] == "openai/gpt-oss-20b"
+                and row.manifest["provider_key"] == "groq"
+                and row.manifest["estimated_input_tokens"] <= row.manifest["input_limit_tokens"]
+                for row in contexts
+            ), "Voice requests did not preserve the pinned model and context bounds"
+            assert any(
+                item.get("selected") and item["source"]["source_id"] == memory_id
+                for row in contexts
+                for item in row.manifest.get("selections", [])
+            ), "Voice did not assemble the seeded memory"
             assert client.post(path + "/stop").status_code == 200
             await asyncio.wait_for(task, 15)
             db_session.expire_all()
             assignment = db_session.get(WorkerAssignmentRow, session_id)
-            assert assignment is not None and assignment.worker_id is None
+            assert assignment is not None
+            assert assignment.lease_expires_at <= datetime.now(UTC)
+            from xymphony_api.config import get_settings
+            from xymphony_api.db import get_session_factory
+            from xymphony_api.models import WorkerRow
+            from xymphony_api.worker_coordination import WorkerCoordinator
+
+            retired = db_session.get(WorkerRow, assignment.worker_id)
+            assert retired is not None and retired.status == "stopped"
+            assert not WorkerCoordinator(get_session_factory(get_settings())).owns(
+                retired.id,
+                session_id,
+                assignment.generation,
+            ), "Released worker still owns this session"
         finally:
             await browser.disconnect()
             if not task.done():

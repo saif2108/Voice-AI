@@ -93,6 +93,16 @@ class LiveKitMediaTransport:
             await self._set_state(TransportConnectionState.FAILED)
             raise
         await self._set_state(TransportConnectionState.CONNECTED)
+        # The SDK populates initial participants without participant_connected
+        # events. Notify lifecycle consumers so an occupied room is not idle.
+        for participant in tuple(self._room.remote_participants.values()):
+            await self._emit_participant(
+                TransportParticipantEvent(
+                    kind=TransportParticipantEventKind.CONNECTED,
+                    identity=participant.identity,
+                    room_name=config.room_name,
+                )
+            )
         await self._setup_outgoing_audio(config)
         logger.info(
             "livekit_connected",

@@ -418,3 +418,61 @@ Continue M5.9 integrated/live and opt-in provider voice checks. API/background
 already load the scenario implementation, but the final extra initial ownership
 check needs the next safe reload. Voice supervisor was started after verifying
 zero active leases; no physical M5 microphone turn has yet been demonstrated.
+
+
+## M5.9 integrated acceptance checkpoint (2026-10-08)
+
+See m5-acceptance.md for complete evidence, failed attempts, source identifiers,
+validation and remaining gates. Overall M5 remains PARTIAL, not deployment-certified.
+
+Fixed current-memory precedence without promoting recalled text to instructions;
+empty/whitespace final provider responses now fail before assistant success/TTS;
+internal planner/workflow JSON bypasses Markdown normalization; generated plan LLM
+steps receive their original task and current action input. Planner JSON protocol
+now has a fixed internal system instruction, counted by the existing assembler.
+No pinned model, configuration hash, workflow contract or safe-replay boundary changed.
+LiveKit now reports participants already present at connection so an occupied room
+cannot be closed by the empty-room idle timer. Added regressions for every fix.
+
+Latest full repository/M4 regression: 968 passed, 7 skipped, 0 failed, 17 existing
+warnings, 191.16 seconds. Final focused runtime/planning/scenario checks: 316 passed.
+Strict Linux mypy passed 165 source files including realtime after the final change.
+Scoped Ruff and diff checks passed. Separate opt-in provider run: 3 passed,
+11 real audio turns across two LiveKit connection cycles, 22 persisted messages,
+real AssemblyAI/Groq/ElevenLabs, RAG, corrected memory, calculator and lease cleanup.
+It used generated input speech and received output PCM, not physical mic/speaker.
+Dashboard TypeScript/lint/build results from M5.8 remain applicable: no frontend,
+package or lockfile changes in M5.9. OneDrive build workaround remains documented.
+
+Live browser: v4 session e9025ddd-e2bd-41ea-84e8-ea851f3a854d first returned dataset
+128 and safely rejected invalid proposals, then after the fixes completed plan
+3e8a4075-ab10-4412-8d77-2e1ecef485ec with tool results 351/702 and final LLM
+answer 702. Refresh preserved both conversations. Plan-only session ee417185
+also completed; its inspection showed durable steps, budgets and no-effect receipts.
+Helpful/correctness feedback was saved on its committed response.
+
+Strict citation v5 session 2118b74f-5a21-4fc3-b47b-e45e9957fb77 returned
+ORCHID-FJORD-M59-739 with the exact canonical citation. SQL verified retrieved
+chunk/document/generation, selected context, actual model and recorded citation.
+Live Tools and Plans evaluation f3e1b47f-86f0-4236-a1ef-f6e4111267ba: two cases
+passed, zero failed/errors (calculator/dataset and bounded planning).
+Live Grounding evaluation 4d6192c8-71a5-42c0-af30-7c984dae5e8a: one failed case,
+zero errors; source/citation/model/bounds passed but identifier hyphens differed.
+Unchanged retry dea1dac2-7af3-44de-a92a-d1c34f615425 also failed: runtime rejected
+an answer without a valid citation as knowledge_unavailable; no assistant commit,
+uncertain receipt preserved, no automatic replay. These remain failures; graders
+and required grounding were not weakened.
+
+API readiness verifies DB connected on Docker 5433; dev revision remains
+0030_response_feedback. API/background/voice safely restarted after zero active
+leases/jobs/turns were checked. An older duplicate October 7 voice supervisor was
+identified and safely stopped; one final supervisor process chain remains.
+No .env/secrets changed, no development DB reset, no new migration.
+
+Remaining: physical M5 microphone/speaker and Hindi audio/interruption acceptance;
+consistent exact identifier/citation output from the actual selected model;
+live budget/security failure drills beyond deterministic integration coverage;
+production deployment/load/monitoring/backup/provider-quota gates. Mixed-history
+final planning response is now live verified, while broader provider proposal
+reliability still requires measurement. External approval/cost/strict structured
+output capabilities remain explicitly unavailable, never silently simulated.

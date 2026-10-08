@@ -110,9 +110,7 @@ async def test_cancellation_during_tts_stops_remaining_output() -> None:
 
     turn = runtime.turns[0]
     assert turn.state == RuntimeTurnLifecycleState.CANCELLED
-    tts_events = [
-        event for event in runtime.admitted_events if event.type == EventType.TTS_CHUNK
-    ]
+    tts_events = [event for event in runtime.admitted_events if event.type == EventType.TTS_CHUNK]
     assert len(tts_events) < 2
 
 
@@ -125,12 +123,18 @@ async def test_stale_pipeline_output_cannot_reach_new_turn() -> None:
     assert cancelled_turn_id is not None
     await runtime.handle_input(RuntimeInput.cancel_turn())
 
-    assert runtime.admit_event(
-        llm_token_event(runtime.context, turn_id=cancelled_turn_id, delta="stale")
-    ) is False
-    assert runtime.admit_event(
-        tts_chunk_event(runtime.context, turn_id=cancelled_turn_id, audio_ref="stale")
-    ) is False
+    assert (
+        runtime.admit_event(
+            llm_token_event(runtime.context, turn_id=cancelled_turn_id, delta="stale")
+        )
+        is False
+    )
+    assert (
+        runtime.admit_event(
+            tts_chunk_event(runtime.context, turn_id=cancelled_turn_id, audio_ref="stale")
+        )
+        is False
+    )
 
     await runtime.handle_input(RuntimeInput.text_input("fresh"))
     second_turn = runtime.turns[1]
@@ -238,3 +242,37 @@ async def test_recovery_after_tts_failure() -> None:
     failing_tts.chunks = ["audio"]
     await runtime.handle_input(RuntimeInput.text_input("recover"))
     assert runtime.turns[1].state == RuntimeTurnLifecycleState.COMPLETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunks", [[], [" ", "\n"]])
+async def test_empty_final_answer_fails_without_success_or_tts_and_next_turn_recovers(chunks):
+    from xymphony_providers.fake_llm import FakeLLMResponse
+
+    provider = FakeLLMProvider(
+        responses=[
+            FakeLLMResponse(chunks=chunks),
+            FakeLLMResponse(chunks=["Recovered"]),
+        ]
+    )
+    tts = FakeTTSProvider(chunks=["audio"])
+    runtime = make_pipeline_runtime(llm_provider=provider, tts_provider=tts)
+    await runtime.start()
+    await runtime.handle_input(RuntimeInput.text_input("Hello"))
+    failed = runtime.turns[0]
+    assert failed.state == RuntimeTurnLifecycleState.FAILED
+    assert not tts.requests
+    assert not any(
+        event.type == EventType.LLM_RESPONSE for event in turn_scoped_events(runtime, failed.id)
+    )
+    assert any(event.type == EventType.ERROR for event in turn_scoped_events(runtime, failed.id))
+    assert runtime.current_turn_id is None
+    assert any(
+        event.payload.code == "llm_provider"
+        for event in turn_scoped_events(runtime, failed.id)
+        if event.type == EventType.ERROR
+    )
+    await runtime.handle_input(RuntimeInput.text_input("Try again"))
+    assert runtime.turns[-1].state == RuntimeTurnLifecycleState.COMPLETED
+    assert len(tts.requests) == 1 and tts.requests[0].text == "Recovered"
+    await runtime.stop()

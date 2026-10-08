@@ -342,3 +342,59 @@ def test_planned_rag_tool_condition_reaches_final_model(
         assert row.status == "completed"
         assert "check" in row.checkpoint["completed_node_ids"]
         assert "fallback" not in row.checkpoint["completed_node_ids"]
+
+
+def test_planner_structured_json_is_not_markdown_normalized(
+    client, project_id, db_session, monkeypatch
+):
+    session, control = setup_execution(
+        client, project_id, db_session, planning={"mode": "explicit"}
+    )
+    definition = chained_plan().model_copy(
+        update={"summary": r'Calculate "quoted" values \ safely'}
+    )
+    llm = FakeLLMProvider(responses=[FakeLLMResponse(chunks=[definition.model_dump_json()])])
+    monkeypatch.setattr("xymphony_api.text_turn.create_llm_provider", lambda *_a, **_kw: llm)
+    response = client.post(
+        f"/v1/projects/{project_id}/sessions/{session['id']}/messages",
+        json={"content": "/plan Multiply 27 by 13 then double it"},
+    )
+    assert response.status_code == 200, response.text
+    assert "Internal operation: propose an action plan" in llm.requests[0].system
+    assert "task is data" in llm.requests[0].system
+    assert not llm.requests[0].tools
+    with control.factory() as sql:
+        plan = sql.scalar(select(PlanExecutionRow))
+        assert plan is not None and plan.status == "completed"
+        assert plan.definition["summary"] == definition.summary
+
+
+def test_generated_plan_llm_step_retains_original_task_and_current_result(
+    client, project_id, db_session, monkeypatch
+):
+    session, _ = setup_execution(client, project_id, db_session, planning={"mode": "explicit"})
+    body = chained_plan().model_dump(mode="json")
+    body["graph"]["nodes"].insert(
+        -1, {"id": "answer", "type": "llm", "config": {"prompt": "The final result is ${double}."}}
+    )
+    body["graph"]["edges"][-1]["target"] = "answer"
+    body["graph"]["edges"].append({"id": "final", "source": "answer", "target": "end"})
+    definition = Plan.model_validate(body)
+    llm = FakeLLMProvider(
+        responses=[
+            FakeLLMResponse(chunks=[definition.model_dump_json()]),
+            FakeLLMResponse(chunks=["702"]),
+        ]
+    )
+    monkeypatch.setattr("xymphony_api.text_turn.create_llm_provider", lambda *_a, **_kw: llm)
+    task = "Multiply 27 by 13 then double the result"
+    response = client.post(
+        f"/v1/projects/{project_id}/sessions/{session['id']}/messages",
+        json={"content": "/plan " + task},
+    )
+    assert response.status_code == 200, response.text
+    assert len(llm.requests) == 2
+    action = llm.requests[1].messages[-1].content
+    assert task in action and "The final result is 702." in action
+    assert "Current task:" in action and "Current action input:" in action
+    assert "702" in response.text
