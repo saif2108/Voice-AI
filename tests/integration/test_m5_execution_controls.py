@@ -18,10 +18,12 @@ from xymphony_runtime.context import RuntimeContext
 from xymphony_runtime.execution_control import ExecutionControlError
 
 
-def setup_execution(client, project_id, db_session, *, budget=None):
+def setup_execution(client, project_id, db_session, *, budget=None, planning=None):
     agent = client.post(f"/v1/projects/{project_id}/agents", json={"name": "Execution"}).json()
     base = f"/v1/projects/{project_id}/agents/{agent['id']}"
-    policy = IntelligencePolicy.model_validate({"execution": {"budget": budget or {}}})
+    policy = IntelligencePolicy.model_validate(
+        {"execution": {"budget": budget or {}}, "planning": planning or {}}
+    )
     version = client.post(
         f"{base}/versions",
         json={

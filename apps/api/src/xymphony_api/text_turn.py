@@ -313,6 +313,13 @@ async def run_text_turn(
     policy = version.intelligence
     memory_policy = policy.memory if policy else None
     from xymphony_api.execution_control import PostgresExecutionControl
+    from xymphony_api.plan_store import PostgresPlanRepository
+
+    control = (
+        PostgresExecutionControl(get_session_factory(get_settings()), context, policy, guard)
+        if policy
+        else None
+    )
 
     runtime = AgentRuntime(
         context,
@@ -339,12 +346,10 @@ async def run_text_turn(
         operation_recorder=PostgresOperationRecorder(get_session_factory(get_settings())),
         turn_boundary=boundary,
         execution_guard=execution_guard,
-        execution_control=PostgresExecutionControl(
-            get_session_factory(get_settings()), context, policy, guard
-        )
-        if policy
-        else None,
+        execution_control=control,
         execution_policy=policy.execution if policy else None,
+        planning_policy=policy.planning if policy else None,
+        plan_repository=PostgresPlanRepository(control) if control else None,
     )
     channel_adapter = TextChannelAdapter(runtime)
     try:

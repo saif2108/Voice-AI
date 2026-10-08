@@ -96,7 +96,7 @@ def main() -> None:
             with target.connect() as sql:
                 assert (
                     sql.scalar(text("SELECT version_num FROM alembic_version"))
-                    == "0026_execution_links"
+                    == "0027_durable_plans"
                 )
                 assert (
                     sql.scalar(text("SELECT count(*) FROM pg_extension WHERE extname='vector'"))

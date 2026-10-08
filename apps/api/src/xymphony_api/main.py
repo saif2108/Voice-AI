@@ -33,6 +33,7 @@ from xymphony_api.routes.memberships import router as memberships_router
 from xymphony_api.routes.memory import router as memory_router
 from xymphony_api.routes.metrics import router as metrics_router
 from xymphony_api.routes.overview import router as overview_router
+from xymphony_api.routes.plans import router as plans_router
 from xymphony_api.routes.sessions import router as sessions_router
 from xymphony_api.routes.tools import router as tools_router
 from xymphony_api.routes.workflows import router as workflows_router
@@ -121,6 +122,7 @@ def create_app() -> FastAPI:
     app.include_router(memberships_router)
     app.include_router(memory_router)
     app.include_router(execution_controls_router)
+    app.include_router(plans_router)
     app.include_router(overview_router)
     app.include_router(documents_router)
     app.include_router(execution_router)

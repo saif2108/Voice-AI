@@ -58,6 +58,7 @@ class WorkflowEngine:
         operation_context: RuntimeContext | None = None,
         operation_recorder: OperationRecorder | None = None,
         step_guard: Callable[[str], Awaitable[None]] | None = None,
+        checkpoint_loaded: Callable[[WorkflowRun], None] | None = None,
     ) -> None:
         errors = validate_workflow_graph(graph)
         if errors:
@@ -74,6 +75,7 @@ class WorkflowEngine:
         self._operation_context = operation_context
         self._operation_recorder = operation_recorder
         self._step_guard = step_guard
+        self._checkpoint_loaded = checkpoint_loaded
         self._nodes = {node.id: node for node in graph.nodes}
         self._edges: dict[str, list[WorkflowEdge]] = {node.id: [] for node in graph.nodes}
         for edge in graph.edges:
@@ -119,6 +121,8 @@ class WorkflowEngine:
                     "updated_at": datetime.now(UTC),
                 }
             )
+        if self._checkpoint_loaded is not None:
+            self._checkpoint_loaded(run)
         self._store.save(run)
         previous_run_id = None
         if self._operation_context is not None:
@@ -213,8 +217,12 @@ class WorkflowEngine:
     async def _execute_node_traced(
         self, node: WorkflowNode, variables: dict[str, JsonValue]
     ) -> JsonValue | None:
-        if self._step_guard is not None:
+        action = node.type not in {WorkflowNodeType.START, WorkflowNodeType.END}
+        if self._step_guard is not None and action:
             await self._step_guard(node.id)
+        starter = getattr(self._store, "start_node", None)
+        if starter is not None and action:
+            await asyncio.to_thread(starter, node.id)
         context = self._operation_context
         if context is None:
             return await self._execute_node(node, variables)
@@ -222,7 +230,9 @@ class WorkflowEngine:
         context.workflow_node_id = node.id
         try:
             with observe(
-                context, "workflow.node", recorder=self._operation_recorder,
+                context,
+                "workflow.node",
+                recorder=self._operation_recorder,
                 attributes={"node_type": node.type.value},
             ):
                 return await self._execute_node(node, variables)

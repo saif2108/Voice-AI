@@ -16,6 +16,7 @@ from xymphony_contracts.llm import CancellationToken, LLMToolCall
 from xymphony_contracts.tools import ToolErrorCode, ToolResult
 from xymphony_tools.domain import ToolExecutionContext, ToolOutput
 from xymphony_tools.errors import ToolArgumentValidationError, ToolExecutionFailure
+from xymphony_tools.policy import policy_denies
 from xymphony_tools.registry import ToolRegistry
 from xymphony_tools.validation import validate_tool_arguments
 
@@ -137,30 +138,7 @@ class ToolExecutor:
             capability = next(
                 (item for item in self._policy.tools if item.tool_name == tool_call.name), None
             )
-            method = str(parsed_args.get("method", "GET")).upper()
-            action = parsed_args.get("action")
-            forbidden = (
-                tool.capability.approval_required
-                or (capability is not None and capability.approval_required)
-                or (
-                    tool.capability.source == "external"
-                    and (capability is None or method not in capability.allowed_http_methods)
-                )
-                or (
-                    method in {"POST", "PUT", "PATCH", "DELETE"}
-                    and (capability is None or capability.risk != "write")
-                )
-                or (
-                    tool.capability.risk == "write"
-                    and tool.capability.source != "external"
-                    and (capability is None or capability.risk != "write")
-                )
-                or (
-                    action is not None
-                    and (capability is None or action not in capability.allowed_actions)
-                )
-            )
-            if forbidden:
+            if policy_denies(tool, parsed_args, self._policy):
                 return ToolResult.failure_result(
                     tool_call_id=tool_call.id,
                     tool_name=tool_call.name,

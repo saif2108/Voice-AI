@@ -93,6 +93,12 @@ class PostgresExecutionControl:
         self._check_scope(sql, turn_id)
         if row.policy != self.policy.model_dump(mode="json"):
             raise ExecutionControlError("Execution policy changed")
+        if anchor is not None:
+            from xymphony_api.plan_models import PlanExecutionRow
+
+            plan = sql.get(PlanExecutionRow, anchor)
+            if plan is not None and plan.status == "cancelled":
+                raise ExecutionControlError("Plan was cancelled; no further dispatch is allowed")
         return row
 
     def _remaining(self, sql: Session, row: ExecutionBudgetRow) -> float:

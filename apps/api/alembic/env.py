@@ -7,6 +7,7 @@ from xymphony_api import (
     execution_models,  # noqa: F401
     job_models,  # noqa: F401
     memory_models,  # noqa: F401
+    plan_models,  # noqa: F401
 )
 from xymphony_api.config import get_settings
 from xymphony_api.models import Base

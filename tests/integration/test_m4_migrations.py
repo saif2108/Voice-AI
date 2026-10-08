@@ -93,7 +93,7 @@ def test_fresh_and_baseline_schema_upgrade(test_engine):
                 with engine.connect() as sql:
                     assert (
                         sql.scalar(text("SELECT version_num FROM alembic_version"))
-                        == "0026_execution_links"
+                        == "0027_durable_plans"
                     )
                     assert (
                         sql.scalar(

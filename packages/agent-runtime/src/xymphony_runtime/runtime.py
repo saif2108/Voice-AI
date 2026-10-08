@@ -17,19 +17,20 @@ from pydantic import JsonValue
 from xymphony_contracts import Event
 from xymphony_contracts.enums import EventType, MessageRole, SessionEndReason, SessionStatus
 from xymphony_contracts.events import TextRange, TranscriptFramePayload
-from xymphony_contracts.intelligence import ContextSource, ExecutionPolicy
+from xymphony_contracts.intelligence import ContextSource, ExecutionPolicy, PlanningPolicy
 from xymphony_contracts.llm import LLMMessage, LLMProvider, LLMRole, LLMToolCall
 from xymphony_contracts.persistence import (
     ConversationRepository,
     ConversationSummaryRepository,
     SessionRepository,
 )
+from xymphony_contracts.planning import Plan, validate_plan
 from xymphony_contracts.provider import ProviderError
 from xymphony_contracts.session import Message
 from xymphony_contracts.stt import STTAudioFrame, STTProvider, STTRequest
 from xymphony_contracts.tools import ToolErrorCode, ToolResult
 from xymphony_contracts.tts import TTSProvider, TTSRequest
-from xymphony_contracts.workflow import WorkflowGraph, WorkflowNodeType
+from xymphony_contracts.workflow import WorkflowGraph, WorkflowNodeType, WorkflowRun
 from xymphony_runtime.cancellation import EventCancellationToken
 from xymphony_runtime.context import RuntimeContext
 from xymphony_runtime.context_manifest import ContextManifestRecorder
@@ -70,6 +71,12 @@ from xymphony_runtime.memory_config import (
     format_memory_context,
 )
 from xymphony_runtime.observability import ObservationOutcome, OperationRecorder, observe
+from xymphony_runtime.planning import (
+    PlanRepository,
+    PreparedPlan,
+    proposal_error_reason,
+    propose_plan,
+)
 from xymphony_runtime.rag_config import (
     RAGRuntimeConfig,
     RetrievalResult,
@@ -132,12 +139,17 @@ class AgentRuntime:
         context_manifest_recorder: ContextManifestRecorder | None = None,
         execution_control: ExecutionControl | None = None,
         execution_policy: ExecutionPolicy | None = None,
+        planning_policy: PlanningPolicy | None = None,
+        plan_repository: PlanRepository | None = None,
     ) -> None:
         self._context_manifest_recorder = context_manifest_recorder
         self._context = context
         self._execution_guard = execution_guard
         self._turn_boundary = turn_boundary
         self._execution_control = execution_control
+        self._planning_policy = planning_policy
+        self._execution_policy = execution_policy
+        self._plan_repository = plan_repository
         self._operation_recorder = operation_recorder
         self._output_sink = output_sink
         self._session_repository = session_repository
@@ -380,7 +392,13 @@ class AgentRuntime:
             if self._execution_control is not None:
                 await asyncio.to_thread(self._execution_control.begin, turn.id)
             async with asyncio.timeout(_LLM_STAGE_TIMEOUT_SECONDS):
-                if self._workflow_graph is not None:
+                if (
+                    self._planning_policy
+                    and self._planning_policy.mode == "explicit"
+                    and user_text.lower().startswith("/plan ")
+                ):
+                    assistant_text = await self._run_plan(turn, user_text[6:].strip(), cancel_token)
+                elif self._workflow_graph is not None:
                     assistant_text = await self._run_workflow(turn, user_text, cancel_token)
                 else:
                     assistant_text = await self._run_llm_stream(turn, user_text, cancel_token)
@@ -462,18 +480,116 @@ class AgentRuntime:
             },
         )
 
-    async def _run_workflow(
-        self, turn: RuntimeTurn, user_text: str, cancel: EventCancellationToken
+    async def _run_plan(
+        self, turn: RuntimeTurn, task: str, cancel: EventCancellationToken
     ) -> str | None:
-        assert self._workflow_graph is not None
-        assert self._workflow_version_id is not None
-        assert self._workflow_run_store is not None
-        explicit_rag = any(node.type == WorkflowNodeType.RAG for node in self._workflow_graph.nodes)
-        explicit_tool = any(
-            node.type == WorkflowNodeType.TOOL for node in self._workflow_graph.nodes
+        if (
+            self._plan_repository is None
+            or self._planning_policy is None
+            or self._execution_control is None
+        ):
+            raise ExecutionControlError("Planning is unavailable in this runtime")
+        if self._workflow_graph is not None:
+            raise ExecutionControlError(
+                "Use a session without a pinned workflow for dynamic planning"
+            )
+        if not task or len(task) > 8000:
+            raise ExecutionControlError("Planned task must contain between 1 and 8000 characters")
+        prepared = await asyncio.to_thread(self._plan_repository.pending, turn.id, task)
+        if prepared is None:
+
+            async def planner(prompt: str) -> str:
+                result = await self._run_llm_stream(
+                    turn, prompt, cancel, emit_response=False, include_rag=False, expose_tools=False
+                )
+                if result is None:
+                    raise ExecutionControlError("Planner did not return a usable proposal")
+                return result
+
+            try:
+                definition = await propose_plan(
+                    input_text=task,
+                    model=planner,
+                    allowed_tools={tool.name for tool in self._tool_registry.list_tools()}
+                    if self._tool_registry
+                    else set(),
+                    max_steps=self._planning_policy.max_steps,
+                    tools=self._tool_registry.get_definitions() if self._tool_registry else (),
+                )
+            except ValueError as exc:
+                raise ExecutionControlError(
+                    "Planner returned an invalid action plan: " + proposal_error_reason(exc)
+                ) from exc
+            if cancel.cancelled:
+                return None
+            self._validate_plan_tools(definition)
+            prepared = await asyncio.to_thread(
+                self._plan_repository.create, turn.id, task, definition
+            )
+        self._validate_plan_tools(prepared.definition)
+        return await self._run_workflow(turn, task, cancel, prepared=prepared)
+
+    def _validate_plan_tools(self, definition: Plan) -> None:
+        from xymphony_tools.errors import ToolArgumentValidationError
+        from xymphony_tools.policy import policy_denies
+        from xymphony_tools.validation import validate_tool_arguments
+
+        assert self._planning_policy is not None
+        allowed = (
+            {tool.name for tool in self._tool_registry.list_tools()}
+            if self._tool_registry
+            else set()
         )
+        if validate_plan(
+            definition, allowed_tools=allowed, max_steps=self._planning_policy.max_steps
+        ):
+            raise ExecutionControlError("Stored plan is invalid for this pinned runtime")
+        for node in definition.graph.nodes:
+            if node.type != WorkflowNodeType.TOOL:
+                continue
+            assert self._tool_registry is not None
+            registered = self._tool_registry.get(str(node.config["tool_name"]))
+            assert registered is not None
+            arguments = node.config["arguments"]
+            assert isinstance(arguments, dict)
+            if self._execution_policy is None or policy_denies(
+                registered, arguments, self._execution_policy
+            ):
+                raise ExecutionControlError("Plan contains a forbidden tool action")
+            try:
+                validate_tool_arguments(registered.parameters, arguments)
+            except ToolArgumentValidationError as exc:
+                raise ExecutionControlError("Plan contains invalid tool arguments") from exc
+
+    async def _run_workflow(
+        self,
+        turn: RuntimeTurn,
+        user_text: str,
+        cancel: EventCancellationToken,
+        *,
+        prepared: PreparedPlan | None = None,
+    ) -> str | None:
+        graph = prepared.definition.graph if prepared else self._workflow_graph
+        version_id = prepared.id if prepared else self._workflow_version_id
+        store = prepared.store if prepared else self._workflow_run_store
+        assert graph is not None and version_id is not None and store is not None
+        explicit_rag = any(node.type == WorkflowNodeType.RAG for node in graph.nodes)
+        explicit_tool = any(node.type == WorkflowNodeType.TOOL for node in graph.nodes)
+        knowledge_reached = False
+
+        def checkpoint_loaded(run: WorkflowRun) -> None:
+            nonlocal knowledge_reached
+            knowledge_reached = any(
+                node.type == WorkflowNodeType.RAG
+                and node.id in run.completed_node_ids
+                and bool(run.outputs.get(node.id))
+                for node in graph.nodes
+            )
 
         async def llm(prompt: str) -> str:
+            nonlocal knowledge_reached
+            if explicit_rag and self._rag_config.required and not knowledge_reached:
+                raise KnowledgeUnavailableError("Required plan knowledge has not been retrieved")
             result = await self._run_llm_stream(
                 turn,
                 prompt,
@@ -488,9 +604,12 @@ class AgentRuntime:
                 raise WorkflowExecutionError(
                     "llm_failed", "Workflow language model did not respond"
                 )
+            if self._rag_config.required and not explicit_rag:
+                knowledge_reached = True
             return result
 
         async def rag(query: str, limit: int) -> str:
+            nonlocal knowledge_reached
             if self._retriever is None:
                 raise WorkflowExecutionError("rag_not_configured", "No knowledge base is attached")
             try:
@@ -508,6 +627,7 @@ class AgentRuntime:
                 raise WorkflowExecutionError(
                     "rag_no_results", "Knowledge retrieval returned no results"
                 )
+            knowledge_reached = True
             return format_retrieval_context(results)
 
         async def tool(name: str, arguments: dict[str, JsonValue]) -> JsonValue:
@@ -540,25 +660,26 @@ class AgentRuntime:
             )
 
         engine = WorkflowEngine(
-            graph=self._workflow_graph,
-            workflow_version_id=self._workflow_version_id,
+            graph=graph,
+            workflow_version_id=version_id,
             session_id=self._context.session_id,
             organization_id=self._context.organization_id,
             project_id=self._context.project_id,
-            store=self._workflow_run_store,
+            store=store,
             llm=llm,
             rag=rag,
             tool=tool,
             operation_context=self._context,
             operation_recorder=self._operation_recorder,
             step_guard=step_guard if self._execution_control else None,
+            checkpoint_loaded=checkpoint_loaded,
         )
         try:
             with observe(
                 self._context, "workflow.run", recorder=self._operation_recorder, turn_id=turn.id
             ):
                 _run, answer = await engine.execute(user_text)
-        except ExecutionControlError:
+        except (ExecutionControlError, KnowledgeUnavailableError):
             raise
         except WorkflowExecutionError as exc:
             if not turn.state.is_terminal:
@@ -589,6 +710,8 @@ class AgentRuntime:
                 )
             )
             return None
+        if self._rag_config.required and not knowledge_reached:
+            raise KnowledgeUnavailableError("Required knowledge did not reach this workflow")
         answer = normalize_response(answer)
         self.admit_event(
             llm_response_event(self._context, turn_id=turn.id, text=answer, finish_reason="stop")

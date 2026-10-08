@@ -65,7 +65,9 @@ def graph() -> WorkflowGraph:
     )
 
 
-def engine(store: Store, session_id: UUID, *, rag, tool, llm) -> WorkflowEngine:
+def engine(
+    store: Store, session_id: UUID, *, rag, tool, llm, checkpoint_loaded=None
+) -> WorkflowEngine:
     return WorkflowEngine(
         graph=graph(),
         workflow_version_id=UUID(int=1),
@@ -76,7 +78,53 @@ def engine(store: Store, session_id: UUID, *, rag, tool, llm) -> WorkflowEngine:
         llm=llm,
         rag=rag,
         tool=tool,
+        checkpoint_loaded=checkpoint_loaded,
     )
+
+
+@pytest.mark.asyncio
+async def test_resume_supplies_committed_retrieval_checkpoint_before_model():
+    store = Store()
+    session_id = uuid4()
+    seen = []
+
+    async def rag(_query, _limit):
+        return "Verified retrieved fact"
+
+    async def tool(_name, _arguments):
+        return 351
+
+    async def llm(_prompt):
+        return "answer"
+
+    run, _ = await engine(store, session_id, rag=rag, tool=tool, llm=llm).execute("task")
+    store.save(
+        run.model_copy(
+            update={
+                "status": WorkflowRunStatus.PAUSED,
+                "current_node_id": "llm",
+                "completed_node_ids": ("start", "rag", "tool", "check"),
+            }
+        )
+    )
+
+    async def resumed_llm(prompt):
+        assert seen[0].outputs["rag"] == "Verified retrieved fact"
+        assert "Verified retrieved fact" in prompt
+        return "answer"
+
+    async def no_replay(*_args):
+        raise AssertionError("Completed action was replayed")
+
+    resumed, _ = await engine(
+        store,
+        session_id,
+        rag=no_replay,
+        tool=no_replay,
+        llm=resumed_llm,
+        checkpoint_loaded=seen.append,
+    ).execute("task")
+    assert resumed.status == WorkflowRunStatus.COMPLETED
 
 
 @pytest.mark.asyncio

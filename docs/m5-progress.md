@@ -167,12 +167,54 @@ an assertion that all intelligence policies are already enforced.
   confirmed zero active leases and applied additive migrations. Development DB
   is **0026_execution_links**; readiness passed. Physical M5 voice remains untested.
 
-M5.5 bounded
-durable plans; M5.6 grounded citations, filters and structured datasets; M5.7
+## Bounded durable plans (0027)
+
+- Explicit `/plan` tasks use the pinned model to propose a validated public
+  action graph, then execute through the existing WorkflowEngine. Ordinary
+  messages retain the direct path. Schemas, bound tools, permissions, acyclic
+  dependencies and retrieval-to-model dependencies are checked before dispatch.
+- PostgreSQL stores plan revisions, committed step results and in-flight step
+  intent. Cancellation blocks subsequent dispatch. Recovery is allowed only
+  between steps, with no uncertain action and within the original deadline.
+  Manual bounded replans preserve completed actions and the root counters.
+- Project-scoped inspection, paginated revision history, cancellation, recovery
+  and revision APIs enforce existing RBAC. Intelligence UI configures planning
+  and inspects results, failures and uncertainty; viewers cannot mutate plans.
+- Focused final runtime/tools/plans/controls/workflows/contracts/migration suite:
+  **502 passed**. Strict mypy **144 source files passed**. Scoped Ruff passed.
+  After adding recovery checkpoint hydration, workflow/plan regression tests:
+  **14 passed**; strict mypy remained clean.
+  Dashboard lint has zero errors and the existing Voice effect warning;
+  TypeScript passed. Production Webpack build passed.
+- Real browser/Groq `openai/gpt-oss-20b`, published v6
+  `bcb2dbe9-dcde-4506-bc85-c495f8d26675`, session
+  `df4e1d83-a993-4bb3-92f3-95b598bb63eb`: dependent calculator actions produced
+  **351 then 702**. A separate RAG → model extraction → calculator plan
+  `678fcfd1-b33f-4a04-a3dd-b68877c7736f` retrieved `ORCHID-FJORD-M4-739`,
+  extracted **739**, and returned **1478**. Both answers survived refresh;
+  the UI inspector showed the retrieved passage and all completed steps.
+- Initial generated proposal failed validation. A subsequent proposal retrieved
+  correctly but its model prompt read the original task rather than retrieval;
+  calculator rejected the resulting prose. Fixed template instructions and
+  deterministic validation of retrieval consumption; failed executions remain
+  visible. No hidden reasoning or raw rejected proposals are retained.
+- Integration tests prove real calculator execution, SQL RAG with a controlled
+  model, conditional branching, one bounded replan, exhaustion, completed-action
+  preservation, injected crash between steps, recovery, cancellation, project
+  isolation and viewer restrictions. These tests do not prove physical voice.
+- Backed up outside Git (SHA256
+  `7929A093AFCAF739EE5D17788BB2D719AF9F11E10ABD19AF547EC0C8A0A6BE42`),
+  checked zero active leases, applied additive migration **0027_durable_plans**;
+  readiness passed. Natural voice planning and physical voice remain pending.
+- Replanning is an explicit user-provided action graph, not an autonomous
+  repair loop. Typed numeric template coercion and recursive orchestration are
+  unsupported. Source/citation manifests for planned retrieval are M5.6 work.
+
+M5.6 grounded citations, filters and structured datasets; M5.7
 validated model strategies, voice interruption and feedback; M5.8 scenario
 evaluations and complete dashboard integration; M5.9 migration/security/load/
 provider/browser/physical voice acceptance remain pending.
 
-Planning/model/grounding contracts currently define configuration only.
+Model/grounding contracts currently define configuration only.
 Their respective checkpoints must wire and validate the behavior before
 claiming acceptance. Extraction physical voice latency/load gates remain pending.

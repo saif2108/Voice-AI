@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { projectPagedRequest, projectRequest } from "../../../lib/api";
 import { useProjectWriteAccess } from "../../../lib/m3";
+import PlanInspector from "../../../components/plan-inspector";
 
 type Version = {
   id: string; version_n: number; status: string; instructions: string; personality: string;
@@ -37,6 +38,7 @@ export default function IntelligencePage() {
   const [context, setContext] = useState<ContextPolicy>(DEFAULT_CONTEXT);
   const [memory, setMemory] = useState<MemoryPolicy>(DEFAULT_MEMORY);
   const [executionJson, setExecutionJson] = useState(JSON.stringify(DEFAULT_EXECUTION, null, 2));
+  const [planningMode, setPlanningMode] = useState<"direct" | "explicit">("direct");
   const [execution, setExecution] = useState<Execution | null>(null);
   const [executionLoading, setExecutionLoading] = useState(false);
   const [sessions, setSessions] = useState<Session[]>([]);
@@ -56,6 +58,7 @@ export default function IntelligencePage() {
     setContext({ ...DEFAULT_CONTEXT, ...(version.intelligence?.context as Partial<ContextPolicy> | undefined) });
     setMemory({ ...DEFAULT_MEMORY, ...(version.intelligence?.memory as Partial<MemoryPolicy> | undefined) });
     setExecutionJson(JSON.stringify(version.intelligence?.execution ?? DEFAULT_EXECUTION, null, 2));
+    setPlanningMode((version.intelligence?.planning as { mode?: "direct" | "explicit" } | undefined)?.mode ?? "direct");
   }, []);
   const load = useCallback(async () => {
     setLoading(true); setError("");
@@ -81,7 +84,8 @@ export default function IntelligencePage() {
       const parsedExecution: unknown = JSON.parse(executionJson);
       if (!parsedExecution || typeof parsedExecution !== "object" || Array.isArray(parsedExecution)) throw new Error("Execution policy must be a JSON object.");
       const intelligence = { ...(selected.intelligence ?? {}), schema_version: 1, context,
-        memory: { ...(selected.intelligence?.memory as Record<string, unknown> | undefined), ...memory }, execution: parsedExecution };
+        memory: { ...(selected.intelligence?.memory as Record<string, unknown> | undefined), ...memory }, execution: parsedExecution,
+        planning: { ...(selected.intelligence?.planning as Record<string, unknown> | undefined), mode: planningMode } };
       const body = selected.status === "draft" ? { intelligence } : {
         instructions: selected.instructions, personality: selected.personality, locale: selected.locale,
         require_knowledge: selected.require_knowledge, llm: selected.llm, stt: selected.stt, tts: selected.tts,
@@ -143,6 +147,7 @@ export default function IntelligencePage() {
       </fieldset>
       <fieldset className="space-y-3 rounded-md border p-4" disabled={!canWrite || saving}>
         <legend className="px-1 text-sm font-semibold">Execution limits and tool permissions</legend>
+        <label className="block text-sm">Planning mode<select className={inputClass} value={planningMode} onChange={e => setPlanningMode(e.target.value as "direct" | "explicit")}><option value="direct">Direct</option><option value="explicit">Explicit /plan tasks</option></select></label>
         <label className="block text-sm">Execution policy (JSON)<textarea className={`${inputClass} min-h-64 font-mono`} value={executionJson} onChange={e => setExecutionJson(e.target.value)} spellCheck={false} /></label>
         <p className="text-xs text-neutral-600">Limits apply across model calls, tools, and resumed workflow steps. Token counts are estimates. External tools need an explicit named permission; write methods require write risk. Approval-required actions are refused because an approval service is unavailable. Cost limits are unavailable without validated pricing; leave estimated_cost_microunits null.</p>
       </fieldset>
@@ -162,5 +167,6 @@ export default function IntelligencePage() {
       {executionLoading && <p role="status">Loading execution evidence...</p>}
       {execution && <div className="space-y-2 rounded-md border p-3"><h3 className="break-all text-sm font-semibold">Execution {execution.id}</h3><p className="text-xs">Deadline: {execution.deadline_at}</p><pre className="overflow-x-auto text-xs">{JSON.stringify(execution.consumed, null, 2)}</pre><ul className="space-y-2 text-xs">{execution.invocations.map(item => <li key={item.invocation_id}>{item.tool_name} / {item.invocation_id}: {item.status} (effect: {item.side_effect}){item.error_category && ` / ${item.error_category}`}</li>)}</ul><p className="text-xs text-neutral-500">Uncertain invocations are not automatically replayed. Inputs and result content are omitted from this inspection.</p>{execution.next_offset !== null && <button type="button" disabled={executionLoading} className="rounded-md border px-3 py-2 text-xs" onClick={() => void inspectExecution(execution.id, execution.next_offset!)}>Load more invocations</button>}</div>}
     </div>
+    <PlanInspector sessionId={sessionId} canWrite={canWrite} />
   </section>;
 }

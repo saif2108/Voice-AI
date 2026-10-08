@@ -28,6 +28,7 @@ from xymphony_api.persistence.scoped import (
     ScopedSessionRepository,
     ScopedSummaryRepository,
 )
+from xymphony_api.plan_store import PostgresPlanRepository
 from xymphony_api.repositories import (
     AgentVersionKnowledgeBaseRepository,
     AgentVersionRepository,
@@ -444,6 +445,10 @@ def build_voice_worker(
         llm_provider=resolved_llm,
         llm_config=llm_config,
         execution_control=execution_control,
+        planning_policy=agent_version.intelligence.planning if agent_version.intelligence else None,
+        plan_repository=PostgresPlanRepository(execution_control)
+        if isinstance(execution_control, PostgresExecutionControl)
+        else None,
         execution_policy=agent_version.intelligence.execution
         if agent_version.intelligence
         else None,
