@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session as SqlSession
 
@@ -32,8 +32,10 @@ from xymphony_api.text_turn import run_text_turn
 from xymphony_contracts.enums import Channel
 from xymphony_contracts.workflow import WorkflowGraph, WorkflowNodeType
 
-SAFE_EVALUATION_TOOLS = frozenset({"calculate", "get_current_time", "text_stats"})
-GRADERS = frozenset({"exact", "normalized", "facts", "json_fields", "tool_call", "policy"})
+SAFE_EVALUATION_TOOLS = frozenset({"calculate", "get_current_time", "text_stats", "query_dataset"})
+GRADERS = frozenset(
+    {"exact", "normalized", "facts", "json_fields", "tool_call", "policy", "scenario"}
+)
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,8 @@ class DeterministicGrader:
         self.kind = kind
 
     def grade(self, actual: str, expected: dict[str, Any], tools: list[dict[str, Any]]) -> Grade:
+        if self.kind == "scenario":
+            raise ValueError("Scenario grading requires persisted per-step execution evidence")
         if self.kind == "exact":
             matched = actual == expected.get("text")
             return Grade(float(matched), matched, {"match": matched})
@@ -105,6 +109,18 @@ class DeterministicGrader:
 def validate_expectation(grader: str, expected: dict[str, Any]) -> None:
     if grader not in GRADERS:
         raise ValueError("Unsupported grader")
+    if grader == "scenario":
+        from xymphony_api.evaluation_scenarios import MessageStep, Scenario
+
+        try:
+            scenario = Scenario.model_validate(expected)
+        except ValidationError as exc:
+            raise ValueError("Scenario must match the bounded steps/constraints schema") from exc
+        if len(scenario.model_dump_json().encode()) > 32768:
+            raise ValueError("Scenario definition exceeds 32768 bytes")
+        for step in scenario.steps:
+            if isinstance(step, MessageStep) and step.expected_error is None:
+                validate_expectation(step.grader, step.expected)
     if grader in {"exact", "normalized"} and not isinstance(expected.get("text"), str):
         raise ValueError("Expected text is required")
     if grader == "facts":
@@ -454,6 +470,10 @@ class EvaluationService:
             raise ConflictError("empty_dataset", "Add an evaluation case before running")
         if len(cases) > 20:
             raise ConflictError("dataset_too_large", "Run at most 20 cases at once")
+        if any(case.grader == "scenario" for case in cases):
+            raise ConflictError(
+                "scenario_requires_job", "Queue scenarios for durable step recovery"
+            )
         version, deployment_id = self._pinned_version(project_id, body)
         self._assert_safe_tools(version, body.workflow_version_id)
         run = EvaluationRunRow(

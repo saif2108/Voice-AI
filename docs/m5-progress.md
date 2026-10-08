@@ -352,3 +352,69 @@ next safe process reload. Corrected the existing non-UTF8 dash in this progress 
 Continue M5.8 multi-turn scenarios, deterministic constraints, resumable scenario
 steps and inspection; then M5.9 full regression/live/physical voice gates. Reuse
 these browser fixtures. Overall M5 remains partial until final acceptance.
+
+
+## M5.8 evaluation and inspection checkpoint (2026-10-08)
+
+Added a scenario grader to the existing evaluation API, job ledger and result
+store. Definitions use existing case.expected JSON; results retain expected
+constraints, per-step outcomes, session/trace/turn/execution/request IDs and safe
+context/grounding/budget/tool/plan metadata. No new migration or parallel queue.
+At most eight steps: message, remember, correct and forget. Memory targets are
+limited to seeds created in that isolated evaluation session, with durable
+revisions and atomic mutation/checkpoint commits. Job ownership is checked before
+mutations and provider dispatch. A takeover reuses each message request key;
+committed responses are loaded and uncertain actions cannot be replayed.
+
+Deterministic checks cover actual provider/model selection, bounded assembly,
+selected/excluded source IDs/kinds, retrieved document/chunk IDs, valid citation
+IDs, tool receipt states, aggregate budget ceilings, plan state and uncertainty.
+Answer graders remain exact/normalized/facts/JSON/tool/policy. Citation identity
+checks establish provenance, not factual entailment of every generated claim.
+query_dataset is admitted as an existing bounded read-only evaluation tool.
+External side-effect tools remain prohibited. Scenario input_text is a display
+label; production runtime messages come from the validated steps.
+
+The dashboard creates and queues scenarios against exact published versions;
+results show each step, expandable checks/evidence and persisted session/trace
+links. Existing memory, context, planning, receipt, strategy and feedback
+inspectors remain in use. Viewer mutations are forbidden and foreign resources
+retain safe 404 behavior.
+
+Live browser run d534f821-f810-474f-a536-3e374cf78b7f, session
+f1e31315-3389-425c-a533-568eec63e4c2, trace
+7adf34d49fd24e83a276d91d503cc6ab, on published version
+98fcd11c-3b58-4c5b-be93-5420fe0acb96 completed with one passed scenario,
+zero failed and zero errors. All six steps passed: amber recall, explicit teal
+correction, teal recall, forgetting and exclusion of memory. Actual Groq model
+openai/gpt-oss-20b appears in all three bounded completed request manifests.
+Browser reload preserved results; step-evidence expansion worked. SQL confirmed
+memory bfe8129a-d881-4c8c-9592-305997cf1f25 forgotten at revision 3 with null
+content. Forgetting does not erase earlier conversation messages; the final
+reply still said Teal from history, while no memory source was assembled.
+
+Automatic evidence: 704 focused M5/runtime/contracts/worker/tools/evaluation/
+migration/backup tests passed. Complete repository suite: 962 passed, 7 skipped,
+zero failed (191.65 seconds); skips are opt-in external-provider checks.
+Seven new production-entry scenario tests cover memory provenance and RBAC,
+model/tool budgets with expected failure, committed-turn takeover, foreign/policy
+schema rejection, durable two-step planning, indexed document/chunk citations,
+and configured fallback. Existing M5 suites supply adversarial isolation,
+untrusted evidence, stale extraction/tombstones, cancellation, uncertainty,
+result limits, timeouts, required knowledge, datasets, model capability rejection
+and execution fencing. Those controlled providers establish deterministic safety;
+they do not prove physical voice or live provider error recovery.
+
+Strict Linux mypy passed 160 source files; scoped Ruff and diff checks passed.
+Dashboard TypeScript passed; ESLint zero errors with one existing voice effect
+warning. Production Webpack build passed in a temporary copy outside OneDrive
+using the same installed dependencies and source. The in-repository attempt
+failed with Windows EPERM unlink under .next while development was running.
+No .env or runtime configuration changed. Dev/test migration head remains 0030.
+The scenario runner is a text production entry point. Voice semantics have
+runtime/worker regression coverage; physical M5 voice acceptance is still pending.
+
+Continue M5.9 integrated/live and opt-in provider voice checks. API/background
+already load the scenario implementation, but the final extra initial ownership
+check needs the next safe reload. Voice supervisor was started after verifying
+zero active leases; no physical M5 microphone turn has yet been demonstrated.
