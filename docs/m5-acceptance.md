@@ -169,3 +169,218 @@ Approved external actions requiring an approval service and cost ceilings withou
 validated pricing remain intentionally rejected. Strict structured-output model
 capability remains unsupported by the streaming adapters; it is not silently
 advertised. No new architecture or permissive security bypass was introduced.
+
+## 2026-10-09 final hardening — historical Docker-blocked attempt
+
+Starting HEAD: `801c420c6dab186725ae924b516ef838388931a8`. The results above
+are historical checkpoint evidence, not results of this continuation.
+
+### Diagnosis and implementation
+
+- Failure A: the original validator checked citation syntax and source identity,
+  but did not compare the generated assertion with source content. A valid
+  citation could therefore accompany Unicode-mutated identifier characters.
+- Failure B: required citation validation rejected the generated answer. The
+  rejected raw answer was not retained in the recorded evidence; its exact
+  missing/malformed citation shape cannot be established from that record.
+  Deterministic runtime tests reproduce both absent and malformed citations.
+- For the existing `citations_required` policy, models now propose bounded JSON
+  excerpts with source IDs. The repository verifies exact substrings and complete
+  value tokens against SQL-verified, pinned passages. Canonical citations and
+  content-free source/answer span metadata are rendered deterministically.
+  Legacy excerpt-plus-citation responses must satisfy the same exact check.
+  No identifier normalization or evaluator relaxation was added.
+- A rejected output can trigger one regeneration through the original runtime,
+  model controller, turn identity, budgets and deadline. It cannot rerun retrieval,
+  plans or tools. Unexpected repair tool calls are explicitly rejected. Internal
+  JSON tokens are withheld from response events until validation succeeds.
+- Missing required passages fail before the provider request. Direct and repair
+  validation resolve sources selected for the actual model request. Grounding
+  repository scope now also checks the session's agent ID.
+- This is **extractive grounding**, not a general semantic truth or relevance
+  proof. Required answers must be verbatim source excerpts; unsupported paraphrases
+  and derived calculations fail closed. Tool/plan configurations without required
+  citations retain their existing answer behavior. Streaming JSON proposals do not
+  enable the separately unsupported strict structured-output provider capability.
+
+### AUTOMATICALLY VERIFIED in this continuation
+
+- Full unit suite: **816 passed, 0 failed** (18.03 seconds); one existing
+  Starlette/AnyIO deprecation warning. Twenty-one new production-runtime unit cases
+  cover exact identifiers, numbers, versions, timestamps, names/backslashes;
+  mutation and token-prefix rejection; citation repair/rejection; correct chunk
+  selection; empty retrieval; bounded regeneration; request/turn identity and
+  content-free traces; budget/deadline rejection; cancellation; and no tool replay.
+- Strict Windows mypy over contracts/runtime/API: **141 source files, no issues**.
+  This does not substitute for the required strict Linux 165-file check.
+- Scoped Ruff, diff whitespace check and credential-pattern scan: passed.
+- Full collection: **1008 tests collected**. Twelve new API/SQL cases are collected
+  but **NOT RUN**: exact answer persistence and span resolution, recorded failure
+  repair shapes, unsupported/numeric/wrong-source rejection, aggregate model budget,
+  and organization/project/agent/version scope mutation.
+- The existing primary-model integration test now injects conflicting environment
+  model names; its execution remains pending with the other integration tests.
+- No schema/migration, frontend, dependency, lockfile or environment-file changes.
+  Dashboard TypeScript/build/ESLint were not rerun because frontend is unaffected.
+
+### LIVE/BROWSER VERIFIED in this continuation
+
+**NOT VERIFIED.** Docker Desktop fails before its engine starts: its Ingest server
+cannot rename the stale `sailor-ingest.sock` endpoint. Normal stop/start did not
+restore it. Automatic approval review blocked removal of that exact transient
+socket, and manual engine recovery was requested. No workaround deletion, factory
+reset, database recreation, or native PostgreSQL modification was performed.
+
+Database-backed focused/M5/full regression, strict Linux mypy and live Groq RAG,
+text/tools/dataset/planning/feedback/manifest/evaluation checks remain pending.
+The historical 968-pass/7-skip baseline has not been rerun against these changes.
+Changes remain uncommitted and unpushed until required validation completes.
+Grounding acceptance remains **PARTIAL**, not PASS based on unit tests alone.
+
+### MANUAL/PHYSICAL VOICE and PRODUCTION-ONLY GATES
+
+**PHYSICAL VOICE ACCEPTANCE = NOT VERIFIED IN THIS RUN**, explicitly outside
+scope. Production deployment gates above remain open. Overall M5 is PARTIAL.
+
+## 2026-10-09 Docker retry — final software validation
+
+This section supersedes the blocked status above; the original failures and
+earlier test attempts are retained. No M5 implementation restart occurred.
+
+### Environment and fixture diagnosis
+
+- Docker Desktop 29.8.0 was available after the user's recovery. Existing Compose
+  container `xymphony-postgres` was healthy on host 5433. Native PostgreSQL 5432
+  was untouched. No socket removal, pruning, persistent storage recreation or
+  database reset occurred.
+- Development and isolated test DBs were already at `0030_response_feedback`,
+  the sole migration head; development pgvector is 0.8.6. Prior M5 project,
+  documents/generations and failed evaluations were present and preserved.
+  Existing migration/backup tests create and remove only their checked disposable
+  test databases; normal integration fixture cleanup is confined to `xymphony_test`.
+- Initial Windows run: 12 setup errors because Application Control blocked SciPy's
+  `_ni_label` DLL, preventing real embedding initialization. No fake embedding or
+  application fallback was introduced. Linux embedding initialization produced
+  the expected 384 dimensions using the pinned real model.
+- Linux first run: 12 failures due to a new fixture's incorrect attachment status
+  assumption. Next run: 7 passed/5 failed, exposing two additional assertion
+  mistakes. Fixed only the test: attachment **201**, message text from
+  `parts[0].payload.text`, aggregate budget rejection **409** with
+  `execution_control_rejected`. Existing API contracts/validators were unchanged.
+- Linux validation used the existing `xymphony-python-build:m4` image with source
+  mounted read-only, disposable validation tools installed inside compute
+  containers, and the existing Docker DB. Live HTTP API/background processes ran
+  in the Linux validation container; no dashboard/browser or physical voice run
+  is claimed. Windows embedding startup still requires local policy/environment
+  repair; Linux results do not certify that Windows dependency environment.
+
+### AUTOMATICALLY VERIFIED
+
+- Exact pending module: `tests/integration/test_m5_grounding_hardening.py`:
+  **12 passed, 0 failed, 0 skipped**, 39.03 seconds. Node IDs:
+
+```text
+test_exact_answers_repair_and_survive_reload[exact]
+test_exact_answers_repair_and_survive_reload[hyphen]
+test_exact_answers_repair_and_survive_reload[missing]
+test_exact_answers_repair_and_survive_reload[invalid]
+test_invalid_claim_never_persists_after_one_repair[unsupported]
+test_invalid_claim_never_persists_after_one_repair[numeric]
+test_invalid_claim_never_persists_after_one_repair[wrong_source]
+test_regeneration_shares_execution_model_budget
+test_grounding_restore_rejects_context_scope_mutation[project_id]
+test_grounding_restore_rejects_context_scope_mutation[organization_id]
+test_grounding_restore_rejects_context_scope_mutation[agent_id]
+test_grounding_restore_rejects_context_scope_mutation[agent_version_id]
+```
+
+Each node's full ID is the module path above, `::`, then the listed node name.
+These API/SQL cases cover excerpts, canonical citations, source spans/hashes,
+persisted answers, bounded repair, turn/model identity, aggregate model-call budget
+and scope mutation. Deadline/cancellation/no-tool-replay are covered by the existing
+21 new runtime cases and broader execution/planning tests, not claimed as extra
+behaviors of these 12 nodes.
+
+- Focused M5 integration modules plus runtime/tools and discovered RAG/retrieval
+  suites: **587 passed, 0 failed**, 133.97 seconds. Includes environment-vs-published
+  model pinning, summary/fallback policy, execution controls, memory/extraction,
+  context redaction/budgets, plans, datasets, feedback and isolation.
+  Two initial command selections referenced nonexistent test paths and exited
+  before execution; corrected to the actual discovered paths without test changes.
+- Initial complete Linux run: **1000 passed, 7 skipped, 1 failed**, 253.00 seconds.
+  The sole failure was missing Docker CLI for the existing backup/restore test.
+  Provisioned a separate compute validation container with CLI/daemon socket
+  access, without changing Compose or DB storage; backup/restore then passed
+  **1 test**, 44.69 seconds. No skip or mock replaced that test.
+- Final complete Linux suite: **1001 passed, 7 skipped, 0 failed, 0 collection
+  errors**, 248.62 seconds, 17 existing warnings. All seven skips remain opt-in
+  external-provider tests; none were added or changed. The increase from 968
+  passing baseline tests is exactly **21 runtime + 12 API/SQL new cases**.
+- Strict Linux mypy: **165 source files passed**. Prior Windows 141-file result
+  remains historical; no Linux result was inferred from Windows.
+- Scoped Ruff: PASS. Whole-repository Ruff: **six pre-existing I001 findings** in
+  unchanged migration files 0005/0006/0007/0008 and unit tests
+  `test_runtime_media_bridge_voice_output.py` / `test_handlers.py`. Their diff is
+  empty; no unrelated lint cleanup was performed. No frontend/package/lockfile,
+  environment file or migration changes; dashboard checks are not applicable.
+- Final diff/changed-file whitespace and credential-pattern checks: PASS across
+  all nine intended files. The validated grounding checkpoint is suitable for a
+  normal commit/push despite the separately preserved live planning failure and
+  pre-existing broader lint findings; neither is represented as resolved.
+
+### LIVE/API VERIFIED — real Groq, unchanged scenarios
+
+Published primary: Groq `openai/gpt-oss-20b`; no model override or new version.
+Physical audio and browser UI were not exercised. Existing project/account and
+published fixture versions were reused; HTTP requests used an in-memory signed
+token for the existing owner, not a new account or authentication bypass.
+
+- Grounding run `7788d1d9-6bd5-4730-91ce-32240c4adcc3`: **1 passed/0 failed/0 errors**,
+  session `f0702cb7-76ef-4cde-ade2-ad78d25b060d`, request
+  `9b772dc6-ab45-4504-90ea-18c4524827ad`.
+- Same unchanged scenario, run `cef004aa-a349-4ea9-ad9d-93e60ba5975f`:
+  **1 passed/0 failed/0 errors**, session `6f84b54e-de80-4888-8267-e1bd2d30343c`,
+  request `cbee119b-ce85-4d0d-98f2-57935315abb9`.
+- Both answered exactly:
+  `The internal project identifier is ORCHID-FJORD-M59-739. [source:12ccfefe-efda-47bf-a575-05feeb3e4f5b]`
+  Each consumed one model call, with completed receipt, bounded context and no
+  fallback/uncertainty. Inspection resolved the quote to document
+  `27a7de74-f4d9-4614-a4bb-330a66c1b236`, verified the persisted answer SHA-256 and
+  exact source/answer spans, and confirmed pinned provider/model manifests.
+  Required repair was tested deterministically, not forced through paid calls.
+- Reloaded messages, saved/reloaded helpful/correctness feedback and verified
+  foreign-project session/source requests return 404. Agent/version isolation is
+  covered by the successful SQL regressions; no broader live RBAC claim is made.
+- Tools/plans run `e76f4c48-d7ea-4cfd-8046-b3db711b4236`: **1 passed/1 failed/0 errors**.
+  Calculator/dataset scenario passed: actual calculate **351**, then query_dataset
+  **128**, both with completed tool receipts, pinned model and bounded budgets.
+  Session `30e43629-79ca-4678-8e42-dd7f34396191` survived reload and feedback.
+- Planning case failed with `execution_control_rejected`, session
+  `89f1c3b5-174c-4ba8-8cb8-111e29a25c4a`, turn
+  `0df1726b-1e5b-477b-bca4-c8abd9cf39aa`. One completed model request,
+  `8436e708-2b57-4d9f-9347-e96980075832`, consumed 701 output bytes; no plan,
+  tool invocation or assistant answer was persisted. Receipt remained uncertain;
+  no automatic replay occurred. The exact rejected proposal/validation message
+  was not retained, so its precise invalid field/graph rule is **not established**.
+  Deterministic planning tests pass; live proposal reliability remains PARTIAL.
+- An attempt to queue a third simultaneous evaluation was correctly rejected with
+  `evaluation_capacity_exceeded` (409). It was queued only after the two existing
+  jobs completed, not by changing capacity settings.
+
+**Grounding: PASS for the tested strict extractive contract**, supported by runtime,
+SQL and two real-provider runs. This is exact source provenance, not universal
+semantic relevance or future provider availability. Original failed runs remain
+failed and unchanged. No approximate identifiers or weaker graders were accepted.
+
+**Overall M5: PARTIAL.** Remaining gates: physical English/Hindi microphone,
+speaker, interruption/listening recovery; broader live planning proposal reliability;
+Windows dependency policy repair; deployment-only credentials/quotas/TLS/CORS,
+capacity/load, monitoring, backup/restore and operational fault drills in the target
+environment. Local backup/restore success does not certify production operations.
+
+**PHYSICAL VOICE ACCEPTANCE = NOT VERIFIED IN THIS RUN.**
+
+After verifying zero active development jobs/turns, the validation API/background
+processes were gracefully terminated and both compute containers stopped, not
+deleted. Existing Compose PostgreSQL remains healthy; no host dashboard/API or
+voice worker was started by this retry. Durable live evaluation evidence remains.

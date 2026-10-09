@@ -9,6 +9,8 @@ from xymphony_providers.fake_llm import FakeLLMProvider
 def test_pinned_primary_reaches_runtime_and_request_evidence(
     client, project_id, db_session, monkeypatch
 ):
+    for variable in ("GROQ_MODEL", "OPENAI_MODEL", "LLM_MODEL"):
+        monkeypatch.setenv(variable, "environment-must-not-override-published-model")
     agent = client.post(f"/v1/projects/{project_id}/agents", json={"name": "Models"}).json()
     base = f"/v1/projects/{project_id}/agents/{agent['id']}/versions"
     primary = {"provider_key": "groq", "model": "openai/gpt-oss-20b", "params": {"max_tokens": 256}}

@@ -20,7 +20,7 @@ from xymphony_api.persistence.scoped import Guard
 from xymphony_contracts.grounding import GroundingManifest, GroundingSource
 from xymphony_runtime.context import RuntimeContext
 from xymphony_runtime.errors import KnowledgeUnavailableError
-from xymphony_runtime.grounding import validate_citations
+from xymphony_runtime.grounding import validate_citations, validate_grounded_response
 from xymphony_runtime.rag_config import RetrievalResult
 
 
@@ -68,6 +68,7 @@ class PostgresGroundingRepository:
                     SessionRow.id == context.session_id,
                     SessionRow.project_id == context.project_id,
                     SessionRow.organization_id == context.organization_id,
+                    SessionRow.agent_id == context.agent_id,
                     SessionRow.agent_version_id == context.agent_version_id,
                 )
             )
@@ -114,7 +115,14 @@ class PostgresGroundingRepository:
                 for s in sources
             ]
 
-    def complete(self, context: RuntimeContext, turn_id: UUID, answer: str, required: bool) -> None:
+    def complete(
+        self,
+        context: RuntimeContext,
+        turn_id: UUID,
+        answer: str,
+        required: bool,
+        request_id: UUID | None = None,
+    ) -> str:
         with self.factory.begin() as sql:
             self._scope(sql, context)
             rows = list(
@@ -127,6 +135,7 @@ class PostgresGroundingRepository:
                         ContextSnapshotRow.session_id == context.session_id,
                         ContextSnapshotRow.project_id == context.project_id,
                         ContextSnapshotRow.turn_id == turn_id,
+                        *([ContextSnapshotRow.id == request_id] if request_id else []),
                     )
                     .limit(101)
                 )
@@ -137,9 +146,18 @@ class PostgresGroundingRepository:
                     available[source.chunk_id] = source
             if len(rows) > 100 or len(available) > 100:
                 raise KnowledgeUnavailableError("Grounding source limit exceeded")
-            for source in available.values():
-                self._verify(sql, context, source)
-            result = validate_citations(answer, tuple(available.values()), required)
+            contents = {
+                source.chunk_id: self._verify(sql, context, source).content[
+                    source.start : source.end
+                ]
+                for source in available.values()
+            }
+            if required:
+                answer, result = validate_grounded_response(
+                    answer, tuple(available.values()), contents
+                )
+            else:
+                result = validate_citations(answer, tuple(available.values()), False)
             for row in rows:
                 existing = GroundingManifest.model_validate(row.manifest)
                 row.manifest = existing.model_copy(
@@ -150,5 +168,11 @@ class PostgresGroundingRepository:
                             if c.source_id in {s.chunk_id for s in existing.sources}
                         ),
                         "answer_sha256": result.answer_sha256,
+                        "quote_support": tuple(
+                            q
+                            for q in result.quote_support
+                            if q.source_id in {s.chunk_id for s in existing.sources}
+                        ),
                     }
                 ).model_dump(mode="json")
+            return answer

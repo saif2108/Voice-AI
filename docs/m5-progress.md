@@ -476,3 +476,85 @@ production deployment/load/monitoring/backup/provider-quota gates. Mixed-history
 final planning response is now live verified, while broader provider proposal
 reliability still requires measurement. External approval/cost/strict structured
 output capabilities remain explicitly unavailable, never silently simulated.
+
+### 2026-10-09 — historical final-hardening attempt (Docker blocked)
+
+Continued from 801c420 without restarting M5. Required grounding now validates
+model-proposed exact source excerpts and complete value tokens against verified
+pinned SQL passages, deterministically renders canonical citations, and records
+content-free quote spans. This closes the citation-only validation gap that let
+Unicode-mutated identifiers pass. The historical missing-citation rejection
+remains preserved; raw rejected output was not recorded, so its exact format is
+unknown. Missing/malformed citations are reproduced deterministically.
+
+One repair call uses the same model/turn/budget/deadline. It cannot rerun tools,
+retrieval or planning, and unexpected repair tool calls fail closed. Required
+empty knowledge fails before model dispatch. Required JSON tokens are not exposed
+as answer events. Agent identity was added to the grounding session scope check;
+its database regression is pending. Required grounding is now explicitly extractive:
+unsupported paraphrases/derived values are rejected, not approximately matched.
+
+Verified: 816 unit tests passed, zero failed; 21 new runtime cases. Strict Windows
+mypy contracts/runtime/API: 141 files passed. Scoped Ruff, diff and credential
+pattern checks passed. Collection: 1008 tests; 12 new API/SQL cases collected,
+not executed. Conflicting environment model overrides were added to the existing
+pinning integration test, which also awaits execution. No frontend/schema/env or
+dependency changes; no new migrations, commits or pushes.
+
+Docker Desktop's stale sailor-ingest.sock prevents engine startup. Stop/start
+failed; automatic approval review blocked exact socket removal, and user manual
+recovery is pending. Do not bypass that rejection or reset Docker/database data.
+Next: restore engine, reuse Compose PostgreSQL, execute focused SQL grounding and
+model regressions, broader M5/runtime/RAG tests, full suite and strict Linux mypy;
+then run a few safe live Groq checks on existing fixtures, update evidence, inspect
+diff/secrets, commit and push validated changes. Do not repeat paid voice tests.
+Grounding/overall M5 remain PARTIAL. Physical voice is NOT VERIFIED and outside
+this run; deployment-only production gates remain open.
+
+### 2026-10-09 — Docker validation retry
+
+Nine intended changes preserved from 801c420; no implementation restart or unrelated
+edits. Docker 29.8.0 healthy; existing xymphony-postgres 5433 reused. Dev/test head
+0030_response_feedback, single migration head, dev vector 0.8.6. Prior M5 records
+and original failed evaluations remain. No environment file/schema/storage reset.
+
+Windows's SciPy _ni_label DLL was blocked by Application Control, causing 12
+indexing setup errors. Linux real pinned embeddings initialized to 384 dimensions;
+validation used the existing Python image with read-only source. Initial Linux
+failures were new-test contract assumptions, corrected to attachment 201,
+persisted message parts, and budget rejection 409/execution_control_rejected.
+Exact 12 pending API/SQL nodes: 12 passed, zero failures/skips (39.03s).
+M5 integrations/runtime/tools/RAG/retrieval: 587 passed (133.97s).
+Linux strict mypy: 165 files passed. Scoped Ruff passed; broader Ruff has six
+pre-existing I001 findings in unchanged files, documented in m5-acceptance.md.
+
+First full Linux suite: 1000 passed, 7 skipped, one environment failure because
+backup/restore requires Docker CLI. Provisioned CLI/socket access in a separate
+compute container, without changing DB containers/storage; backup/restore passed
+one test (44.69s). Final full suite: **1001 passed, 7 skipped, zero failed/collection
+errors**, 248.62s, 17 existing warnings. Seven existing opt-in skips unchanged;
+33 additional passing cases are 21 runtime plus 12 API/SQL regressions.
+
+Live HTTP API/worker used real Groq openai/gpt-oss-20b and existing M5 fixtures:
+grounding runs 7788d1d9-6bd5-4730-91ce-32240c4adcc3 and
+cef004aa-a349-4ea9-ad9d-93e60ba5975f each passed the unchanged scenario with exact
+ASCII ORCHID-FJORD-M59-739 and resolvable quote/citation, one model call each.
+Persisted answer hashes/spans/model manifests, reload, feedback and foreign-project
+404 behavior verified. No paid repair/failure injection or physical audio run.
+
+Tools/plans run e76f4c48-d7ea-4cfd-8046-b3db711b4236: one case passed, one failed.
+Calculator 351 and actual dataset sum 128 passed. Live plan was rejected with
+execution_control_rejected before any plan/tool/assistant commit; uncertain receipt
+retained. Exact rejected proposal reason not recorded; do not infer its schema field.
+No quota-consuming retry or automatic replay. Broader live planning reliability
+remains open. Evaluation capacity correctly rejected a third simultaneous run;
+it was queued only after earlier jobs completed, without policy changes.
+
+Grounding PASS for tested strict extractive contract; not a universal semantic
+truth/provider-availability guarantee. Overall M5 PARTIAL: physical voice remains
+NOT VERIFIED, live planning reliability/Windows dependency policy/production gates
+remain. See acceptance doc for exact nodes, IDs, failures and final validation.
+Validation services drained after zero active development jobs/turns; both compute
+containers stopped without deletion. Existing Compose PostgreSQL remains healthy.
+The nine scoped files form the validated grounding checkpoint; final Git hash and
+push/synchronization are reported separately after the normal commit/push.
