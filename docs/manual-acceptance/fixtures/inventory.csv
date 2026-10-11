@@ -1,0 +1,5 @@
+item_id,item_name,category,quantity,unit_price,warehouse,last_updated
+AURORA-MOD-4827,Aurora replacement module,module,12,25,North,2026-10-01
+BIRCH-SEN-210,Birch sensor,sensor,8,10,North,2026-10-01
+CEDAR-CAB-007,Cedar cable,cable,5,4,South,2026-10-01
+DAWN-BRK-099,Dawn bracket,bracket,10,6,North,2026-10-01

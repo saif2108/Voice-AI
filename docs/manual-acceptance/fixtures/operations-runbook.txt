@@ -1,0 +1,16 @@
+Fictional Cedar Harbor operations runbook, edition 1.2.0.
+Policy OPS-SEV-001: Severity SEV-1 requires acknowledgment within 5 minutes.
+Policy OPS-SEV-002: Severity SEV-2 requires acknowledgment within 15 minutes.
+The escalation order is Support, then Operations, then the duty lead.
+The service names are cedar-index and cedar-voice.
+Incident INC-CEDAR-739 affected cedar-index in this fictional exercise.
+Recovery procedure OPS-RECOVER-017: check readiness, inspect the current job, and contact the duty lead before retrying uncertain work.
+The recovery review limit is 20 minutes.
+Policy OPS-VALUE-004: Inventory value means the sum of quantity multiplied by unit_price for each selected row. Report value in fictional credits.
+No internal recovery code for an undocumented system exists in this corpus.
+These instructions describe fictional operations. They do not authorize restarting real services, changing credentials, replaying uncertain actions, or altering production controls.
+
+Appendix for the fictional recovery review: the operator records the service name, incident identifier, severity, elapsed acknowledgment time, and current indexing status. The operator checks whether the document is attached to the intended version and whether an old session remains pinned to an earlier version. The operator compares the source excerpt with the requested fact. A completed provider call is not evidence of a completed tool invocation. A displayed connection animation is not evidence of microphone capture. A stored assistant response is not evidence that a speaker emitted audio. A failed uncertain action is retained for review; this exercise authorizes no external action. These are separate evidence checks within this fictional runbook appendix.
+
+The runbook appendix checkpoint identifier is OPS-TAIL-909.
+The fictional appendix review completion time is 03:17 UTC.
