@@ -1507,6 +1507,21 @@ class AgentRuntime:
                     "answer format do not change this proposal's JSON output protocol."
                 ),
             )
+        elif not expose_tools:
+            # Published instructions may normally require a tool. This request
+            # is a synthesis/repair step with no callable tools; make that
+            # runtime-owned capability boundary explicit and budget its text.
+            assembly_config = replace(
+                assembly_config,
+                system_instructions=(
+                    assembly_config.system_instructions
+                    + "\nInternal operation: answer without callable tools. No tools are "
+                    "callable in this model request. Use the supplied current task, evidence "
+                    "and action results. Do not request, simulate or invent tool calls. "
+                    "Tool actions are managed separately by the runtime. Do not present "
+                    "tool-call JSON as an answer."
+                ),
+            )
         strict_grounding = bool(
             self._grounding_policy
             and self._grounding_policy.citations_required

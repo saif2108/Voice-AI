@@ -423,6 +423,16 @@ async def run_text_turn(
     if not response or (
         turn is not None and turn.state.is_terminal and turn.state.value != "completed"
     ):
+        if turn is not None and turn.error_code == "rate_limit":
+            sql.rollback()
+            raise AppError(
+                code="provider_rate_limited",
+                message=(
+                    "The LLM provider rate limit was reached. Wait for account quota "
+                    "and cooldown to recover before sending a new turn."
+                ),
+                status_code=429,
+            )
         if turn is not None and turn.error_code == "context_budget_exceeded":
             sql.rollback()
             raise AppError(

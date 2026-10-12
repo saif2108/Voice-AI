@@ -6,7 +6,37 @@ from fastapi.testclient import TestClient
 from tests.integration.conftest import BINDING
 from tests.integration.job_helpers import drain_jobs
 from xymphony_contracts.llm import LLMRole, LLMToolCall
+from xymphony_contracts.provider import ProviderError, ProviderErrorCode
 from xymphony_providers.fake_llm import FakeLLMProvider, FakeLLMResponse
+
+
+def test_provider_rate_limit_is_actionable_without_committing_answer(
+    client: TestClient, project_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class RateLimited(FakeLLMProvider):
+        async def stream(self, request, *, cancel=None):
+            raise ProviderError(
+                code=ProviderErrorCode.RATE_LIMIT,
+                message="TEST-SENSITIVE-PROVIDER-DETAIL",
+                provider_key="fake",
+                retryable=True,
+            )
+            yield  # retain the async iterator interface
+
+    monkeypatch.setattr(
+        "xymphony_api.text_turn.create_llm_provider", lambda *_args, **_kwargs: RateLimited()
+    )
+    agent_id, version_id = _agent_version(client, project_id)
+    _publish(client, project_id, agent_id, version_id)
+    session_id = _create_session(client, project_id, agent_id, version_id)
+    response = client.post(
+        f"/v1/projects/{project_id}/sessions/{session_id}/messages", json={"content": "Hello"}
+    )
+    assert response.status_code == 429
+    assert response.json()["code"] == "provider_rate_limited"
+    assert "TEST-SENSITIVE" not in response.text
+    history = client.get(f"/v1/projects/{project_id}/sessions/{session_id}/messages").json()
+    assert not any(item["role"] == "assistant" for item in history["items"])
 
 
 def _agent_version(client: TestClient, project_id: str) -> tuple[str, str]:

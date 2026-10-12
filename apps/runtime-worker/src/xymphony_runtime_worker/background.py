@@ -16,6 +16,7 @@ from xymphony_api.jobs import JobLedger
 from xymphony_api.logging import configure_logging
 from xymphony_api.worker_coordination import WorkerCoordinator
 from xymphony_contracts.provider import ProviderError
+from xymphony_rag.embeddings import EmbeddingInitializationError
 
 logger = logging.getLogger(__name__)
 
@@ -62,16 +63,28 @@ async def execute_job(ledger: JobLedger, job: JobRow) -> None:
             work.cancel()
         await asyncio.gather(work, return_exceptions=True)
         category = (
-            str(exc.code) if isinstance(exc, (AppError, ProviderError)) else "job_execution_failed"
+            str(exc.code)
+            if isinstance(exc, (AppError, ProviderError, EmbeddingInitializationError))
+            else "job_execution_failed"
         )
-        logger.warning("background_job_failed", extra={"job_id": str(job.id), "code": category})
+        # Do not log exception messages: providers/SQL can embed credentials or
+        # document text. Typed embedding failures expose bounded diagnostic data.
+        details: dict[str, str | int | None] = {
+            "job_id": str(job.id),
+            "code": category,
+            "stage": job.kind,
+            "exception_type": type(exc).__name__,
+        }
+        if isinstance(exc, EmbeddingInitializationError):
+            details.update(cause_type=exc.cause_type, cause_code=exc.cause_code)
+        logger.warning("background_job_failed", extra=details)
         try:
             await asyncio.to_thread(
                 ledger.fail,
                 job,
                 category=category,
                 retryable=exc.retryable
-                if isinstance(exc, ProviderError)
+                if isinstance(exc, (ProviderError, EmbeddingInitializationError))
                 else not isinstance(exc, (AppError, ValueError)),
             )
         except Exception:

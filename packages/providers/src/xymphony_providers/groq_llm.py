@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -28,6 +29,7 @@ from xymphony_contracts.usage import Usage
 
 _GROQ_PROVIDER_KEY = "groq"
 _GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+logger = logging.getLogger(__name__)
 
 
 def groq_model_available(*, model: str, api_key: str) -> bool:
@@ -192,7 +194,32 @@ class GroqLLMProvider:
                     # Tool-call-only delta chunk (no text, no finish) — continue accumulating
                     continue
         except Exception as exc:
-            raise _normalize_groq_error(exc) from exc
+            normalized = _normalize_groq_error(exc)
+            vendor_code = getattr(exc, "code", None)
+            safe_code = (
+                vendor_code
+                if isinstance(vendor_code, str)
+                and vendor_code in {
+                    "tool_use_failed",
+                    "rate_limit_exceeded",
+                    "model_not_found",
+                    "invalid_api_key",
+                    "invalid_request_error",
+                    "context_length_exceeded",
+                    "server_error",
+                }
+                else getattr(exc, "status_code", None)
+            )
+            logger.warning(
+                "groq_stream_failed",
+                extra={
+                    "provider_key": _GROQ_PROVIDER_KEY,
+                    "code": normalized.code.value,
+                    "exception_type": type(exc).__name__,
+                    "cause_code": safe_code,
+                },
+            )
+            raise normalized from exc
         finally:
             if stream is not None and hasattr(stream, "close"):
                 await stream.close()

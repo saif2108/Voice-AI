@@ -1,5 +1,6 @@
 """One plain-text answer for conversation storage, display, and speech."""
 
+import json
 import re
 
 from markdown_it import MarkdownIt
@@ -34,6 +35,16 @@ def normalize_response(text: str) -> str:
     Normalize only complete answers: partial Markdown remains internal to the
     LLM stream and never becomes the input to speech synthesis.
     """
+    # A complete JSON object/array is data, not Markdown. In particular, two
+    # multiplication signs in separate JSON strings can otherwise be parsed as
+    # emphasis delimiters and silently removed from persisted/speech answers.
+    try:
+        structured = json.loads(text)
+    except (ValueError, RecursionError):
+        pass
+    else:
+        if isinstance(structured, (dict, list)):
+            return text.strip()
     blocks: list[str] = []
     for token in _MARKDOWN.parse(text):
         if token.type == "inline":

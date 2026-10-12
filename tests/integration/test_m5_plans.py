@@ -397,4 +397,9 @@ def test_generated_plan_llm_step_retains_original_task_and_current_result(
     action = llm.requests[1].messages[-1].content
     assert task in action and "The final result is 702." in action
     assert "Current task:" in action and "Current action input:" in action
+    assert "No tools are callable in this model request" in llm.requests[1].system
+    assert "Do not request, simulate or invent tool calls" in llm.requests[1].system
+    assert not llm.requests[1].tools
+    assert "Internal operation: propose an action plan" in llm.requests[0].system
+    assert "answer without callable tools" not in llm.requests[0].system
     assert "702" in response.text

@@ -26,6 +26,10 @@ from xymphony_runtime.response_text import normalize_response
         ("``", ""),
         ("C# and x_y", "C# and x_y"),
         ("```python\nif x:\n    return 3.14\n```", "if x:\n    return 3.14"),
+        ('{"first":"27*13","second":"351*2","final_result":702}',
+         '{"first":"27*13","second":"351*2","final_result":702}'),
+        ('[{"literal":"**keep**", "id":"AURORA-MOD-4827"}]',
+         '[{"literal":"**keep**", "id":"AURORA-MOD-4827"}]'),
     ],
 )
 def test_normalize_response(raw: str, expected: str) -> None:

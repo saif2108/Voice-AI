@@ -9,6 +9,25 @@ logger = logging.getLogger(__name__)
 DEFAULT_MODEL = "BAAI/bge-small-en-v1.5"
 
 
+class EmbeddingInitializationError(RuntimeError):
+    """Safe failure classification; never retain model URLs or input content."""
+
+    code = "embedding_initialization_failed"
+
+    def __init__(self, model_name: str, cause: Exception) -> None:
+        super().__init__(
+            f"Embedding model {model_name} could not initialize. "
+            "Repair the local sentence-transformers environment and model cache."
+        )
+        self.cause_type = type(cause).__name__
+        self.cause_code = getattr(cause, "winerror", None)
+        # A missing/blocked native dependency will not heal by retrying the job.
+        # Other initialization failures can still be transient (e.g. networking).
+        self.retryable = not (
+            isinstance(cause, ImportError) or self.cause_code in {4551, 577, 126, 193}
+        )
+
+
 class LocalEmbeddingProvider:
     def __init__(self, model_name: str = DEFAULT_MODEL, *, revision: str | None = None) -> None:
         try:
@@ -16,10 +35,7 @@ class LocalEmbeddingProvider:
 
             self._model = SentenceTransformer(model_name, revision=revision)
         except Exception as exc:
-            raise RuntimeError(
-                f"Embedding model {model_name} could not initialize. "
-                "Repair the local sentence-transformers environment and model cache."
-            ) from exc
+            raise EmbeddingInitializationError(model_name, exc) from exc
 
     @property
     def is_fallback(self) -> bool:

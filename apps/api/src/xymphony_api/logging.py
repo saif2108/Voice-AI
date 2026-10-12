@@ -37,6 +37,11 @@ class JsonFormatter(logging.Formatter):
             "provider",
             "stage",
             "error_category",
+            "exception_type",
+            "cause_type",
+            "cause_code",
+            "error_code",
+            "provider_key",
         ):
             if hasattr(record, key):
                 payload[key] = getattr(record, key)

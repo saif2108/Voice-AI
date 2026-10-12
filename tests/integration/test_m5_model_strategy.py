@@ -254,7 +254,9 @@ def test_rejected_fallback_is_not_retried(client, project_id, monkeypatch):
         "xymphony_api.text_turn.create_llm_provider",
         lambda _key, **kw: primary if kw["model"] == "openai/gpt-oss-20b" else fallback,
     )
-    assert client.post(f"{path}/messages", json={"content": "Hello"}).status_code == 502
+    response = client.post(f"{path}/messages", json={"content": "Hello"})
+    assert response.status_code == 429
+    assert response.json()["code"] == "provider_rate_limited"
     assert len(primary.requests) == len(fallback.requests) == 1
 
 
