@@ -27,6 +27,7 @@ class PostgresTurnBoundary:
         request_key: str | None = None,
         content: str | None = None,
         guard: Guard | None = None,
+        cleanup_guard: Guard | None = None,
     ) -> None:
         self.factory = factory
         self.session_id = session_id
@@ -34,6 +35,7 @@ class PostgresTurnBoundary:
         self.request_key = request_key
         self.content = content
         self.guard = guard
+        self.cleanup_guard = cleanup_guard or guard
         self.receipt_id: UUID | None = None
 
     def completed_response(self) -> str | None:
@@ -58,9 +60,10 @@ class PostgresTurnBoundary:
             if row.status == "completed":
                 return row.response
             status = row.status
-            if row.status in {"accepted", "running"} and row.lease_expires_at <= sql.execute(
-                select(func.clock_timestamp())
-            ).scalar_one():
+            if (
+                row.status in {"accepted", "running"}
+                and row.lease_expires_at <= sql.execute(select(func.clock_timestamp())).scalar_one()
+            ):
                 row.status = status = "uncertain"
                 row.error_category = "execution_lease_expired"
                 expired = True
@@ -147,10 +150,15 @@ class PostgresTurnBoundary:
 
     def finish_failure(self, turn_id: UUID, *, cancelled: bool) -> None:
         with self.factory.begin() as sql:
-            if self.guard:
-                self.guard(sql)
+            if self.cleanup_guard:
+                self.cleanup_guard(sql)
             row = sql.get(TurnReceiptRow, turn_id, with_for_update=True)
-            if row is not None and row.status in {"accepted", "running"}:
+            if (
+                row is not None
+                and row.session_id == self.session_id
+                and row.project_id == self.project_id
+                and row.status in {"accepted", "running"}
+            ):
                 # Provider dispatch may have occurred. No automatic external-effect replay.
                 row.status = (
                     "uncertain"

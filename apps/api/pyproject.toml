@@ -23,6 +23,12 @@ dependencies = [
     "opentelemetry-api>=1.29",
     "python-multipart>=0.0.20",
     "pypdf>=5.0",
+    "cryptography>=46",
+    "reportlab>=4.4,<5",
+    "pillow>=12,<14",
+    "uharfbuzz>=0.50,<1",
+    "python-bidi>=0.6,<1",
+    "arabic-reshaper>=3,<4",
 ]
 
 [tool.uv.sources]

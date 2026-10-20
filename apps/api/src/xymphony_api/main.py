@@ -19,6 +19,11 @@ from xymphony_api.ingress import BodyLimitMiddleware
 from xymphony_api.logging import configure_logging
 from xymphony_api.routes.agents import router as agents_router
 from xymphony_api.routes.auth import router as auth_router
+from xymphony_api.routes.claim_calls import router as claim_calls_router
+from xymphony_api.routes.claim_notifications import events_router as claim_events_router
+from xymphony_api.routes.claim_notifications import router as claim_notifications_router
+from xymphony_api.routes.claims import router as claims_router
+from xymphony_api.routes.customer_claims import router as customer_claims_router
 from xymphony_api.routes.datasets import router as datasets_router
 from xymphony_api.routes.deployments import router as deployments_router
 from xymphony_api.routes.dev_livekit import router as dev_livekit_router
@@ -34,10 +39,12 @@ from xymphony_api.routes.jobs import router as jobs_router
 from xymphony_api.routes.knowledge_bases import router as knowledge_bases_router
 from xymphony_api.routes.memberships import router as memberships_router
 from xymphony_api.routes.memory import router as memory_router
+from xymphony_api.routes.messaging_webhooks import router as messaging_webhooks_router
 from xymphony_api.routes.metrics import router as metrics_router
 from xymphony_api.routes.overview import router as overview_router
 from xymphony_api.routes.plans import router as plans_router
 from xymphony_api.routes.sessions import router as sessions_router
+from xymphony_api.routes.telephony_webhooks import router as telephony_webhooks_router
 from xymphony_api.routes.tools import router as tools_router
 from xymphony_api.routes.workflows import router as workflows_router
 
@@ -116,6 +123,23 @@ def create_app() -> FastAPI:
     app.include_router(jobs_router)
     app.include_router(metrics_router)
     app.include_router(auth_router)
+    app.include_router(claims_router)
+    app.include_router(customer_claims_router)
+    from xymphony_api.routes.claim_review import public, staff
+
+    app.include_router(staff)
+    app.include_router(public)
+    app.include_router(claim_notifications_router)
+    app.include_router(claim_events_router)
+    app.include_router(messaging_webhooks_router)
+    app.include_router(claim_calls_router)
+    from xymphony_api.routes.call_history import router as call_history_router
+
+    app.include_router(call_history_router)
+    from xymphony_api.routes.handoffs import router as handoffs_router
+
+    app.include_router(handoffs_router)
+    app.include_router(telephony_webhooks_router)
     app.include_router(agents_router)
     app.include_router(sessions_router)
     app.include_router(dev_livekit_router)

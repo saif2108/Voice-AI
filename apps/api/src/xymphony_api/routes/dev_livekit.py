@@ -41,6 +41,12 @@ async def mint_livekit_token(
 ) -> LiveKitTokenResponse:
     """Development-only: mint a LiveKit participant token. Never returns API secrets."""
     _require_development(settings)
+    if room.startswith("claim-call-"):
+        raise AppError(
+            code="telephone_room_private",
+            message="Telephone rooms are private",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
     credentials = _livekit_credentials(settings)
     participant = mint_participant_token(
         credentials,

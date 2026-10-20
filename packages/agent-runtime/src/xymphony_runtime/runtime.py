@@ -36,7 +36,7 @@ from xymphony_contracts.provider import ProviderError, ProviderErrorCode
 from xymphony_contracts.session import Message
 from xymphony_contracts.stt import STTAudioFrame, STTProvider, STTRequest
 from xymphony_contracts.tools import ToolErrorCode, ToolResult
-from xymphony_contracts.tts import TTSProvider, TTSRequest
+from xymphony_contracts.tts import TTSOutputAudioFrame, TTSProvider, TTSRequest
 from xymphony_contracts.workflow import WorkflowGraph, WorkflowNodeType, WorkflowRun
 from xymphony_runtime.cancellation import EventCancellationToken
 from xymphony_runtime.context import RuntimeContext
@@ -151,6 +151,7 @@ class AgentRuntime:
         workflow_run_store: WorkflowRunStore | None = None,
         operation_recorder: OperationRecorder | None = None,
         execution_guard: Callable[[], Awaitable[None]] | None = None,
+        domain_context: Callable[[UUID], Awaitable[LLMMessage]] | None = None,
         turn_boundary: TurnBoundary | None = None,
         context_manifest_recorder: ContextManifestRecorder | None = None,
         execution_control: ExecutionControl | None = None,
@@ -163,6 +164,7 @@ class AgentRuntime:
         self._context_manifest_recorder = context_manifest_recorder
         self._context = context
         self._execution_guard = execution_guard
+        self._domain_context = domain_context
         self._turn_boundary = turn_boundary
         self._execution_control = execution_control
         self._planning_policy = planning_policy
@@ -321,6 +323,35 @@ class AgentRuntime:
     def set_tts_output_waiter(self, waiter: Callable[[], Awaitable[None]]) -> None:
         """Apply media backpressure before requesting the next synthesized chunk."""
         self._tts_output_waiter = waiter
+
+    async def announcement_audio(self, text: str) -> AsyncIterator[TTSOutputAudioFrame]:
+        """Synthesize a server-authored announcement, never a fabricated user turn."""
+        await self.assert_execution_owner()
+        if not self.running or self._tts_provider is None or self._tts_config is None:
+            raise RuntimeError("Announcement requires an active speech runtime")
+        resolver = getattr(self._tts_provider, "resolve_output_audio", None)
+        if not callable(resolver):
+            raise RuntimeError("Announcement audio resolver unavailable")
+        token = EventCancellationToken()
+        try:
+            async for chunk in self._tts_provider.stream(
+                TTSRequest(
+                    provider_key=self._tts_config.provider_key,
+                    voice_ref=self._tts_config.voice_ref,
+                    text=text,
+                    params=self._tts_config.params,
+                ),
+                cancel=token,
+            ):
+                await self.assert_execution_owner()
+                if self._current_turn_id is not None or not self.running:
+                    return  # Customer speech interrupts the non-conversational greeting.
+                audio = resolver(chunk.audio_ref)
+                if audio is None:
+                    raise RuntimeError("Announcement audio unavailable")
+                yield TTSOutputAudioFrame.model_validate(audio)
+        finally:
+            token.cancel()
 
     async def aclose(self) -> None:
         for provider in (
@@ -1493,6 +1524,8 @@ class AgentRuntime:
                 return None
 
         extra_messages: list[LLMMessage] = []
+        if self._domain_context is not None:
+            extra_messages.append(await self._domain_context(turn.id))
         assembly_config = self._llm_config
         if plan_proposal:
             # The internal output protocol is runtime-owned. User task wording
@@ -1859,6 +1892,7 @@ class AgentRuntime:
                     call,
                     context=ToolExecutionContext(
                         tool_call_id=call.id,
+                        turn_id=str(turn_id),
                         session_id=str(self._context.session_id),
                         organization_id=str(self._context.organization_id),
                         project_id=str(self._context.project_id),

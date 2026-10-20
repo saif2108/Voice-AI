@@ -172,6 +172,8 @@ Rules: [CLAUDE.md](CLAUDE.md). Done means: [docs/definition-of-done.md](docs/def
 | [docs/integration-guide.md](docs/integration-guide.md) | Two-engineer integration |
 | [docs/work-allocation.md](docs/work-allocation.md) | Saif / partner / git |
 | [docs/prototype-1.md](docs/prototype-1.md) | P1 cut line |
+| [docs/insurance-claims-m8-m9.md](docs/insurance-claims-m8-m9.md) | Claim call artifacts, consent, retention and supervisor monitoring |
+| [docs/insurance-claims-m10.md](docs/insurance-claims-m10.md) | Human escalation, exclusive takeover, runtime yield and safe operator joins |
 | [docs/definition-of-done.md](docs/definition-of-done.md) | DoD |
 | [docs/decisions/](docs/decisions/) | ADRs |
 | [docs/status/phase-0-review.md](docs/status/phase-0-review.md) | Phase 0 audit |

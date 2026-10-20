@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy.orm import Session as SqlSession
 
+from xymphony_api.claims.runtime_adapter import RuntimeClaimAdapter
 from xymphony_api.config import get_settings
 from xymphony_api.context_manifest import PostgresContextManifestRecorder
 from xymphony_api.db import get_session_factory
@@ -141,7 +142,9 @@ def _runtime_llm_config(
     )
 
 
-def _tool_registry(sql: SqlSession, version: AgentVersionRow) -> ToolRegistry | None:
+def _tool_registry(
+    sql: SqlSession, version: AgentVersionRow, claim_adapter: RuntimeClaimAdapter | None = None
+) -> ToolRegistry | None:
     bindings_by_name = {
         binding.tool_name: binding for binding in version_to_contract(version).tools
     }
@@ -167,6 +170,9 @@ def _tool_registry(sql: SqlSession, version: AgentVersionRow) -> ToolRegistry | 
     from xymphony_api.dataset_tool import register_dataset_tool
 
     register_dataset_tool(catalog)
+    from xymphony_api.claims.runtime_adapter import register_claim_tool
+
+    register_claim_tool(catalog, claim_adapter)
     return build_agent_tool_registry(catalog, bindings, strict=True)
 
 
@@ -268,7 +274,12 @@ async def run_text_turn(
         llm_provider = admitted(
             create_llm_provider(llm_config.provider_key, model=llm_config.model)
         )
-        tools = _tool_registry(sql, version_row)
+        from xymphony_api.claims.runtime_adapter import bound_adapter
+
+        claim_adapter = bound_adapter(
+            sql, get_session_factory(get_settings()), project_id, session_id, guard
+        )
+        tools = _tool_registry(sql, version_row, claim_adapter)
     except (ProviderError, ToolError, LookupError, ValueError) as exc:
         logger.warning(
             "text_turn_configuration_failed",
@@ -377,6 +388,7 @@ async def run_text_turn(
         operation_recorder=PostgresOperationRecorder(get_session_factory(get_settings())),
         turn_boundary=boundary,
         execution_guard=execution_guard,
+        domain_context=claim_adapter.context if claim_adapter else None,
         execution_control=control,
         execution_policy=policy.execution if policy else None,
         planning_policy=policy.planning if policy else None,

@@ -22,6 +22,7 @@ const navigation = [
   { label: "Overview", href: "/", icon: LayoutDashboard },
   { label: "Agents", href: "/agents", icon: Sparkles },
   { label: "Sessions", href: "/sessions", icon: MessageSquare },
+  { label: "Claims", href: "/claim-management", icon: MessageSquare },
   { label: "Workflows", href: "/workflows", icon: GitBranch },
   { label: "Deployments", href: "/deployments", icon: Server },
   { label: "Execution", href: "/execution", icon: Activity },

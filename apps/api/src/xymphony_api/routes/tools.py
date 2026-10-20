@@ -30,6 +30,9 @@ def tool_capabilities(project_id: UUID) -> dict[str, ToolCapability]:
     from xymphony_api.dataset_tool import register_dataset_tool
 
     register_dataset_tool(catalog)
+    from xymphony_api.claims.runtime_adapter import register_claim_tool
+
+    register_claim_tool(catalog)
     return {tool.name: tool.capability for tool in catalog.list_tools()}
 
 

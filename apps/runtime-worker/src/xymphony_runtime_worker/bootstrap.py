@@ -41,7 +41,7 @@ from xymphony_api.turn_receipts import PostgresTurnBoundary
 from xymphony_api.workflow_store import PostgresWorkflowRunStore
 from xymphony_contracts import AgentToolBinding, AgentVersion
 from xymphony_contracts.enums import AgentVersionStatus
-from xymphony_contracts.llm import LLMProvider
+from xymphony_contracts.llm import LLMMessage, LLMProvider
 from xymphony_contracts.media_transport import MediaTransport
 from xymphony_contracts.persistence import (
     ConversationRepository,
@@ -408,6 +408,7 @@ def build_voice_worker(
     workflow_graph: WorkflowGraph | None = None,
     workflow_run_store: WorkflowRunStore | None = None,
     execution_guard: Callable[[], Awaitable[None]] | None = None,
+    domain_context: Callable[[UUID], Awaitable[LLMMessage]] | None = None,
     turn_boundary: TurnBoundary | None = None,
     context_manifest_recorder: ContextManifestRecorder | None = None,
     memory_store: MemoryStore | None = None,
@@ -507,6 +508,7 @@ def build_voice_worker(
         workflow_run_store=workflow_run_store,
         operation_recorder=PostgresOperationRecorder(get_session_factory(get_settings())),
         execution_guard=execution_guard,
+        domain_context=domain_context,
         turn_boundary=turn_boundary,
         context_manifest_recorder=context_manifest_recorder,
         memory_store=memory_store,
@@ -557,15 +559,28 @@ def build_voice_worker_from_db(
     execution_guard: Callable[[], Awaitable[None]] | None = None,
 ) -> VoiceWorkerComponents:
     session, agent_version = load_session_bundle(sql, session_id)
+    ownership_guard = guard
+
+    def autonomous_guard(write_sql: SqlSession) -> None:
+        from xymphony_api.telephony.handoff import assert_ai_control
+        from xymphony_api.telephony.repository import lock_scope
+
+        lock_scope(write_sql, session.project_id)
+        if ownership_guard:
+            ownership_guard(write_sql)
+        assert_ai_control(write_sql, session.id)
+
+    guard = autonomous_guard
     boundary = PostgresTurnBoundary(
         get_session_factory(get_settings()),
         session_id=session.id,
         project_id=session.project_id,
         guard=guard,
+        cleanup_guard=ownership_guard,
     )
     session_repo = cast(
         SessionRepository,
-        ScopedSessionRepository(get_session_factory(get_settings()), guard),
+        ScopedSessionRepository(get_session_factory(get_settings()), ownership_guard),
     )
     conversation_repo = cast(
         ConversationRepository,
@@ -576,11 +591,19 @@ def build_voice_worker_from_db(
         ScopedSummaryRepository(get_session_factory(get_settings()), guard),
     )
     catalog = tool_registry
+    from xymphony_api.claims.runtime_adapter import bound_adapter, register_claim_tool
+
+    claim_adapter = bound_adapter(
+        sql, get_session_factory(get_settings()), session.project_id, session.id, guard
+    )
     if catalog is None and any(b.enabled for b in agent_version.tools):
         catalog = create_default_tool_registry()
         from xymphony_api.dataset_tool import register_dataset_tool
 
         register_dataset_tool(catalog)
+    if catalog is not None:
+        catalog.unregister("propose_claim_fields")
+        register_claim_tool(catalog, claim_adapter)
 
     retriever: Retriever | None = None
     if AgentVersionKnowledgeBaseRepository(sql).list_for_version(agent_version_id=agent_version.id):
@@ -635,6 +658,7 @@ def build_voice_worker_from_db(
         stt_provider=stt_provider,
         tts_provider=tts_provider,
         tool_registry=catalog,
+        domain_context=claim_adapter.context if claim_adapter else None,
         retriever=retriever,
         workflow_graph=workflow_graph,
         workflow_run_store=workflow_store,

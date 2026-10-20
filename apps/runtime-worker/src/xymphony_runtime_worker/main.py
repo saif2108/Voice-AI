@@ -20,7 +20,7 @@ from xymphony_api.models import SessionRow, WorkerAssignmentRow, WorkflowRunRow
 from xymphony_api.repositories import AgentVersionKnowledgeBaseRepository
 from xymphony_api.text_turn import _embedding_provider
 from xymphony_api.worker_coordination import WorkerCoordinator
-from xymphony_contracts.enums import SessionStatus
+from xymphony_contracts.enums import EventType, SessionStatus
 from xymphony_contracts.media_transport import (
     MediaTransportConfig,
     TransportConnectionState,
@@ -141,7 +141,12 @@ async def run_worker(
         async def execution_guard() -> None:
             def verify() -> None:
                 with factory.begin() as check_sql:
+                    from xymphony_api.telephony.handoff import assert_ai_control
+                    from xymphony_api.telephony.repository import lock_scope
+
+                    lock_scope(check_sql, project_id)
                     guard(check_sql)
+                    assert_ai_control(check_sql, session_id)
 
             await asyncio.to_thread(verify)
 
@@ -157,9 +162,40 @@ async def run_worker(
         components.runtime.context.assignment_generation = generation
         resolved_room = room or components.session.livekit_room or "xymphony-dev"
         config = build_transport_config(room=resolved_room, identity=identity)
+        from xymphony_api.telephony.readiness import acknowledge_ready, call_binding
+
+        binding = (
+            call_binding(sql, session_id)
+            if components.session.channel.value == "telephony"
+            else None
+        )
+        expected_identity = binding.participant if binding else None
+        if components.session.channel.value == "telephony":
+            if binding is None:
+                raise ValueError("Telephone runtime has no call binding")
+            transport.require_sip_participant(binding.participant, str(binding.id))
+
+            async def media_ready() -> None:
+                def ready() -> None:
+                    assert worker_id is not None and generation is not None
+                    with factory.begin() as ready_sql:
+                        acknowledge_ready(
+                            ready_sql, session_id, worker_id, generation, resolved_room
+                        )
+
+                await asyncio.to_thread(ready)
+
+            transport.on_media_ready(media_ready)
+        sql.commit()
         worker = LiveKitVoiceChannelAdapter(components.bridge)
         idle_task: asyncio.Task[None] | None = None
         assignment_task: asyncio.Task[None] | None = None
+        greeting_task: asyncio.Task[None] | None = None
+        fatal_call_error = asyncio.Event()
+        if expected_identity is not None:
+            components.runtime.on_event(
+                lambda event: fatal_call_error.set() if event.type == EventType.ERROR else None
+            )
         participants: set[str] = set()
 
         def arm_idle_timer() -> None:
@@ -183,6 +219,8 @@ async def run_worker(
 
         def on_participant(event: TransportParticipantEvent) -> None:
             nonlocal idle_task
+            if expected_identity is not None and event.identity != expected_identity:
+                return
             kind = event.kind
             participant_identity = event.identity
             if kind == TransportParticipantEventKind.CONNECTED:
@@ -198,9 +236,28 @@ async def run_worker(
         transport.on_participant_event(on_participant)
 
         async def watch_assignment() -> None:
+            nonlocal greeting_task
             while True:
                 await asyncio.sleep(5)
                 assert worker_id is not None
+                from xymphony_api.telephony.handoff_jobs import yield_requested
+
+                with factory() as handoff_sql:
+                    handing_off = yield_requested(handoff_sql, session_id)
+                if handing_off:
+                    await worker.shutdown()
+                    return
+                if fatal_call_error.is_set():
+                    from xymphony_api.telephony.readiness import runtime_failed
+
+                    def fail_call() -> None:
+                        assert worker_id is not None and generation is not None
+                        with factory.begin() as failure_sql:
+                            runtime_failed(failure_sql, session_id, worker_id, generation)
+
+                    await asyncio.to_thread(fail_call)
+                    await worker.shutdown()
+                    return
                 if not await asyncio.to_thread(
                     coordinator.heartbeat, worker_id, session_id, generation
                 ):
@@ -221,6 +278,28 @@ async def run_worker(
                     ):
                         await worker.shutdown()
                         return
+                if expected_identity and greeting_task is None and not components.runtime.turns:
+                    participant = transport.room.remote_participants.get(expected_identity)
+                    if participant and transport.accepts_participant(participant):
+                        from xymphony_api.telephony.readiness import claim_greeting
+
+                        def reserve_greeting() -> bool:
+                            assert worker_id is not None and generation is not None
+                            with factory.begin() as greeting_sql:
+                                return claim_greeting(
+                                    greeting_sql, session_id, worker_id, generation
+                                )
+
+                        if await asyncio.to_thread(reserve_greeting):
+                            greeting_task = asyncio.create_task(
+                                components.bridge.announce(
+                                    "Hello. I am the automated claims intake assistant. "
+                                    "I can collect information for operator review, but cannot "
+                                    "approve a claim. Can you describe what happened?"
+                                )
+                            )
+                if greeting_task is not None and greeting_task.done():
+                    greeting_task.result()
 
         assignment_task = asyncio.create_task(watch_assignment())
         logger.info(
@@ -244,6 +323,9 @@ async def run_worker(
             else:
                 session_task.result()
         finally:
+            if greeting_task is not None:
+                greeting_task.cancel()
+                await asyncio.gather(greeting_task, return_exceptions=True)
             if "session_task" in locals() and not session_task.done():
                 session_task.cancel()
                 await asyncio.gather(session_task, return_exceptions=True)
@@ -253,6 +335,12 @@ async def run_worker(
                 assignment_task.cancel()
                 await asyncio.gather(assignment_task, return_exceptions=True)
             await components.runtime.aclose()
+            if transport.connection_state == TransportConnectionState.DISCONNECTED:
+                from xymphony_api.telephony.handoff_jobs import acknowledge_yield
+
+                assert worker_id is not None and generation is not None
+                with factory.begin() as handoff_sql:
+                    acknowledge_yield(handoff_sql, session_id, worker_id, generation)
             sql.rollback()
             if coordinator.owns(worker_id, session_id, generation):
                 guard(sql)

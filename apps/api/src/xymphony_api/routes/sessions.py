@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session as SqlSession
 
 from xymphony_api.auth import current_user_id, require_project_access
+from xymphony_api.claims.call_history import authorize_runtime_call_content
 from xymphony_api.config import Settings, get_settings
 from xymphony_api.deps import get_db_session, get_session_service
 from xymphony_api.errors import AppError
@@ -57,7 +58,9 @@ def inspect_context(
     sql: SqlSession = Depends(get_db_session),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    actor: UUID = Depends(current_user_id),
 ) -> ContextSnapshotList:
+    authorize_runtime_call_content(sql, project_id, session_id, actor)
     session = service.get_session(project_id, session_id)
     rows = list(
         sql.scalars(
@@ -180,7 +183,10 @@ def list_session_messages(
     service: SessionService = Depends(get_session_service),
     limit: int = Query(default=200, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
+    sql: SqlSession = Depends(get_db_session),
+    actor: UUID = Depends(current_user_id),
 ) -> MessageListResponse:
+    authorize_runtime_call_content(sql, project_id, session_id, actor)
     items = service.list_messages(project_id, session_id, limit=limit + 1, offset=offset)
     return MessageListResponse(
         items=items[:limit], next_offset=offset + limit if len(items) > limit else None
@@ -192,7 +198,9 @@ def list_session_workflow_runs(
     project_id: UUID,
     session_id: UUID,
     sql: SqlSession = Depends(get_db_session),
+    actor: UUID = Depends(current_user_id),
 ) -> WorkflowRunListResponse:
+    authorize_runtime_call_content(sql, project_id, session_id, actor)
     session = SessionService(sql).get_session(project_id, session_id)
     rows = sql.scalars(
         select(WorkflowRunRow)
@@ -218,7 +226,9 @@ async def send_session_message(
     session_id: UUID,
     body: TextMessageRequest,
     sql: SqlSession = Depends(get_db_session),
+    actor: UUID = Depends(current_user_id),
 ) -> TextMessageResponse:
+    authorize_runtime_call_content(sql, project_id, session_id, actor)
     content = await run_text_turn(
         sql,
         project_id=project_id,

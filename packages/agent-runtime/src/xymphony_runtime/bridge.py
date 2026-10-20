@@ -164,6 +164,29 @@ class RuntimeMediaBridge:
     async def shutdown(self) -> None:
         self._shutdown.set()
 
+    async def announce(self, text: str) -> None:
+        """Ordered, real TTS output; no synthetic customer transcript or claim update."""
+        async with self._tts_output_lock:
+            async with asyncio.timeout(30):
+                index = 0
+                async for audio in self._runtime.announcement_audio(text):
+                    if self._shutdown.is_set():
+                        return
+                    await self._transport.publish_audio_output(
+                        TransportAudioOutputFrame(
+                            room_name=self._transport_config.room_name
+                            if self._transport_config
+                            else "",
+                            data=audio.data,
+                            sample_rate_hz=audio.sample_rate_hz,
+                            channels=audio.channels,
+                            duration_ms=audio.duration_ms,
+                            chunk_index=index,
+                            turn_id="announcement",
+                        )
+                    )
+                    index += 1
+
     async def handle_input(self, runtime_input: RuntimeInput) -> None:
         if not self._runtime.running:
             raise RuntimeNotRunningError("runtime is not running")

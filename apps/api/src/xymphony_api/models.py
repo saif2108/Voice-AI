@@ -154,7 +154,10 @@ class AgentRow(Base):
 
 class AgentVersionRow(Base):
     __tablename__ = "agent_versions"
-    __table_args__ = (UniqueConstraint("agent_id", "version_n", name="uq_agent_versions_agent_n"),)
+    __table_args__ = (
+        UniqueConstraint("agent_id", "version_n", name="uq_agent_versions_agent_n"),
+        UniqueConstraint("id", "project_id", name="uq_version_call_scope"),
+    )
 
     id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True, default=uuid4)
     organization_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False, index=True)
@@ -195,6 +198,9 @@ class AgentVersionRow(Base):
 
 class SessionRow(Base):
     __tablename__ = "sessions"
+    __table_args__ = (
+        UniqueConstraint("id", "project_id", "agent_version_id", name="uq_runtime_call_scope"),
+    )
 
     id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True, default=uuid4)
     organization_id: Mapped[UUID] = mapped_column(

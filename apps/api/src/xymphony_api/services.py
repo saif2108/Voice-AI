@@ -492,6 +492,12 @@ class SessionService:
         created_by: UUID | None = None,
     ) -> SessionContract:
         project = self.require_project(project_id)
+        if (
+            (body.channel == Channel.TELEPHONY and created_by is not None)
+            or (body.livekit_room and body.livekit_room.startswith("claim-call-")
+                and body.channel != Channel.TELEPHONY)
+        ):
+            raise ConflictError("telephone_room_private", "Use the authorized claim call API")
         deployment = None
         if body.deployment_id is not None:
             deployment = self._session.scalar(
@@ -747,6 +753,10 @@ class SessionService:
     def prepare_voice_session(self, project_id: UUID, session_id: UUID) -> str:
         """Assign a room scoped to an authorized, live session."""
         row = self._locked_session(project_id, session_id)
+        if row.channel == "telephony" or (row.livekit_room or "").startswith("claim-call-"):
+            raise ConflictError(
+                "telephone_room_private", "Telephone rooms are managed by call orchestration"
+            )
         if row.status in {
             SessionStatus.COMPLETED.value,
             SessionStatus.FAILED.value,

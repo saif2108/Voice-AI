@@ -39,6 +39,28 @@ async def execute_job(ledger: JobLedger, job: JobRow) -> None:
             from xymphony_api.memory_extraction import execute_extraction
 
             await execute_extraction(ledger.factory, job)
+        elif job.kind == "claim_call":
+            from xymphony_api.telephony.jobs import execute_call
+
+            await execute_call(ledger.factory, job)
+        elif job.kind == "claim_notification":
+            from xymphony_api.claims.notification_jobs import execute_notification
+
+            await execute_notification(ledger.factory, job)
+        elif job.kind == "claim_handoff":
+            from xymphony_api.telephony.handoff_jobs import execute_handoff
+
+            await execute_handoff(ledger.factory, job)
+        elif job.kind == "claim_call_media":
+            from xymphony_api.claims.media_jobs import execute_media
+
+            await asyncio.to_thread(execute_media, ledger.factory, job)
+        elif job.kind in {"claim_pdf", "claim_evidence_scan"}:
+            from xymphony_api.claims.review_jobs import execute_pdf, execute_scan
+
+            await asyncio.to_thread(
+                execute_pdf if job.kind == "claim_pdf" else execute_scan, ledger.factory, job
+            )
         else:
             raise ValueError("unsupported job kind")
 
@@ -49,9 +71,10 @@ async def execute_job(ledger: JobLedger, job: JobRow) -> None:
         if work not in done:
             watch.result()
         await work
-        await asyncio.to_thread(ledger.finish, job)
+        if job.kind not in {"claim_call", "claim_notification"}:
+            await asyncio.to_thread(ledger.finish, job)
     except asyncio.CancelledError:
-        if job.kind in {"evaluation", "memory_extract"}:
+        if job.kind in {"evaluation", "memory_extract", "claim_call", "claim_notification"}:
             work.cancel()
         # A CPU thread cannot be cancelled. Keep its capacity occupied until it
         # returns; its fenced publish rejects lost ownership. Supervisor hard
@@ -59,7 +82,7 @@ async def execute_job(ledger: JobLedger, job: JobRow) -> None:
         await asyncio.gather(work, return_exceptions=True)
         raise
     except Exception as exc:
-        if job.kind in {"evaluation", "memory_extract"}:
+        if job.kind in {"evaluation", "memory_extract", "claim_call", "claim_notification"}:
             work.cancel()
         await asyncio.gather(work, return_exceptions=True)
         category = (
@@ -129,8 +152,23 @@ async def serve() -> None:
             previous[sig] = signal.getsignal(sig)
             signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop.set))
     tasks: set[asyncio.Task[None]] = set()
+    last_call_recovery = 0.0
     try:
         while not stop.is_set():
+            if loop.time() - last_call_recovery >= 30:
+                from xymphony_api.telephony.jobs import recover_jobs
+
+                await asyncio.to_thread(recover_jobs, ledger.factory)
+                from xymphony_api.claims.notification_jobs import recover_notifications
+
+                await asyncio.to_thread(recover_notifications, ledger.factory)
+                from xymphony_api.claims.media_jobs import recover_media
+
+                await asyncio.to_thread(recover_media, ledger.factory)
+                from xymphony_api.telephony.handoff_jobs import recover_handoffs
+
+                await asyncio.to_thread(recover_handoffs, ledger.factory)
+                last_call_recovery = loop.time()
             if watcher.done():
                 watcher.result()
             for task in list(tasks):
@@ -139,7 +177,21 @@ async def serve() -> None:
                     task.result()
             if len(tasks) < settings.background_worker_capacity:
                 try:
-                    job = await asyncio.to_thread(ledger.claim, worker_id)
+                    job = await asyncio.to_thread(
+                        ledger.claim,
+                        worker_id,
+                        kinds=(
+                            "document_index",
+                            "evaluation",
+                            "memory_extract",
+                            "claim_call",
+                            "claim_notification",
+                            "claim_pdf",
+                            "claim_evidence_scan",
+                            "claim_call_media",
+                            "claim_handoff",
+                        ),
+                    )
                 except Exception:
                     logger.warning("background_poll_failed")
                     await asyncio.sleep(5)

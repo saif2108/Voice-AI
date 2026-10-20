@@ -35,6 +35,7 @@ class ToolExecutionContext(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     tool_call_id: str = Field(default="", max_length=128)
+    turn_id: str | None = Field(default=None, max_length=128)
     session_id: str | None = Field(default=None, max_length=128)
     organization_id: str | None = Field(default=None, max_length=128)
     project_id: str | None = Field(default=None, max_length=128)

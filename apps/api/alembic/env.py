@@ -11,8 +11,17 @@ from xymphony_api import (
     memory_models,  # noqa: F401
     plan_models,  # noqa: F401
 )
+from xymphony_api.claims import (  # noqa: F401
+    access_models,
+    media_models,
+    notification_models,
+    review_models,  # noqa: F401
+)
+from xymphony_api.claims import models as claim_models  # noqa: F401
 from xymphony_api.config import get_settings
 from xymphony_api.models import Base
+from xymphony_api.telephony import handoff_models  # noqa: F401
+from xymphony_api.telephony import models as telephony_models  # noqa: F401
 
 config = context.config
 if config.config_file_name is not None:

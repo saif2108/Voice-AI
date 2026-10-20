@@ -1,12 +1,13 @@
 """Real PostgreSQL custom dump and restore into a disposable isolated database."""
 
+import os
+import re
 import subprocess
 from uuid import UUID, uuid4
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
-from tests.integration.conftest import ADMIN_URL
 from tests.integration.job_helpers import drain_jobs
 from tests.integration.test_m3_journey import (
     test_m3_pinned_session_trace_evaluation_and_rollback as seed_m3,
@@ -37,8 +38,15 @@ def test_complete_database_backup_restore(
     from sqlalchemy.engine import make_url
 
     source_url = make_url(settings.database_url)
-    assert source_url.database == "xymphony_test" and source_url.port == 5433
-    admin = create_engine(ADMIN_URL, isolation_level="AUTOCOMMIT", hide_parameters=True)
+    isolated = os.environ.get("XYMPHONY_ISOLATED_TEST_DATABASE", "")
+    assert source_url.host in {"localhost", "127.0.0.1"} and source_url.port == 5433
+    assert source_url.database == "xymphony_test" or (
+        source_url.database == isolated
+        and re.fullmatch(r"xymphony_test_claims_[0-9a-f]{16}", isolated)
+    )
+    admin = create_engine(
+        source_url.set(database="postgres"), isolation_level="AUTOCOMMIT", hide_parameters=True
+    )
     restored_engine = None
     try:
         with admin.connect() as sql:
@@ -52,7 +60,7 @@ def test_complete_database_backup_restore(
                 "-U",
                 source_url.username,
                 "-d",
-                "xymphony_test",
+                source_url.database,
                 "-Fc",
                 "--no-owner",
                 "--no-acl",
@@ -93,12 +101,26 @@ def test_complete_database_backup_restore(
         with test_engine.connect() as before, restored_engine.connect() as after:
             assert (
                 after.scalar(text("SELECT version_num FROM alembic_version"))
-                == "0030_response_feedback"
+                == "0037_claim_handoffs"
             )
             for table in tables:
                 original = before.scalar(text(f"SELECT count(*) FROM {table}"))
                 assert original > 0, table
                 assert after.scalar(text(f"SELECT count(*) FROM {table}")) == original
+            for table in [
+                "claim_requests",
+                "claim_event_streams",
+                "claim_events",
+                "claim_access_grants",
+                "claim_notification_requests",
+                "claim_customer_sessions",
+                "claim_customer_attestations",
+                "claim_notification_attempts",
+                "claim_notification_events",
+            ]:
+                assert after.scalar(text(f"SELECT count(*) FROM {table}")) == before.scalar(
+                    text(f"SELECT count(*) FROM {table}")
+                )
             version = after.scalar(
                 text("SELECT agent_version_id FROM agent_version_knowledge_bases LIMIT 1")
             )

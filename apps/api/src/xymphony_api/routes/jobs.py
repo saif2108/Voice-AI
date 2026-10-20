@@ -54,6 +54,14 @@ def get_job(project_id: UUID, job_id: UUID, sql: Session = Depends(get_db_sessio
 @router.post("/{job_id}/cancel", response_model=JobView)
 def cancel_job(project_id: UUID, job_id: UUID, sql: Session = Depends(get_db_session)) -> JobView:
     row = scoped(sql, project_id, job_id, lock=True)
+    if row.kind in {"claim_pdf", "claim_evidence_scan"}:
+        raise ConflictError(
+            "claim_document_job_protected",
+            "Document jobs cannot be cancelled directly; "
+            "use claim document status and retry controls",
+        )
+    if row.kind in {"claim_call", "claim_notification", "claim_handoff"}:
+        raise ConflictError("call_cancel_required", "Cancel through the claim call API")
     if row.status in {"queued", "running"}:
         row.status = "cancelled"
         row.finished_at = sql.execute(select(func.clock_timestamp())).scalar_one()

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from typing import cast
 
 from livekit import rtc
@@ -51,6 +51,28 @@ class LiveKitMediaTransport:
         self._local_audio_track: rtc.LocalAudioTrack | None = None
         self._output_sample_rate_hz = 16_000
         self._output_channels = 1
+        self._expected_sip: tuple[str, str] | None = None
+        self._ready_handler: Callable[[], Awaitable[None]] | None = None
+
+    def require_sip_participant(self, identity: str, attempt_id: str) -> None:
+        if self._state != TransportConnectionState.DISCONNECTED:
+            raise RuntimeError("Configure participant binding before connecting")
+        self._expected_sip = (identity, attempt_id)
+
+    def on_media_ready(self, handler: Callable[[], Awaitable[None]]) -> None:
+        self._ready_handler = handler
+
+    def accepts_participant(self, participant: rtc.RemoteParticipant) -> bool:
+        if self._expected_sip is None:
+            return True
+        identity, attempt_id = self._expected_sip
+        return bool(
+            participant.identity == identity
+            and participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP
+            and participant.attributes.get("xymphony.call_attempt") == attempt_id
+            and participant.attributes.get("sip.callID")
+            and participant.attributes.get("sip.callStatus") == "active"
+        )
 
     @property
     def connection_state(self) -> TransportConnectionState:
@@ -104,6 +126,8 @@ class LiveKitMediaTransport:
                 )
             )
         await self._setup_outgoing_audio(config)
+        if self._ready_handler:
+            await self._ready_handler()
         logger.info(
             "livekit_connected",
             extra={"room": config.room_name, "identity": config.participant_identity},
@@ -265,6 +289,10 @@ class LiveKitMediaTransport:
             async for frame_event in stream:
                 if self._state == TransportConnectionState.DISCONNECTED:
                     break
+                if not self.accepts_participant(participant):
+                    pending_frames.clear()
+                    detector = AudioActivityDetector()
+                    continue
                 frame = frame_event.frame
                 sample_rate = frame.sample_rate or 16_000
                 channels = frame.num_channels or 1
