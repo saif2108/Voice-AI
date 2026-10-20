@@ -1,0 +1,2 @@
+# Preserve the synthetic acceptance PDF byte-for-byte on Windows checkouts.
+docs/manual-acceptance/claims-20261019-sample.pdf binary
