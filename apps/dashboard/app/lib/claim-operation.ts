@@ -6,6 +6,28 @@ export interface OperationStorage {
   removeItem(key: string): void;
 }
 
+export interface ClaimOperationGate {
+  tryAcquire(allowed?: boolean): boolean;
+  isPending(): boolean;
+  release(): void;
+}
+
+/** Synchronous per-workspace exclusion shared by claim and review panels. */
+export function createClaimOperationGate(): ClaimOperationGate {
+  let pending = false;
+  return {
+    tryAcquire(allowed = true) { if (!allowed || pending) return false; pending = true; return true; },
+    isPending() { return pending; },
+    release() { pending = false; },
+  };
+}
+
+/** Component-lifetime receipts keep customer input out of browser storage. */
+export function memoryOperationStorage(): OperationStorage {
+  const values = new Map<string, string>();
+  return { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => { values.set(key, value); }, removeItem: (key) => { values.delete(key); } };
+}
+
 /** Reuse the exact operation after an ambiguous failure; never refresh its body. */
 export function resolvePendingOperation(
   storage: OperationStorage,

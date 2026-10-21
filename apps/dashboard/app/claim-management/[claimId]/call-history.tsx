@@ -3,11 +3,17 @@ import { RequestHandoff } from "../../claim-supervision/handoff-queue";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { ClaimError, claimBase, claimRequest } from "../../lib/claims";
+import { ClaimError, claimBase, claimFile, claimRequest } from "../../lib/claims";
+import { downloadClaimBlob } from "../../lib/claim-download";
+import { createClaimRequestGuard } from "../../lib/claim-request-guard";
 import { clearPendingOperation, resolvePendingOperation } from "../../lib/claim-operation";
-import { formatDuration, mediaActionReason, mediaOperationStorageKey, recordingPlayable, type Analysis, type CallLeg, type History, type Transcript } from "../../lib/call-history";
+import { callContentKey, formatDuration, mediaActionReason, mediaOperationStorageKey, recordingPlayable, type Analysis, type CallLeg, type History, type Transcript } from "../../lib/call-history";
 
 export function CallAttempt({ leg, canSupervise, refresh }: { leg: CallLeg; canSupervise: boolean; refresh: () => void }) {
+  return <CallAttemptContent key={callContentKey(leg, canSupervise)} leg={leg} canSupervise={canSupervise} refresh={refresh} />;
+}
+
+function CallAttemptContent({ leg, canSupervise, refresh }: { leg: CallLeg; canSupervise: boolean; refresh: () => void }) {
   const [open, setOpen] = useState(false);
   const [transcript, setTranscript] = useState<Transcript | null>(null);
   const [transcriptSource, setTranscriptSource] = useState("runtime_conversation");
@@ -18,37 +24,36 @@ export function CallAttempt({ leg, canSupervise, refresh }: { leg: CallLeg; canS
   const [audio, setAudio] = useState("");
   const [detail, setDetail] = useState<{ events: { kind: string; received_at: string }[]; operations: { action: string; reason: string; created_at: string }[] } | null>(null);
   const audioRef = useRef("");
+  const contentRequests = useRef(createClaimRequestGuard());
+  const detailRequests = useRef(createClaimRequestGuard());
+  const downloads = useRef<Array<() => void>>([]);
   const base = `${claimBase(leg.claim_id)}/call-history/${leg.attempt_id}`;
-  useEffect(() => () => { if (audioRef.current) URL.revokeObjectURL(audioRef.current); }, []);
-  const [loadedRevision, setLoadedRevision] = useState(leg.media.revision);
-  if (loadedRevision !== leg.media.revision) {
-    setLoadedRevision(leg.media.revision);
-    setAudio(""); setTranscript(null); setAnalyses([]); setDetail(null);
-    setTranscriptHasMore(false);
-  }
-  useEffect(() => {
-    if (audioRef.current) URL.revokeObjectURL(audioRef.current);
-    audioRef.current = "";
-  }, [leg.media.revision]);
+  useEffect(() => { const resources = downloads.current; const content = contentRequests.current, details = detailRequests.current; return () => { content.invalidate(); details.invalidate(); if (audioRef.current) URL.revokeObjectURL(audioRef.current); resources.forEach((release) => release()); }; }, []);
   async function loadDetail() {
-    try { setDetail(await claimRequest(`${base}/detail`)); }
-    catch (e) { setError(e instanceof Error ? e.message : "Call detail unavailable"); }
+    const isCurrent = detailRequests.current.start();
+    try { const result = await claimRequest<NonNullable<typeof detail>>(`${base}/detail`); if (isCurrent()) setDetail(result); }
+    catch (e) { if (isCurrent()) setError(e instanceof Error ? e.message : "Call detail unavailable"); }
   }
   async function loadTranscript(offset = 0, source = transcriptSource) {
+    const isCurrent = contentRequests.current.start();
     setBusy(true); setError("");
     try {
       const result = await claimRequest<Transcript>(`${base}/transcript?limit=100&offset=${offset}&source=${source}`);
+      if (!isCurrent()) return;
       if (offset && transcript && transcript.revision !== result.revision) {
         setTranscript(null);
         throw new Error("Transcript changed. Read the transcript again from the beginning.");
       }
+      const nextAnalyses = source === "runtime_conversation" ? await claimRequest<Analysis[]>(`${base}/analyses`) : [];
+      if (!isCurrent()) return;
       setTranscriptHasMore(result.segments.length === 100);
       setTranscript((old) => offset && old && old.revision === result.revision ? { ...result, segments: [...old.segments, ...result.segments] } : result);
-      setAnalyses(source === "runtime_conversation" ? await claimRequest<Analysis[]>(`${base}/analyses`) : []);
-    } catch (e) { setError(e instanceof Error ? e.message : "Transcript unavailable"); }
-    finally { setBusy(false); }
+      setAnalyses(nextAnalyses);
+    } catch (e) { if (isCurrent()) setError(e instanceof Error ? e.message : "Transcript unavailable"); }
+    finally { if (isCurrent()) setBusy(false); }
   }
   async function command(action: string, analysisId?: string) {
+    const isCurrent = contentRequests.current.start();
     setBusy(true); setError("");
     const storageKey = mediaOperationStorageKey(leg.attempt_id, action, analysisId);
     const body = JSON.stringify({ expected_revision: leg.media.revision, action, reason: mediaActionReason(action), analysis_id: analysisId ?? null });
@@ -57,24 +62,24 @@ export function CallAttempt({ leg, canSupervise, refresh }: { leg: CallLeg; canS
     try {
       await claimRequest(`${base}/commands`, { method: "POST", body: operation.body, headers: { "Idempotency-Key": operation.key } });
       clearPendingOperation(sessionStorage, storageKey);
+      if (!isCurrent()) return;
       refresh(); setTranscript(null); setAnalyses([]);
     } catch (e) {
       if (e instanceof ClaimError && e.status < 500) clearPendingOperation(sessionStorage, storageKey);
-      setError(e instanceof Error ? e.message : "Operation failed; retry to resolve the same operation");
-    } finally { setBusy(false); }
+      if (isCurrent()) setError(e instanceof Error ? e.message : "Operation failed; retry to resolve the same operation");
+    } finally { if (isCurrent()) setBusy(false); }
   }
   async function media(download: boolean) {
+    const isCurrent = contentRequests.current.start();
     setBusy(true); setError("");
     try {
-      const response = await fetch(`${base}/recording?download=${download}`, { headers: { Authorization: `Bearer ${localStorage.getItem("xymphony_access_token") ?? ""}` }, cache: "no-store" });
-      if (!response.ok) throw new Error("Recording unavailable or access denied");
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
+      const blob = await claimFile(`${base}/recording?download=${download}`);
+      if (!isCurrent()) return;
       if (download) {
-        const anchor = document.createElement("a"); anchor.href = url; anchor.download = blob.type.includes("wav") ? "recording.wav" : "recording.ogg"; anchor.click(); URL.revokeObjectURL(url);
-      } else { if (audioRef.current) URL.revokeObjectURL(audioRef.current); audioRef.current = url; setAudio(url); }
-    } catch (e) { setError(e instanceof Error ? e.message : "Recording unavailable"); }
-    finally { setBusy(false); }
+        downloads.current.push(downloadClaimBlob(blob, blob.type.includes("wav") ? "recording.wav" : "recording.ogg"));
+      } else { if (audioRef.current) URL.revokeObjectURL(audioRef.current); const url = URL.createObjectURL(blob); audioRef.current = url; setAudio(url); }
+    } catch (e) { if (isCurrent()) setError(e instanceof Error ? e.message : "Recording unavailable"); }
+    finally { if (isCurrent()) setBusy(false); }
   }
   return <article className="space-y-3 rounded border p-4">
     <button type="button" aria-expanded={open} onClick={() => { setOpen(!open); if (!open && canSupervise) void loadDetail(); }} className="text-left font-semibold">Attempt {leg.number} — {leg.outcome}</button>
@@ -130,7 +135,7 @@ export default function CallHistoryPanel({ claimId }: { claimId: string }) {
       .then((value) => { if (!signal?.aborted && request === requestSequence.current) { setData(value); setError(""); } })
       .catch((e) => { if (!signal?.aborted && request === requestSequence.current) { setData(null); setError(e instanceof Error ? e.message : "Call history unavailable"); } });
   }, [claimId, offset]);
-  useEffect(() => { const abort = new AbortController(); void refresh(abort.signal); const poll = setInterval(() => void refresh(abort.signal), 15000); return () => { abort.abort(); clearInterval(poll); }; }, [refresh]);
+  useEffect(() => { const abort = new AbortController(); void refresh(abort.signal); const poll = setInterval(() => void refresh(abort.signal), 15000); return () => { requestSequence.current += 1; abort.abort(); clearInterval(poll); }; }, [refresh]);
   return <section className="mx-auto max-w-4xl space-y-4 p-6"><h2 className="text-xl font-semibold">Call history</h2><p>Metadata refreshes every 15 seconds. Timestamps are UTC. Queued requests may have no attempts.</p>
     <button onClick={() => void refresh()}>Refresh call history</button>{data?.can_supervise && <Link className="ml-4 underline" href="/claim-supervision">Supervisor monitoring</Link>}
     {error && <p role="alert">{error}</p>}{!data && !error && <p role="status">Loading call history…</p>}

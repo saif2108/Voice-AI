@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { clearPendingOperation, resolvePendingOperation } from "./claim-operation.ts";
+import { clearPendingOperation, createClaimOperationGate, resolvePendingOperation } from "./claim-operation.ts";
 
 function storage() {
   const values = new Map();
@@ -33,4 +33,27 @@ test("malformed receipt is discarded without retaining a credential", () => {
   const next = resolvePendingOperation(state, "pending", "{\"safe\":true}");
   assert.equal(next.body, "{\"safe\":true}");
   assert.notEqual(next.key, undefined);
+});
+
+test("claim form and review share a synchronous pending-operation gate", () => {
+  const gate = createClaimOperationGate();
+  assert.equal(gate.isPending(), false);
+  assert.equal(gate.tryAcquire(), true);
+  assert.equal(gate.isPending(), true);
+  assert.equal(gate.tryAcquire(), false);
+  gate.release();
+  assert.equal(gate.tryAcquire(), true);
+  gate.release();
+});
+
+test("cancelled completion leaves the form and review available for another action", () => {
+  const gate = createClaimOperationGate();
+  assert.equal(gate.tryAcquire(false), false);
+  assert.equal(gate.isPending(), false);
+  assert.equal(gate.tryAcquire(), true);
+  assert.equal(gate.tryAcquire(false), false);
+  assert.equal(gate.isPending(), true);
+  gate.release();
+  assert.equal(gate.tryAcquire(true), true);
+  gate.release();
 });

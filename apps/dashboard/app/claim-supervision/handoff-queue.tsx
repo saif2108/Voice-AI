@@ -6,6 +6,7 @@ import { API_BASE_URL, projectApiPath } from "../lib/api";
 import { claimBase, claimRequest, watchClaim, ClaimError } from "../lib/claims";
 import { resolvePendingOperation } from "../lib/claim-operation";
 import { handoffStageLabel, handoffOperationKey } from "../lib/handoff-state";
+import { createClaimRequestGuard } from "../lib/claim-request-guard";
 
 type Handoff = {
   id: string; claim_id: string; attempt_id: string; request_id: string; runtime_session_id: string;
@@ -46,6 +47,17 @@ export default function HandoffQueue() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const sequence = useRef(0);
+  const contextRequests = useRef(createClaimRequestGuard());
+  useEffect(() => { const requests = contextRequests.current; return () => requests.invalidate(); }, []);
+  function clearSelection() { contextRequests.current.invalidate(); setSelected(null); setContext(null); }
+  async function loadContext(item: Handoff) {
+    const isCurrent = contextRequests.current.start();
+    setSelected(item.id); setContext(null); setError("");
+    try {
+      const data = await claimRequest<Context>(`${API_BASE_URL}${projectApiPath(`/supervision/handoffs/${item.id}/context`)}`);
+      if (isCurrent()) setContext(data);
+    } catch (caught) { if (isCurrent()) setError(caught instanceof Error ? caught.message : "Context unavailable"); }
+  }
   const refresh = useCallback(async (signal?: AbortSignal) => {
     await Promise.resolve();
     const current = ++sequence.current;
@@ -53,7 +65,7 @@ export default function HandoffQueue() {
       const result = await claimRequest<Handoff[]>(`${API_BASE_URL}${projectApiPath("/supervision/handoffs")}?limit=25&offset=${offset}${state ? `&state=${state}` : ""}`, { signal });
       if (signal?.aborted || current !== sequence.current) return;
       setItems(result); setError("");
-    } catch (e) { if (!signal?.aborted && current === sequence.current) { setItems(null); setContext(null); setError(e instanceof Error ? e.message : "Queue unavailable"); } }
+    } catch (e) { if (!signal?.aborted && current === sequence.current) { contextRequests.current.invalidate(); setItems(null); setContext(null); setError(e instanceof Error ? e.message : "Queue unavailable"); } }
   }, [offset, state]);
   useEffect(() => { const abort = new AbortController(); void Promise.resolve().then(() => refresh(abort.signal)); const timer = setInterval(() => void refresh(abort.signal), 5000); return () => { abort.abort(); clearInterval(timer); }; }, [refresh]);
   const selectedClaim = items?.find((item) => item.id === selected)?.claim_id;
@@ -64,14 +76,14 @@ export default function HandoffQueue() {
     return () => abort.abort();
   }, [selectedClaim, refresh]);
   async function act(item: Handoff, action: string) {
-    setBusy(true); setError(""); setContext(null);
+    contextRequests.current.invalidate(); setBusy(true); setError(""); setContext(null);
     try { await handoffCommand(item.claim_id, item.attempt_id, action, item.revision); await refresh(); }
     catch (e) { await refresh(); setError(e instanceof Error ? e.message : "Handoff failed"); }
     finally { setBusy(false); }
   }
   return <section className="space-y-4 rounded border p-4"><h2 className="text-xl font-semibold">Human assistance queue</h2>
     <p>Owner/admin only. Polls persisted state every 5 seconds; selected claims also use live claim events. Operator SIP joins require approved server configuration. No real transfer is enabled by default.</p>
-    <label>Handoff state <select value={state} onChange={(e) => { setState(e.target.value); setOffset(0); setContext(null); }}><option value="">All</option>{["pending", "accepted", "preparing", "inviting", "waiting", "active", "uncertain", "releasing", "released", "rejected", "cancelled", "expired", "failed", "ended"].map((s) => <option key={s}>{s}</option>)}</select></label>{" "}<button disabled={busy} onClick={() => void refresh()}>Refresh handoffs</button>
+    <label>Handoff state <select value={state} onChange={(e) => { clearSelection(); setState(e.target.value); setOffset(0); }}><option value="">All</option>{["pending", "accepted", "preparing", "inviting", "waiting", "active", "uncertain", "releasing", "released", "rejected", "cancelled", "expired", "failed", "ended"].map((s) => <option key={s}>{s}</option>)}</select></label>{" "}<button disabled={busy} onClick={() => void refresh()}>Refresh handoffs</button>
     {items === null && !error && <p role="status">Loading human assistance requests…</p>}{error && <p role="alert">{error}</p>}{items?.length === 0 && <p>No human assistance requests.</p>}
     {items?.map((item) => <article key={item.id} className="space-y-2 rounded border p-3"><h3><Link className="underline" href={`/claim-management/${item.claim_id}`}>{item.claim_reference}</Link> — {item.state}</h3><p>{handoffStageLabel(item)}</p><p>Call: {item.call_state}. Reason: {item.source}. Revision: {item.revision}.</p><p>Attempt: {item.attempt_id}. Owner: {item.owner_id ?? "Unassigned"}.</p><p>Requested: {item.created_at}. Acceptance deadline: {item.expires_at}.</p>
       <p>Provider accepted: {item.provider_accepted_at ?? "Not confirmed"}. Human joined: {item.human_joined_at ?? "Not confirmed"}. AI yielded: {item.ai_yielded_at ?? "Not confirmed"}.</p>
@@ -82,10 +94,10 @@ export default function HandoffQueue() {
       {["waiting", "active", "uncertain"].includes(item.state) && <button disabled={busy} onClick={() => void act(item, "release")}>Release operator — follow up</button>}
       {["preparing", "inviting", "waiting", "active", "uncertain", "releasing"].includes(item.state) && <button disabled={busy} onClick={() => void act(item, "reconcile")}>Reconcile provider status</button>}
       {["active", "uncertain", "released"].includes(item.state) && <button disabled={busy || item.call_state !== "connected"} onClick={() => void act(item, "end_call")}>End call through call lifecycle</button>}
-      <button disabled={busy} onClick={async () => { setSelected(item.id); setContext(null); setError(""); try { const data = await claimRequest<Context>(`${API_BASE_URL}${projectApiPath(`/supervision/handoffs/${item.id}/context`)}`); setContext(data); } catch (e) { setError(e instanceof Error ? e.message : "Context unavailable"); } }}>Review handoff context</button></div>
+      <button disabled={busy} onClick={() => void loadContext(item)}>Review handoff context</button></div>
       <p>Return to AI is unavailable. After yield, AI stays fenced; release does not restart it. Use existing call cancellation to finish the call.</p>
       {selected === item.id && context && <section><h4>Persisted claim facts — no generated summary</h4><p>Status: {context.claim_status}. Progress: {context.form.progress.completed}/{context.form.progress.total}.</p><ul>{Object.entries(context.form.fields).map(([key, field]) => <li key={key}>{key}: {JSON.stringify(field.value)} ({field.status})</li>)}</ul><p>Recording: {context.media.recording_state}; consent: {context.media.consent}; transcript: {context.media.transcript_state}.</p><h4>Outstanding tool receipts</h4>{context.outstanding_tools.length === 0 ? <p>No unsettled tool receipts recorded.</p> : <ul>{context.outstanding_tools.map((tool, index) => <li key={index}>{tool.tool_name}: {tool.status} ({tool.side_effect})</li>)}</ul>}<h4>Handoff history</h4><ol>{context.history.map((entry, index) => <li key={`${entry.at}:${index}`}>{entry.at} · {entry.actor_kind} · {entry.action} · {entry.reason}</li>)}</ol></section>}
     </article>)}
-    <button disabled={offset === 0 || busy} onClick={() => setOffset(Math.max(0, offset - 25))}>Previous handoffs</button>{" "}<button disabled={!items || items.length < 25 || busy} onClick={() => setOffset(offset + 25)}>Next handoffs</button>
+    <button disabled={offset === 0 || busy} onClick={() => { clearSelection(); setOffset(Math.max(0, offset - 25)); }}>Previous handoffs</button>{" "}<button disabled={!items || items.length < 25 || busy} onClick={() => { clearSelection(); setOffset(offset + 25); }}>Next handoffs</button>
   </section>;
 }

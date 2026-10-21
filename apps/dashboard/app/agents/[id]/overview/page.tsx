@@ -1,13 +1,14 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 "use client";
 
-import { getProjectId, pagedItems } from "../../../lib/api";
+import { getProjectId, pagedItems, responseError } from "../../../lib/api";
+import { claimsAgentBindings, effectiveClaimModel, type ClaimAgentConfig } from "../../../lib/claim-workflow";
 import { CONVERSATION_LANGUAGES } from "../../../lib/languages";
 
 import Link from "next/link";
 import { ArrowLeft, CheckCircle2, Loader2, Play, Rocket, Sparkles } from "lucide-react";
 import { useParams } from "next/navigation";
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
@@ -24,6 +25,7 @@ const DEFAULT_FORM = {
   sttModel: "universal-streaming",
   ttsProvider: "elevenlabs",
   ttsVoice: "voice_default",
+  claimToolEnabled: false,
 };
 
 type Agent = {
@@ -36,7 +38,7 @@ type Agent = {
   updated_at?: string;
 };
 
-type AgentVersion = {
+type AgentVersion = ClaimAgentConfig & {
   id: string;
   version_n: number;
   status: string;
@@ -90,6 +92,7 @@ export default function AgentOverviewPage() {
   const [form, setForm] = useState(DEFAULT_FORM);
   const [tagInput, setTagInput] = useState("");
   const [savedFormSnapshot, setSavedFormSnapshot] = useState("");
+  const loadSequence = useRef(0);
 
   const draftVersion = useMemo(
     () => versions.find((version) => version.status === "draft") ?? null,
@@ -97,6 +100,7 @@ export default function AgentOverviewPage() {
   );
 
   const loadAgentData = useCallback(async () => {
+    const request = ++loadSequence.current;
     if (!agentId) {
       setError("Missing agent id.");
       setLoading(false);
@@ -111,12 +115,14 @@ export default function AgentOverviewPage() {
         fetch(`${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}`),
         pagedItems<AgentVersion>(`${API_BASE_URL}/v1/projects/${getProjectId()}/agents/${agentId}/versions`),
       ]);
+      if (request !== loadSequence.current) return;
 
       if (!agentResponse.ok) {
         throw new Error(`Unable to load agent (${agentResponse.status}).`);
       }
 
       const agentData: Agent = await agentResponse.json();
+      if (request !== loadSequence.current) return;
       const versionsData = { items: versionItems };
 
       const latestVersion = versionsData.items?.find((item) => item.status === "draft")
@@ -130,12 +136,13 @@ export default function AgentOverviewPage() {
         instructions: latestVersion?.instructions ?? DEFAULT_FORM.instructions,
         personality: latestVersion?.personality ?? DEFAULT_FORM.personality,
         locale: latestVersion?.locale ?? DEFAULT_FORM.locale,
-        llmProvider: latestVersion?.llm?.provider_key ?? DEFAULT_FORM.llmProvider,
-        llmModel: latestVersion?.llm?.model ?? DEFAULT_FORM.llmModel,
+        llmProvider: latestVersion ? effectiveClaimModel(latestVersion)?.provider_key ?? DEFAULT_FORM.llmProvider : DEFAULT_FORM.llmProvider,
+        llmModel: latestVersion ? effectiveClaimModel(latestVersion)?.model ?? DEFAULT_FORM.llmModel : DEFAULT_FORM.llmModel,
         sttProvider: latestVersion?.stt?.provider_key ?? DEFAULT_FORM.sttProvider,
         sttModel: latestVersion?.stt?.model ?? DEFAULT_FORM.sttModel,
         ttsProvider: latestVersion?.tts?.provider_key ?? DEFAULT_FORM.ttsProvider,
         ttsVoice: latestVersion?.tts?.voice_ref ?? DEFAULT_FORM.ttsVoice,
+        claimToolEnabled: latestVersion?.tools?.some((tool) => tool.tool_name === "propose_claim_fields" && tool.enabled) ?? false,
       };
 
       setAgent(agentData);
@@ -143,16 +150,18 @@ export default function AgentOverviewPage() {
       setForm(loadedForm);
       setSavedFormSnapshot(JSON.stringify(loadedForm));
     } catch (caughtError) {
+      if (request !== loadSequence.current) return;
       setError(
         caughtError instanceof Error ? caughtError.message : "Unable to load agent.",
       );
     } finally {
-      setLoading(false);
+      if (request === loadSequence.current) setLoading(false);
     }
   }, [agentId]);
 
   useEffect(() => {
     void loadAgentData();
+    return () => { loadSequence.current += 1; };
   }, [loadAgentData]);
 
   const hasUnsavedChanges = Boolean(savedFormSnapshot) && JSON.stringify(form) !== savedFormSnapshot;
@@ -252,23 +261,19 @@ export default function AgentOverviewPage() {
       }
 
       const versionPayload = {
+        ...claimsAgentBindings(draftVersion ?? versions[0] ?? {}, form.llmProvider, form.llmModel.trim(), form.claimToolEnabled),
         instructions: form.instructions.trim(),
         personality: form.personality.trim(),
         locale: form.locale.trim() || "en",
-        llm: {
-          provider_key: form.llmProvider,
-          model: form.llmModel.trim(),
-          params: {},
-        },
         stt: {
           provider_key: form.sttProvider,
           model: form.sttModel.trim(),
-          params: {},
+          params: (draftVersion ?? versions[0])?.stt?.params ?? {},
         },
         tts: {
           provider_key: form.ttsProvider,
           voice_ref: form.ttsVoice.trim(),
-          params: {},
+          params: (draftVersion ?? versions[0])?.tts?.params ?? {},
         },
       };
 
@@ -285,9 +290,7 @@ export default function AgentOverviewPage() {
         );
 
         if (!patchedVersionResponse.ok) {
-          throw new Error(
-            `Unable to update draft version (${patchedVersionResponse.status}).`,
-          );
+          throw await responseError(patchedVersionResponse);
         }
       } else {
         const createdVersionResponse = await fetch(
@@ -302,9 +305,7 @@ export default function AgentOverviewPage() {
         );
 
         if (!createdVersionResponse.ok) {
-          throw new Error(
-            `Unable to create draft version (${createdVersionResponse.status}).`,
-          );
+          throw await responseError(createdVersionResponse);
         }
       }
 
@@ -584,6 +585,12 @@ export default function AgentOverviewPage() {
                 />
               </div>
 
+              <div className="space-y-2 rounded-lg border border-neutral-200 bg-neutral-50 p-3 lg:col-span-2">
+                {(draftVersion ?? versions[0])?.intelligence?.models?.primary && <p className="text-xs text-neutral-600">This version uses an intelligence primary-model override. Saving these LLM settings updates that binding too, while preserving the remaining policy.</p>}
+                {form.llmProvider === "groq" && <p className="text-xs text-neutral-600">For claims acceptance, the documented initial model candidate is openai/gpt-oss-20b. The provider remains Groq; publishing validates availability.</p>}
+                <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={form.claimToolEnabled} onChange={(event) => updateForm("claimToolEnabled", event.target.checked)} className="mt-0.5" />Enable the built-in claims field-proposal tool (propose_claim_fields)</label>
+                <p className="text-xs text-neutral-500">The runtime binds claim/session authority. Save and publish a new version before using it for a claim call. Other tool bindings are preserved.</p>
+              </div>
               <div>
                 <label className="mb-2 block text-[12px] font-medium text-neutral-700">
                   STT provider

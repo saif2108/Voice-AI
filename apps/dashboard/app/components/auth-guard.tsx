@@ -29,7 +29,7 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const [ready, setReady] = useState(false);
-  const customerRoute = pathname === "/claims/access" || pathname === "/claims/current";
+  const customerRoute = pathname === "/claims/access" || pathname === "/claims/current" || pathname === "/insurance-claims" || pathname === "/insurance-claims/new";
   useEffect(() => {
     const handleExpired = () => {
       if (customerRoute) return;

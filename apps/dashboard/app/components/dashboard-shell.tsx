@@ -15,6 +15,7 @@ import {
   LogOut,
   Server,
   FlaskConical,
+  Menu as MenuIcon,
 } from "lucide-react";
 import { usePathname, useRouter } from "next/navigation";
 
@@ -42,6 +43,12 @@ export default function DashboardShell({
 }: DashboardShellProps) {
   const pathname = usePathname();
   const router = useRouter();
+  function signOut() {
+    localStorage.removeItem("xymphony_access_token");
+    localStorage.removeItem("xymphony_project_id");
+    localStorage.removeItem("xymphony_user_id");
+    router.replace("/login");
+  }
 
   const currentPage =
     breadcrumb ??
@@ -50,8 +57,9 @@ export default function DashboardShell({
 
   return (
     <div className="min-h-screen bg-white text-neutral-950">
-      <div className="flex min-h-screen">
-        <aside className="flex w-[224px] shrink-0 flex-col border-r border-neutral-200 bg-white">
+      <div className="flex min-h-screen flex-col md:flex-row">
+        <div className="flex h-14 items-center justify-between border-b px-4 md:hidden"><Link href="/" className="font-semibold">Xymphony</Link><details className="relative"><summary className="flex min-h-10 cursor-pointer list-none items-center gap-2 rounded-md border px-3 text-sm"><MenuIcon aria-hidden="true" className="h-4 w-4" />Menu</summary><nav aria-label="Mobile dashboard navigation" className="absolute right-0 z-30 mt-2 w-56 rounded-lg border bg-white p-2 shadow-lg">{navigation.map((item) => <Link key={item.href} href={item.href} aria-current={(item.href === "/" ? pathname === "/" : pathname.startsWith(item.href)) ? "page" : undefined} className="block rounded-md px-3 py-2 text-sm hover:bg-neutral-50">{item.label}</Link>)}<Link href="/members" className="block px-3 py-2 text-sm">Members</Link><button type="button" onClick={signOut} className="w-full px-3 py-2 text-left text-sm">Sign out</button></nav></details></div>
+        <aside className="hidden w-[224px] shrink-0 flex-col border-r border-neutral-200 bg-white md:flex">
           <div className="flex h-14 items-center border-b border-neutral-200 px-5">
             <Link
               href="/"
@@ -81,12 +89,7 @@ export default function DashboardShell({
           <div className="px-3 pb-3">
             <button
               type="button"
-              onClick={() => {
-                localStorage.removeItem("xymphony_access_token");
-                localStorage.removeItem("xymphony_project_id");
-                localStorage.removeItem("xymphony_user_id");
-                router.replace("/login");
-              }}
+              onClick={signOut}
               className="flex h-8 w-full items-center gap-2 rounded px-2.5 text-left text-xs text-neutral-600 hover:bg-neutral-100"
             >
               <LogOut className="h-3.5 w-3.5" /> Sign out

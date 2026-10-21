@@ -2,25 +2,31 @@ import type { Value, Field } from "./claims-state";
 export { newDraft, reconcileDraft, eventDecision } from "./claims-state";
 export type { Value, Field, Draft } from "./claims-state";
 import { API_BASE_URL, projectApiPath } from "./api";
+import { claimEventSequence } from "./claims-state";
 
-export type Spec = { id: string; label: string; type: string; customer_editable: boolean; required: boolean; confirmation_required: boolean; allowed_values: string[]; allow_not_applicable: boolean; applicable_when: { field_id: string; equals: Value } | null };
-export type Snapshot = {
+export type Spec = { id: string; label: string; type: string; customer_editable: boolean; required: boolean; confirmation_required: boolean; confirmation_sources?: string[]; format?: string | null; max_length?: number; allowed_values: string[]; allow_not_applicable: boolean; applicable_when: { field_id: string; equals: Value } | null };
+export type DomainSnapshot = {
   claim: { claim_id: string; claim_reference: string; status: string; revision: number };
   form: { form_revision: number; schema_version: number; fields: Record<string, Field>; definition: { fields: Spec[] }; requirements: { id: string; label: string; kind: string; status: string }[]; progress: { completed: number; total: number; percent: number; ready_for_review: boolean; blockers: string[] } };
+};
+export type Snapshot = DomainSnapshot & {
   watermark: number;
   permissions?: { can_edit: boolean; can_attest: boolean; read_only_reason: string | null };
   attestations?: { field_id: string; field_revision: number }[];
   calls?: { state: string; scheduled_at: string }[];
 };
 export class ClaimError extends Error {
-  constructor(public status: number, public code: string, message: string, public snapshot?: Snapshot) { super(message); }
+  status: number;
+  code: string;
+  snapshot?: DomainSnapshot;
+  constructor(status: number, code: string, message: string, snapshot?: DomainSnapshot) { super(message); this.status = status; this.code = code; this.snapshot = snapshot; }
 }
 
 export function csrf(): string {
   return document.cookie.split("; ").find((entry) => entry.startsWith("xymphony_claim_csrf="))?.split("=")[1] ?? "";
 }
 
-export async function claimRequest<T>(url: string, init?: RequestInit, customer = false): Promise<T> {
+async function claimResponse(url: string, init?: RequestInit, customer = false): Promise<Response> {
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has("Content-Type") && typeof init.body === "string") headers.set("Content-Type", "application/json");
   if (customer && init?.method && init.method !== "GET") headers.set("X-CSRF-Token", csrf());
@@ -30,17 +36,34 @@ export async function claimRequest<T>(url: string, init?: RequestInit, customer 
   }
   const response = await fetch(url, { ...init, headers, credentials: "same-origin", cache: "no-store" });
   if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    throw new ClaimError(response.status, body.code ?? "request_failed", body.message ?? "Request failed", body.details?.snapshot);
+    const raw = await response.json().catch(() => ({}));
+    const body = raw && typeof raw === "object" ? raw : {};
+    const errors: unknown = body.details?.errors ?? body.detail;
+    const validation = Array.isArray(errors) ? errors.flatMap((item: unknown) => {
+      if (!item || typeof item !== "object") return [];
+      const entry = item as { loc?: unknown; msg?: unknown };
+      const field = Array.isArray(entry.loc) ? entry.loc.filter((part) => part !== "body" && part !== "query" && (typeof part === "string" || typeof part === "number")).join(".") : "";
+      return [`${field || "Request"}: ${typeof entry.msg === "string" ? entry.msg : "Invalid value"}`];
+    }).join("; ") : "";
+    throw new ClaimError(response.status, body.code ?? "request_failed", validation || body.message || `Request failed (${response.status}).`, body.details?.snapshot);
   }
+  return response;
+}
+
+export async function claimRequest<T>(url: string, init?: RequestInit, customer = false): Promise<T> {
+  const response = await claimResponse(url, init, customer);
   return response.status === 204 ? undefined as T : await response.json() as T;
+}
+
+export async function claimFile(url: string, customer = false): Promise<Blob> {
+  return (await claimResponse(url, undefined, customer)).blob();
 }
 
 export function claimBase(claimId?: string): string {
   return claimId ? `${API_BASE_URL}${projectApiPath(`/claims/${claimId}`)}` : "/v1/customer/claim";
 }
 
-export async function watchClaim(url: string, cursor: number, signal: AbortSignal, onEvent: (sequence: number) => void, onReset: () => void, customer: boolean): Promise<void> {
+export async function watchClaim(url: string, cursor: number, signal: AbortSignal, onEvent: (sequence: number) => void, onReset: () => void, customer: boolean, expectedClaimId?: string): Promise<void> {
   const headers = new Headers({ "Last-Event-ID": String(cursor) });
   if (!customer) headers.set("Authorization", `Bearer ${localStorage.getItem("xymphony_access_token") ?? ""}`);
   const response = await fetch(url, { headers, signal, credentials: "same-origin", cache: "no-store" });
@@ -53,16 +76,18 @@ export async function watchClaim(url: string, cursor: number, signal: AbortSigna
     while (!signal.aborted) {
       const item = await reader.read();
       if (item.done) return;
-      buffer += decoder.decode(item.value, { stream: true }).replace(/\r\n/g, "\n");
+      buffer = (buffer + decoder.decode(item.value, { stream: true })).replace(/\r\n/g, "\n");
       let boundary: number;
       while ((boundary = buffer.indexOf("\n\n")) >= 0) {
         const frame = buffer.slice(0, boundary); buffer = buffer.slice(boundary + 2);
-        if (frame.includes("event: access-expired")) throw new ClaimError(401, "customer_access_invalid", "Access expired. Request a new link.");
-        if (frame.includes("event: resync")) { onReset(); return; }
-        const data = frame.split("\n").find((line) => line.startsWith("data: "));
-        if (data && frame.includes("event: claim")) {
-          const event = JSON.parse(data.slice(6));
-          if (event.type === "ClaimChanged" && event.event_contract_version === 1) onEvent(event.sequence);
+        const lines = frame.split("\n");
+        const type = lines.find((line) => line.startsWith("event:"))?.slice(6).trim();
+        if (type === "access-expired") throw new ClaimError(401, "customer_access_invalid", "Access expired. Request a new link.");
+        if (type === "resync") { onReset(); return; }
+        const data = lines.filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
+        if (data && type === "claim") {
+          const sequence = claimEventSequence(JSON.parse(data), expectedClaimId);
+          if (sequence !== null) onEvent(sequence);
         }
       }
     }
