@@ -46,6 +46,38 @@ test("validation, permission, revision and download errors remain real failures"
   }
 });
 
+test("a stalled claims mutation times out and retains an ambiguous operation receipt", async () => {
+  const { memoryOperationStorage, resolvePendingOperation } = await import("./claim-operation.ts");
+  const receipts = memoryOperationStorage();
+  const operation = resolvePendingOperation(receipts, "save", '{"value":"Synthetic"}');
+  const original = AbortSignal.timeout;
+  const deadline = new AbortController();
+  AbortSignal.timeout = (milliseconds) => { assert.equal(milliseconds, 30_000); return deadline.signal; };
+  try {
+    await mockBrowser(async (_url, options) => {
+      assert.ok(options.signal, "Every bounded claims request needs an abort signal");
+      return await new Promise((_resolve, reject) => {
+        options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+        deadline.abort(new DOMException("Deadline exceeded", "TimeoutError"));
+      });
+    }, async () => {
+      await assert.rejects(() => claimRequest(claimBase(), { method: "POST", body: operation.body }), /timed out/i);
+      assert.deepEqual(resolvePendingOperation(receipts, "save", '{"value":"Changed"}'), operation);
+    });
+  } finally { AbortSignal.timeout = original; }
+});
+
+test("caller cancellation remains distinct from a claims request deadline", async () => {
+  const controller = new AbortController();
+  controller.abort(new DOMException("Cancelled", "AbortError"));
+  await mockBrowser(async (_url, options) => {
+    assert.equal(options.signal.aborted, true);
+    throw options.signal.reason;
+  }, async () => {
+    await assert.rejects(() => claimRequest(claimBase(), { signal: controller.signal }), (error) => error.name === "AbortError");
+  });
+});
+
 test("call creation/cancel/reschedule keep server state and actual expected_revision payload", async () => {
   const seen = [];
   await mockBrowser(async (url, options) => { seen.push({ url, body: JSON.parse(options.body) }); assert.ok(options.headers.has("Idempotency-Key")); return Response.json({ call_request_id: "synthetic-request", state: url.endsWith("cancel") ? "ending" : "scheduled", revision: 5 }); }, async () => {

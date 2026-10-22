@@ -5,9 +5,10 @@ import { API_BASE_URL, projectApiPath } from "./api";
 import { claimEventSequence } from "./claims-state";
 
 export type Spec = { id: string; label: string; type: string; customer_editable: boolean; required: boolean; confirmation_required: boolean; confirmation_sources?: string[]; format?: string | null; max_length?: number; allowed_values: string[]; allow_not_applicable: boolean; applicable_when: { field_id: string; equals: Value } | null };
+export type RequirementSpec = { id: string; document_id?: string | null; applicable_when: { field_id: string; equals: Value } | null };
 export type DomainSnapshot = {
   claim: { claim_id: string; claim_reference: string; status: string; revision: number };
-  form: { form_revision: number; schema_version: number; fields: Record<string, Field>; definition: { fields: Spec[] }; requirements: { id: string; label: string; kind: string; status: string }[]; progress: { completed: number; total: number; percent: number; ready_for_review: boolean; blockers: string[] } };
+  form: { form_revision: number; schema_version: number; fields: Record<string, Field>; definition: { fields: Spec[]; requirements?: RequirementSpec[] }; requirements: { id: string; label: string; kind: string; status: string }[]; progress: { completed: number; total: number; percent: number; ready_for_review: boolean; blockers: string[] } };
 };
 export type Snapshot = DomainSnapshot & {
   watermark: number;
@@ -34,7 +35,18 @@ async function claimResponse(url: string, init?: RequestInit, customer = false):
     const token = localStorage.getItem("xymphony_access_token");
     if (token) headers.set("Authorization", `Bearer ${token}`);
   }
-  const response = await fetch(url, { ...init, headers, credentials: "same-origin", cache: "no-store" });
+  // Bound ordinary requests so a stalled connection releases workspace guards.
+  // A timeout is ambiguous: callers retain the original mutation receipt.
+  // SSE has its own long-lived connection/cancellation lifecycle below.
+  const deadline = AbortSignal.timeout(30_000);
+  const signal = init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline;
+  let response: Response;
+  try {
+    response = await fetch(url, { ...init, signal, headers, credentials: "same-origin", cache: "no-store" });
+  } catch (caught) {
+    if (deadline.aborted && !init?.signal?.aborted) throw new Error("The claims request timed out. Its result may be unknown; retry the same operation or refresh saved state.");
+    throw caught;
+  }
   if (!response.ok) {
     const raw = await response.json().catch(() => ({}));
     const body = raw && typeof raw === "object" ? raw : {};

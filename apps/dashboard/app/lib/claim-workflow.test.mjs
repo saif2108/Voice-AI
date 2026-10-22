@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { callCanCancel, callCanReschedule, claimRecordHref, claimSection, claimsAgentBindings, effectiveClaimModel, grantAvailability, nextBusinessTransition, reviewFieldDisplay, reviewMatchesCurrentSnapshot, scheduledInstant, statusLabel } from "./claim-workflow.ts";
+import { callCanCancel, callCanReschedule, claimRecordHref, claimSection, claimsAgentBindings, documentRequirementApplies, effectiveClaimModel, grantAvailability, nextBusinessTransition, reviewFieldDisplay, reviewMatchesCurrentSnapshot, scheduledInstant, statusLabel } from "./claim-workflow.ts";
 import { memoryOperationStorage, resolvePendingOperation } from "./claim-operation.ts";
 import { claimEventSequence } from "./claims-state.ts";
 import { downloadClaimBlob } from "./claim-download.ts";
@@ -121,4 +121,20 @@ test("business completion requires the separate ready_for_review lifecycle stage
   for (const status of ["in_progress", "awaiting_customer_confirmation", "awaiting_documents"]) assert.equal(nextBusinessTransition(status), "ready_for_review");
   assert.equal(nextBusinessTransition("ready_for_review"), "completed");
   for (const status of ["registered", "scheduled", "completed", "cancelled", "customer_confirmed"]) assert.equal(nextBusinessTransition(status), null);
+});
+
+test("conditional evidence waits for saved applicable information, matching the backend condition", () => {
+  const form = { definition: { requirements: [{ id: "photos", document_id: "damagePhotos", applicable_when: null }, { id: "police_report", document_id: "policeReport", applicable_when: { field_id: "incidentType", equals: "Vehicle theft" } }] }, fields: { incidentType: { value: null, status: "pending", revision: 1 } } };
+  assert.equal(documentRequirementApplies(form, "photos"), true);
+  assert.equal(documentRequirementApplies(form, "police_report"), null);
+  assert.equal(documentRequirementApplies(form, "unknown"), null);
+  for (const status of ["pending", "needs_correction", "not_applicable"]) {
+    form.fields.incidentType = { value: "Vehicle theft", status, revision: 2 };
+    assert.equal(documentRequirementApplies(form, "police_report"), null);
+  }
+  form.fields.incidentType = { value: "Vehicle theft", status: "awaiting_confirmation", revision: 3 };
+  assert.equal(documentRequirementApplies(form, "police_report"), true);
+  form.fields.incidentType.value = "Vehicle collision";
+  assert.equal(documentRequirementApplies(form, "police_report"), false);
+  assert.equal(documentRequirementApplies({ ...form, definition: {} }, "photos"), null);
 });

@@ -1,4 +1,16 @@
 /** DTOs mirror claims/contracts.py and telephony/contracts.py. */
+import type { Field, RequirementSpec } from "./claims";
+
+/** Mirror condition_value for presentation; the API still authorizes each upload. */
+export function documentRequirementApplies(form: { definition: { requirements?: RequirementSpec[] }; fields: Record<string, Field> }, id: string): boolean | null {
+  const spec = form.definition.requirements?.find((item) => item.id === id && item.document_id);
+  if (!spec) return null;
+  if (!spec.applicable_when) return true;
+  const field = form.fields[spec.applicable_when.field_id];
+  if (!field || field.value === null || ["pending", "needs_correction", "not_applicable"].includes(field.status)) return null;
+  return field.value === spec.applicable_when.equals;
+}
+
 export type ClaimStatus = "registered" | "scheduled" | "in_progress" | "awaiting_customer_confirmation" | "awaiting_documents" | "ready_for_review" | "completed" | "cancelled";
 export type ClaimRecord = { claim_id: string; claim_reference: string; requester_name: string; claim_type: string; assistance_mode: "immediate" | "scheduled"; scheduled_at: string | null; timezone: string | null; status: ClaimStatus; revision: number; created_at: string; updated_at: string };
 export type CallState = "queued" | "scheduled" | "preparing" | "ready" | "initiating" | "dialing" | "connected" | "ending" | "completed" | "busy" | "no_answer" | "failed" | "cancelled" | "uncertain";

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { claimBase, claimRequest, claimFile, ClaimError, type Snapshot } from "../../lib/claims";
 import { clearPendingOperation, memoryOperationStorage, resolvePendingOperation, type ClaimOperationGate } from "../../lib/claim-operation";
 import { downloadClaimBlob } from "../../lib/claim-download";
-import { reviewFieldDisplay, reviewMatchesCurrentSnapshot } from "../../lib/claim-workflow";
+import { documentRequirementApplies, reviewFieldDisplay, reviewMatchesCurrentSnapshot } from "../../lib/claim-workflow";
 
 type Evidence = { id: string; requirement_id: string; filename: string; size: number; content_hash: string; revision: number; scan_status: string; review_status: string; rejection_code: string | null };
 type Export = { id: string; status: string; claim_revision: number; form_revision: number; current: boolean; error_code: string | null };
@@ -63,7 +63,7 @@ export default function FinalReview({ claimId, snapshot, dirty, operationGate, o
   }
 
   async function upload(requirement: string, file: File | undefined, replaces?: Evidence) {
-    if (!file || !review || submitting.current || review.snapshot.claim_revision !== snapshot.claim.revision || review.snapshot.form_revision !== snapshot.form.form_revision || (operationGate && !operationGate.tryAcquire())) return;
+    if (!file || !review || documentRequirementApplies(snapshot.form, requirement) !== true || submitting.current || review.snapshot.claim_revision !== snapshot.claim.revision || review.snapshot.form_revision !== snapshot.form.form_revision || (operationGate && !operationGate.tryAcquire())) return;
     submitting.current = true;
     onOperationPending?.(true);
     setBusy(true); setError(""); setNotice("Uploading and validating document…");
@@ -115,6 +115,7 @@ export default function FinalReview({ claimId, snapshot, dirty, operationGate, o
     <p>PDF, PNG or JPEG; 5 MiB per file, 20 versions and 40 MiB per claim. Uploading does not mean verified. All downloads require current authorization.</p>
     {review.snapshot.requirements.filter((r) => r.kind === "document").map((requirement) => {
       const active = review.evidence.find((e) => e.requirement_id === requirement.id && e.review_status !== "superseded");
+      const applicable = documentRequirementApplies(snapshot.form, requirement.id);
       return <section key={requirement.id} className="space-y-3 rounded border p-3"><h3 className="font-medium">{requirement.label}: {requirement.status}</h3>
         {active && <><p>{active.filename} · Uploaded · Scan: {active.scan_status} · Review: {active.review_status}{active.rejection_code && ` · ${active.rejection_code}`}</p>
           {active.scan_status === "unavailable" && <p>Malware scanner is unavailable or not configured. This document cannot be accepted until scanning passes.</p>}
@@ -123,7 +124,7 @@ export default function FinalReview({ claimId, snapshot, dirty, operationGate, o
             <form className="flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault(); const data = new FormData(e.currentTarget); void action(`/evidence/${active.id}/review`, { expected_claim_revision: revisions.expected_claim_revision, expected_evidence_revision: active.revision, decision: "rejected", rejection_code: data.get("reason") }); }}><label>Rejection reason<select name="reason" disabled={actionUnavailable} className="border p-2"><option value="unreadable">Unreadable</option><option value="wrong_document">Wrong document</option><option value="incomplete">Incomplete</option><option value="replacement_required">Replacement required</option></select></label><button disabled={actionUnavailable} className="rounded border p-2 disabled:opacity-40">Reject / request replacement</button></form>
             {active.scan_status === "unavailable" && <button disabled={actionUnavailable} className="underline disabled:opacity-40" onClick={() => void action(`/evidence/${active.id}/rescan`, { expected_claim_revision: revisions.expected_claim_revision })}>Retry scan after configuration is restored</button>}</div>}
         </>}
-        {requirement.status !== "not_applicable" && review.permissions.can_upload && <label className="block">{active ? "Replace document" : "Upload document"}<input className="block" type="file" accept="application/pdf,image/png,image/jpeg" disabled={busy || operationPending || !matchesCurrentSnapshot} onChange={(e) => { void upload(requirement.id, e.target.files?.[0], active); e.target.value = ""; }} /></label>}
+        {requirement.status !== "not_applicable" && review.permissions.can_upload && <><label className="block">{active ? "Replace document" : "Upload document"}<input className="block" type="file" accept="application/pdf,image/png,image/jpeg" disabled={busy || operationPending || !matchesCurrentSnapshot || applicable !== true} onChange={(e) => { void upload(requirement.id, e.target.files?.[0], active); e.target.value = ""; }} /></label>{applicable !== true && <p role="status">{applicable === null ? "Save the related claim information before uploading; this document's applicability is not yet established." : "This document does not apply to the saved claim information."}</p>}</>}
         <details><summary>Document history</summary>{review.evidence.filter((e) => e.requirement_id === requirement.id).map((e) => <p key={e.id}>{e.filename} · revision {e.revision} · {e.scan_status} · {e.review_status}</p>)}</details>
       </section>;
     })}
