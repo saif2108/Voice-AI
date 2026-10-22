@@ -12,10 +12,11 @@ from xymphony_providers.assemblyai_stt import AssemblyAISTTProvider
 from xymphony_providers.elevenlabs_tts import ElevenLabsTTSProvider
 from xymphony_providers.groq_llm import GroqLLMProvider
 from xymphony_providers.openai_llm import OpenAILLMProvider
+from xymphony_providers.sarvam_tts import SarvamTTSProvider
 
 _LLM_SUPPORTED = frozenset({"openai", "groq"})
 _STT_SUPPORTED = frozenset({"assemblyai"})
-_TTS_SUPPORTED = frozenset({"elevenlabs"})
+_TTS_SUPPORTED = frozenset({"elevenlabs", "sarvam"})
 _LLM_ALIASES = {"openai_compatible": "openai"}
 
 
@@ -73,6 +74,8 @@ def create_tts_provider(provider_key: str, *, voice_ref: str) -> TTSProvider:
             provider_key=provider_key,
             retryable=False,
         )
+    if provider_key == "sarvam":
+        return SarvamTTSProvider(api_key=os.getenv("SARVAM_API_KEY", ""))
     if provider_key == "elevenlabs":
         api_key = os.getenv("ELEVENLABS_API_KEY", "")
         configured_voice = os.getenv("ELEVENLABS_VOICE_ID", voice_ref)

@@ -353,7 +353,12 @@ def runtime_configs_from_version(
         TTSRuntimeConfig(
             provider_key=version.tts.provider_key,
             voice_ref=version.tts.voice_ref,
-            params={**version.tts.params, "language_code": version.locale.split("-")[0].lower()},
+            params={
+                **version.tts.params,
+                "language_code": (
+                    version.locale if "-" in version.locale else version.locale + "-IN"
+                ) if version.tts.provider_key == "sarvam" else version.locale.split("-")[0].lower(),
+            },
         ),
     )
 

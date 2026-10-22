@@ -3,6 +3,8 @@
 
 import { getProjectId, pagedItems, responseError } from "../../../lib/api";
 import { claimsAgentBindings, effectiveClaimModel, type ClaimAgentConfig } from "../../../lib/claim-workflow";
+import TtsSettings from "../../../components/tts-settings";
+import { ttsError } from "../../../lib/tts-config";
 import { CONVERSATION_LANGUAGES } from "../../../lib/languages";
 
 import Link from "next/link";
@@ -25,6 +27,7 @@ const DEFAULT_FORM = {
   sttModel: "universal-streaming",
   ttsProvider: "elevenlabs",
   ttsVoice: "voice_default",
+  ttsParams: {} as Record<string, unknown>,
   claimToolEnabled: false,
 };
 
@@ -142,6 +145,7 @@ export default function AgentOverviewPage() {
         sttModel: latestVersion?.stt?.model ?? DEFAULT_FORM.sttModel,
         ttsProvider: latestVersion?.tts?.provider_key ?? DEFAULT_FORM.ttsProvider,
         ttsVoice: latestVersion?.tts?.voice_ref ?? DEFAULT_FORM.ttsVoice,
+        ttsParams: latestVersion?.tts?.params ?? {},
         claimToolEnabled: latestVersion?.tools?.some((tool) => tool.tool_name === "propose_claim_fields" && tool.enabled) ?? false,
       };
 
@@ -236,6 +240,8 @@ export default function AgentOverviewPage() {
       return;
     }
 
+    const voiceError = ttsError({ provider_key: form.ttsProvider, voice_ref: form.ttsVoice, params: form.ttsParams }, form.locale);
+    if (voiceError) { setError(voiceError); return; }
     setSaving(true);
     setError("");
     setSuccess("");
@@ -273,7 +279,7 @@ export default function AgentOverviewPage() {
         tts: {
           provider_key: form.ttsProvider,
           voice_ref: form.ttsVoice.trim(),
-          params: (draftVersion ?? versions[0])?.tts?.params ?? {},
+          params: form.ttsParams,
         },
       };
 
@@ -615,28 +621,8 @@ export default function AgentOverviewPage() {
                 />
               </div>
 
-              <div>
-                <label className="mb-2 block text-[12px] font-medium text-neutral-700">
-                  TTS provider
-                </label>
-                <select
-                  value={form.ttsProvider}
-                  onChange={(event) => updateForm("ttsProvider", event.target.value)}
-                  className="h-10 w-full rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
-                >
-                  <option value="elevenlabs">ElevenLabs</option>
-                </select>
-              </div>
-
               <div className="lg:col-span-2">
-                <label className="mb-2 block text-[12px] font-medium text-neutral-700">
-                  TTS voice reference
-                </label>
-                <input
-                  value={form.ttsVoice}
-                  onChange={(event) => updateForm("ttsVoice", event.target.value)}
-                  className="h-10 w-full rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
-                />
+                <TtsSettings value={{ provider_key: form.ttsProvider, voice_ref: form.ttsVoice, params: form.ttsParams }} locale={form.locale} onChange={(selection) => setForm((current) => ({ ...current, ttsProvider: selection.provider_key, ttsVoice: selection.voice_ref, ttsParams: selection.params }))} />
               </div>
             </div>
           </div>

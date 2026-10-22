@@ -12,6 +12,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validato
 from xymphony_contracts.enums import AgentStatus, AgentVersionStatus
 from xymphony_contracts.intelligence import IntelligencePolicy
 from xymphony_contracts.providers import AgentToolBinding, LLMBinding, STTBinding, TTSBinding
+from xymphony_contracts.sarvam import validate_sarvam
 
 
 class Agent(BaseModel):
@@ -92,6 +93,8 @@ class AgentVersion(BaseModel):
 
     @model_validator(mode="after")
     def published_requires_timestamp(self) -> AgentVersion:
+        if self.tts.provider_key == "sarvam":
+            validate_sarvam(self.tts.voice_ref, self.tts.params, locale=self.locale)
         _require_aware(self.created_at, "created_at")
         if self.published_at is not None:
             _require_aware(self.published_at, "published_at")

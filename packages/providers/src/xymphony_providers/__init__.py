@@ -12,6 +12,7 @@ from xymphony_providers.registry import (
     create_stt_provider,
     create_tts_provider,
 )
+from xymphony_providers.sarvam_tts import SarvamTTSProvider
 
 __all__ = [
     "AssemblyAISTTProvider",
@@ -21,6 +22,7 @@ __all__ = [
     "FakeTTSProvider",
     "GroqLLMProvider",
     "OpenAILLMProvider",
+    "SarvamTTSProvider",
     "create_llm_provider",
     "create_stt_provider",
     "create_tts_provider",

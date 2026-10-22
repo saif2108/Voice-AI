@@ -2,11 +2,14 @@
 
 from json import dumps
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
+
+from xymphony_contracts.sarvam import V3_SPEAKERS, V4_SPEAKERS, validate_sarvam
 
 _SECRET_PARAM_NAMES = frozenset(
     {
         "api_key",
+        "api_subscription_key",
         "apikey",
         "secret",
         "password",
@@ -80,6 +83,17 @@ class TTSBinding(FrozenModel):
     provider_key: str = Field(pattern=PROVIDER_KEY_PATTERN)
     voice_ref: str = Field(min_length=1, max_length=256)
     params: dict[str, JsonValue] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_provider_selection(self) -> "TTSBinding":
+        if self.provider_key == "sarvam":
+            validate_sarvam(self.voice_ref, self.params)
+        elif self.provider_key == "elevenlabs" and (
+            str(self.params.get("model_id", "")).startswith("bulbul:")
+            or self.voice_ref in V3_SPEAKERS | V4_SPEAKERS
+        ):
+            raise ValueError("Sarvam models and speakers cannot be used with ElevenLabs")
+        return self
 
     @field_validator("params")
     @classmethod

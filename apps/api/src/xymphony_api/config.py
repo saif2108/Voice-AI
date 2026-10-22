@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     openai_api_key: str | None = Field(default=None, repr=False)
     assemblyai_api_key: str | None = Field(default=None, repr=False)
     elevenlabs_api_key: str | None = Field(default=None, repr=False)
+    sarvam_api_key: str | None = Field(default=None, repr=False)
     dev_routes_enabled: bool | None = None
     db_pool_size: int = Field(default=5, ge=1, le=100)
     db_max_overflow: int = Field(default=5, ge=0, le=100)
@@ -45,7 +46,13 @@ class Settings(BaseSettings):
     embedding_model: Literal["BAAI/bge-small-en-v1.5"] = "BAAI/bge-small-en-v1.5"
     embedding_revision: str = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
     provider_concurrency: dict[str, int] = Field(
-        default_factory=lambda: {"groq": 4, "openai": 4, "assemblyai": 2, "elevenlabs": 2}
+        default_factory=lambda: {
+            "groq": 4,
+            "openai": 4,
+            "assemblyai": 2,
+            "elevenlabs": 2,
+            "sarvam": 2,
+        }
     )
     provider_deadline_seconds: float = Field(default=60, ge=1, le=120)
     provider_cooldown_seconds: int = Field(default=30, ge=1, le=300)
@@ -112,9 +119,11 @@ class Settings(BaseSettings):
             if provider not in credentials or not credentials[provider]:
                 raise ValueError("an enabled LLM provider is unsupported or missing credentials")
         if self.voice_enabled and not (
-            self.livekit_configured and self.assemblyai_api_key and self.elevenlabs_api_key
+            self.livekit_configured
+            and self.assemblyai_api_key
+            and (self.elevenlabs_api_key or self.sarvam_api_key)
         ):
-            raise ValueError("voice requires LiveKit, AssemblyAI and ElevenLabs credentials")
+            raise ValueError("voice requires LiveKit, AssemblyAI and a supported TTS credential")
         return self
 
     @property

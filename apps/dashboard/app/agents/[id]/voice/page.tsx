@@ -1,21 +1,15 @@
 "use client";
 
-import { getProjectId, pagedItems } from "../../../lib/api";
+import TtsSettings from "../../../components/tts-settings";
+import { changeTtsProvider, ttsError, type TtsSelection } from "../../../lib/tts-config";
+
+import { getProjectId, pagedItems, responseError } from "../../../lib/api";
 
 import { useParams } from "next/navigation";
 import { FormEvent, useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Loader2, Volume2, Mic, Sliders } from "lucide-react";
+import { CheckCircle2, Loader2, Volume2, Mic } from "lucide-react";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
-
-const ELEVENLABS_PRESET_VOICES = [
-  { id: "voice_default", name: "Default Voice", gender: "Neutral", style: "Conversational" },
-  { id: "21m00Tcm4TlvDq8ikWAM", name: "Rachel", gender: "Female", style: "Calm & Professional" },
-  { id: "ErXwobaYiN019PkySvjV", name: "Antoni", gender: "Male", style: "Warm & Engaging" },
-  { id: "pNInz6obpgDQGcFmaJgB", name: "Adam", gender: "Male", style: "Deep & Authoritative" },
-  { id: "EXAVITQu4vr4xnSDxMaL", name: "Bella", gender: "Female", style: "Dynamic & Friendly" },
-  { id: "yoZ06aMxZJJ28mfd3POQ", name: "Sam", gender: "Male", style: "Casual & Approachable" },
-];
 
 type AgentVersion = {
   id: string;
@@ -23,6 +17,9 @@ type AgentVersion = {
   instructions: string;
   personality: string;
   locale: string;
+  require_knowledge?: boolean;
+  intelligence?: unknown;
+  tools?: unknown[];
   llm?: {
     provider_key?: string;
     model?: string;
@@ -53,12 +50,7 @@ export default function VoicePage() {
   // Form state
   const [sttProvider, setSttProvider] = useState("assemblyai");
   const [sttModel, setSttModel] = useState("universal-streaming");
-  const [ttsProvider, setTtsProvider] = useState("elevenlabs");
-  const [ttsVoice, setTtsVoice] = useState("voice_default");
-  const [customVoice, setCustomVoice] = useState("");
-  const [ttsModelId, setTtsModelId] = useState("eleven_flash_v2");
-  const [ttsSpeed, setTtsSpeed] = useState(0.85);
-  const [outputFormat, setOutputFormat] = useState("pcm_16000");
+  const [tts, setTts] = useState<TtsSelection>(changeTtsProvider("elevenlabs"));
 
   const loadData = useCallback(async () => {
     if (!agentId) return;
@@ -79,25 +71,11 @@ export default function VoicePage() {
         setCurrentVersion(version);
         if (version.stt?.provider_key) setSttProvider(version.stt.provider_key);
         if (version.stt?.model) setSttModel(version.stt.model);
-        if (version.tts?.provider_key) setTtsProvider(version.tts.provider_key);
-        if (version.tts?.voice_ref) {
-          setTtsVoice(version.tts.voice_ref);
-          const isPreset = ELEVENLABS_PRESET_VOICES.some(
-            (v) => v.id === version.tts?.voice_ref
-          );
-          if (!isPreset && version.tts.voice_ref !== "voice_default") {
-            setCustomVoice(version.tts.voice_ref);
-          }
-        }
-        if (version.tts?.params?.model_id && typeof version.tts.params.model_id === "string") {
-          setTtsModelId(version.tts.params.model_id);
-        }
-        if (typeof version.tts?.params?.speed === "number") {
-          setTtsSpeed(version.tts.params.speed);
-        }
-        if (version.tts?.params?.output_format && typeof version.tts.params.output_format === "string") {
-          setOutputFormat(version.tts.params.output_format);
-        }
+        if (version.tts?.provider_key) setTts({
+          provider_key: version.tts.provider_key,
+          voice_ref: version.tts.voice_ref ?? "voice_default",
+          params: version.tts.params ?? {},
+        });
       }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Error loading configuration");
@@ -118,12 +96,8 @@ export default function VoicePage() {
     setError("");
     setSuccess("");
 
-    const effectiveVoiceRef = customVoice.trim() ? customVoice.trim() : ttsVoice;
-
-    const ttsParams: Record<string, unknown> = {};
-    if (ttsModelId.trim()) ttsParams.model_id = ttsModelId.trim();
-    ttsParams.speed = ttsSpeed;
-    if (outputFormat.trim()) ttsParams.output_format = outputFormat.trim();
+    const validation = ttsError(tts, currentVersion?.locale ?? "en");
+    if (validation) { setError(validation); setSaving(false); return; }
 
     try {
       if (currentVersion?.id && currentVersion.status === "draft") {
@@ -137,19 +111,15 @@ export default function VoicePage() {
               stt: {
                 provider_key: sttProvider,
                 model: sttModel.trim(),
-                params: {},
+                params: currentVersion?.stt?.params ?? {},
               },
-              tts: {
-                provider_key: ttsProvider,
-                voice_ref: effectiveVoiceRef,
-                params: ttsParams,
-              },
+              tts,
             }),
           }
         );
 
         if (!response.ok) {
-          throw new Error(`Failed to update voice configuration (${response.status})`);
+          throw await responseError(response);
         }
       } else {
         // Create new draft version
@@ -162,6 +132,9 @@ export default function VoicePage() {
               instructions: currentVersion?.instructions || "You are a helpful voice assistant.",
               personality: currentVersion?.personality || "Clear and professional.",
               locale: currentVersion?.locale || "en",
+              require_knowledge: currentVersion?.require_knowledge ?? false,
+              intelligence: currentVersion?.intelligence ?? null,
+              tools: currentVersion?.tools ?? [],
               llm: currentVersion?.llm ?? {
                 provider_key: "openai",
                 model: "gpt-4o-mini",
@@ -170,19 +143,15 @@ export default function VoicePage() {
               stt: {
                 provider_key: sttProvider,
                 model: sttModel.trim(),
-                params: {},
+                params: currentVersion?.stt?.params ?? {},
               },
-              tts: {
-                provider_key: ttsProvider,
-                voice_ref: effectiveVoiceRef,
-                params: ttsParams,
-              },
+              tts,
             }),
           }
         );
 
         if (!response.ok) {
-          throw new Error(`Failed to create version (${response.status})`);
+          throw await responseError(response);
         }
       }
 
@@ -239,125 +208,7 @@ export default function VoicePage() {
               </div>
             </div>
 
-            <div className="grid gap-6 sm:grid-cols-2">
-              <div>
-                <label className="mb-2 block text-[12px] font-medium text-neutral-700">
-                  TTS Provider
-                </label>
-                <select
-                  value={ttsProvider}
-                  onChange={(e) => setTtsProvider(e.target.value)}
-                  className="h-10 w-full rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
-                >
-                  <option value="elevenlabs">ElevenLabs (Streaming)</option>
-                </select>
-                <p className="mt-1.5 text-[11px] text-neutral-400">
-                  High-fidelity neural streaming synthesis.
-                </p>
-              </div>
-
-              <div>
-                <label className="mb-2 block text-[12px] font-medium text-neutral-700">
-                  Model ID
-                </label>
-                <select
-                  value={ttsModelId}
-                  onChange={(e) => setTtsModelId(e.target.value)}
-                  className="h-10 w-full rounded-lg border border-neutral-300 bg-white px-3 text-[13px] outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
-                >
-                  <option value="eleven_flash_v2">eleven_flash_v2 (Ultra-low latency)</option>
-                  <option value="eleven_turbo_v2_5">eleven_turbo_v2_5 (Balanced)</option>
-                  <option value="eleven_multilingual_v2">eleven_multilingual_v2 (Multi-language)</option>
-                </select>
-              </div>
-
-              <div>
-                <label htmlFor="tts-speed" className="mb-2 block text-[12px] font-medium text-neutral-700">
-                  Speaking speed <span className="font-normal text-neutral-500">{ttsSpeed.toFixed(2)}×</span>
-                </label>
-                <input
-                  id="tts-speed"
-                  type="range"
-                  min="0.75"
-                  max="1.15"
-                  step="0.05"
-                  value={ttsSpeed}
-                  onChange={(event) => setTtsSpeed(Number(event.target.value))}
-                  className="h-10 w-full accent-neutral-950"
-                />
-                <p className="mt-1.5 text-[11px] text-neutral-400">
-                  Lower the speed for clearer spoken replies.
-                </p>
-              </div>
-            </div>
-
-            {/* Voices Grid */}
-            <div className="mt-6">
-              <label className="mb-2 block text-[12px] font-medium text-neutral-700">
-                Select Voice Preset
-              </label>
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {ELEVENLABS_PRESET_VOICES.map((preset) => {
-                  const isSelected = ttsVoice === preset.id && !customVoice.trim();
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      onClick={() => {
-                        setTtsVoice(preset.id);
-                        setCustomVoice("");
-                      }}
-                      className={`flex flex-col items-start rounded-lg border p-3.5 text-left transition-all ${
-                        isSelected
-                          ? "border-neutral-950 bg-neutral-50 ring-1 ring-neutral-950"
-                          : "border-neutral-200 bg-white hover:border-neutral-300 hover:bg-neutral-50/50"
-                      }`}
-                    >
-                      <div className="flex w-full items-center justify-between">
-                        <span className="text-[13px] font-medium text-neutral-900">
-                          {preset.name}
-                        </span>
-                        <span className="rounded bg-neutral-100 px-1.5 py-0.5 text-[10px] text-neutral-600">
-                          {preset.gender}
-                        </span>
-                      </div>
-                      <span className="mt-1 text-[11px] text-neutral-400">
-                        {preset.style}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Custom Voice Ref */}
-            <div className="mt-5">
-              <label className="mb-2 block text-[12px] font-medium text-neutral-700">
-                Custom ElevenLabs Voice ID (Optional)
-              </label>
-              <input
-                type="text"
-                placeholder="Enter custom ElevenLabs Voice ID..."
-                value={customVoice}
-                onChange={(e) => setCustomVoice(e.target.value)}
-                className="h-10 w-full rounded-lg border border-neutral-300 bg-white px-3 text-[13px] font-mono outline-none focus:border-neutral-500 focus:ring-2 focus:ring-neutral-100"
-              />
-              <p className="mt-1.5 text-[11px] text-neutral-400">
-                Provide a custom ElevenLabs Voice ID from your ElevenLabs Voice Lab if you wish to override presets.
-              </p>
-            </div>
-
-            <div className="mt-5 border-t border-neutral-100 pt-4">
-              <div className="flex items-center gap-2">
-                <Sliders className="h-3.5 w-3.5 text-neutral-400" />
-                <span className="text-[11px] font-medium text-neutral-500 uppercase tracking-wider">
-                  Audio Output Format:
-                </span>
-                <span className="text-[11px] font-mono text-neutral-700">
-                  {outputFormat} (16kHz 16-bit PCM for LiveKit bridge)
-                </span>
-              </div>
-            </div>
+            <TtsSettings value={tts} locale={currentVersion?.locale ?? "en"} onChange={setTts} />
           </div>
 
           {/* STT Card */}

@@ -65,6 +65,7 @@ from xymphony_contracts import (
     SessionStatus,
     ToolDefinition,
 )
+from xymphony_contracts.sarvam import validate_sarvam
 from xymphony_contracts.session import Session as SessionContract
 from xymphony_contracts.workflow import WorkflowGraph, WorkflowNodeType
 from xymphony_providers.groq_llm import groq_model_available
@@ -183,6 +184,13 @@ class AgentService:
         intelligence = body.intelligence
         if "intelligence" not in body.model_fields_set and previous is not None:
             intelligence = version_to_contract(previous).intelligence
+        if body.tts.provider_key == "sarvam":
+            try:
+                validate_sarvam(body.tts.voice_ref, body.tts.params, locale=body.locale)
+            except ValueError as exc:
+                raise AppError(
+                    code="invalid_tts_configuration", message=str(exc), status_code=422
+                ) from None
         snapshot = AgentVersion(
             id=uuid4(),
             organization_id=project.organization_id,
@@ -316,6 +324,13 @@ class AgentService:
             }
         ).with_config_hash()
         assert updated.config_hash is not None
+        if updated.tts.provider_key == "sarvam":
+            try:
+                validate_sarvam(updated.tts.voice_ref, updated.tts.params, locale=updated.locale)
+            except ValueError as exc:
+                raise AppError(
+                    code="invalid_tts_configuration", message=str(exc), status_code=422
+                ) from None
         row.instructions = updated.instructions
         row.personality = updated.personality
         row.require_knowledge = updated.require_knowledge

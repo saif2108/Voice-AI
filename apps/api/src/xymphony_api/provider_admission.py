@@ -155,7 +155,7 @@ class ProviderAdmission:
 def admitted(provider: Any) -> Any:
     # Test adapters are explicitly injected; production providers are always
     # admitted across HTTP, evaluations and voice processes.
-    if provider.provider_key in {"groq", "openai", "assemblyai", "elevenlabs"}:
+    if provider.provider_key in {"groq", "openai", "assemblyai", "elevenlabs", "sarvam"}:
         settings = get_settings()
         enabled = {
             "openai" if key == "openai_compatible" else key
