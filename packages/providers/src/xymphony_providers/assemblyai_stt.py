@@ -132,7 +132,18 @@ class AssemblyAISTTProvider:
                 send_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await send_task
-            await asyncio.wait_for(session.close(), 10)
+            # Closing must survive cancellation of the turn that owns this stream.
+            # Otherwise a new utterance can open while the old socket is still live.
+            cleanup = asyncio.create_task(session.close())
+            try:
+                await asyncio.wait_for(asyncio.shield(cleanup), 10)
+            except asyncio.CancelledError:
+                await asyncio.wait_for(asyncio.shield(cleanup), 10)
+                raise
+            finally:
+                if not cleanup.done():
+                    cleanup.cancel()
+                    await asyncio.gather(cleanup, return_exceptions=True)
 
 
 class _AssemblyAISession:
@@ -154,7 +165,7 @@ class _AssemblyAISession:
         speech_model = _resolve_speech_model(model)
 
         self._client = AsyncRealTimeTranscriber(
-            RealTimeTranscriberOptions(),
+            RealTimeTranscriberOptions(connect_timeout=15, max_connection_retries=0),
             api_key=self._api_key,
         )
 
@@ -174,7 +185,11 @@ class _AssemblyAISession:
             )
 
         async def on_error(_client: Any, event: Any) -> None:
-            message = getattr(event, "error", None) or "provider error"
+            message = (
+                getattr(event, "message", None)
+                or getattr(event, "error", None)
+                or (str(event) if isinstance(event, (BaseException, str)) else "provider error")
+            )
             # SDK callbacks run in their own task. Queue the error so the
             # runtime consumer receives it instead of silently ending STT.
             await self._queue.put(_normalize_assemblyai_error(Exception(str(message))))
@@ -220,7 +235,9 @@ class _AssemblyAISession:
         self._client = None
         if client is not None:
             # SDK disconnect also releases its HTTP pool after a failed connect.
-            await client.disconnect(terminate=self._connected)
+            # finish() owns graceful termination and final transcripts. Cleanup
+            # must close immediately, not wait for a second server termination.
+            await client.disconnect(terminate=False)
         self._connected = False
 
 
@@ -254,19 +271,21 @@ def _optional_confidence(event: Any) -> float | None:
 
 def _normalize_assemblyai_error(exc: Exception) -> ProviderError:
     message = str(exc).lower()
+    # AssemblyAI prefixes concurrency errors with "Unauthorized Connection".
+    # Account capacity is not an invalid API key.
+    if "429" in message or "rate limit" in message or "too many concurrent" in message:
+        return ProviderError(
+            code=ProviderErrorCode.RATE_LIMIT,
+            message="Speech recognition account is at its concurrent-session limit",
+            provider_key=_ASSEMBLYAI_PROVIDER_KEY,
+            retryable=True,
+        )
     if "401" in message or "unauthorized" in message or "authentication" in message:
         return ProviderError(
             code=ProviderErrorCode.AUTH,
             message="authentication failed",
             provider_key=_ASSEMBLYAI_PROVIDER_KEY,
             retryable=False,
-        )
-    if "429" in message or "rate limit" in message or "too many concurrent" in message:
-        return ProviderError(
-            code=ProviderErrorCode.RATE_LIMIT,
-            message="rate limit exceeded",
-            provider_key=_ASSEMBLYAI_PROVIDER_KEY,
-            retryable=True,
         )
     if isinstance(exc, TimeoutError) or "timeout" in message or "connection" in message:
         return ProviderError(

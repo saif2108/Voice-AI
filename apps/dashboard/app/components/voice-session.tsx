@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, Loader2, Mic, MicOff, Volume2 } from "lucide-react";
 import type { Room as LiveKitRoom, RemoteTrack } from "livekit-client";
 import { API_BASE_URL, getProjectId, responseError } from "../lib/api";
+import { armVoiceTurnWatchdog } from "../lib/voice-watchdog";
 
 type VoicePhase = "idle" | "connecting" | "listening" | "transcribing" | "processing" | "speaking" | "disconnecting" | "error";
 type VoiceToken = { url: string; room_name: string; identity: string; token: string };
@@ -175,15 +176,9 @@ export default function VoiceSession({
       let microphoneReady = false;
       const watchTurn = (stage: string, milliseconds: number) => {
         clearTurnTimer();
-        turnTimer.current = setTimeout(() => {
-          if (generation.current !== attempt) return;
-          void stop().then(() => {
-            if (mounted.current) {
-              setError(`Voice ${stage} timed out. Start voice again to reconnect; your saved conversation is retained.`);
-              setPhase("error");
-            }
-          });
-        }, milliseconds);
+        turnTimer.current = armVoiceTurnWatchdog(
+          stage, milliseconds, () => generation.current === attempt && mounted.current, setError,
+        );
       };
 
       const ready = () => {
@@ -292,6 +287,7 @@ export default function VoiceSession({
           .then(async (statusResponse) => {
             if (!statusResponse.ok || generation.current !== attempt) return;
             const session: { status?: string; error_code?: string } = await statusResponse.json();
+            if (generation.current !== attempt || roomRef.current !== room) return;
             if (session.status !== "failed" && session.status !== "completed" && session.status !== "terminated" && session.status !== "paused") return;
             clearWorkerTimer();
             await disconnect();

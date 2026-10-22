@@ -211,6 +211,10 @@ class RuntimeMediaBridge:
             self._runtime_events.append(event)
             for handler in self._runtime_event_handlers:
                 handler(event)
+            if event.type == EventType.AGENT_INTERRUPTED:
+                clear = getattr(self._transport, "clear_audio_output", None)
+                if callable(clear):
+                    clear()
             if event.type == EventType.TTS_CHUNK:
                 self._pending_tts_output = self._track_task(
                     asyncio.create_task(self._publish_tts_output(event))
@@ -458,7 +462,7 @@ class RuntimeMediaBridge:
             # a turn. Only a transport speech-start boundary may begin another turn.
             return
 
-        logger.info(
+        logger.debug(
             "bridge_audio_frame_received",
             extra={
                 "session_id": str(self._runtime.context.session_id),

@@ -47,6 +47,8 @@ class LiveKitMediaTransport:
         self._disconnect_event = asyncio.Event()
         self._handlers_registered = False
         self._audio_tasks: dict[str, asyncio.Task[None]] = {}
+        self._speech_tasks: set[asyncio.Task[None]] = set()
+        self._audio_stopping = False
         self._audio_source: rtc.AudioSource | None = None
         self._local_audio_track: rtc.LocalAudioTrack | None = None
         self._output_sample_rate_hz = 16_000
@@ -182,6 +184,11 @@ class LiveKitMediaTransport:
                 )
                 return
             raise
+
+    def clear_audio_output(self) -> None:
+        """Drop queued assistant audio immediately on a real user interruption."""
+        if self._audio_source is not None:
+            self._audio_source.clear_queue()
 
     async def publish_runtime_event(self, payload: dict[str, str | bool]) -> None:
         """Send a small, session-scoped status event to browser participants."""
@@ -335,13 +342,16 @@ class LiveKitMediaTransport:
                     pending_frames.clear()
 
                 if ended:
-                    await self._emit_audio_input(
+                    self._schedule_speech_end(
                         TransportAudioInputEvent(
                             kind=TransportAudioInputKind.ENDED,
                             participant_identity=identity,
                             room_name=room_name,
                         )
                     )
+                    # Let finalization consume the end boundary, then keep draining
+                    # live microphone frames while STT/LLM/TTS work is in flight.
+                    await asyncio.sleep(0)
                     logger.info(
                         "livekit_user_speech_ended",
                         extra={"participant": identity, "room": room_name},
@@ -358,27 +368,61 @@ class LiveKitMediaTransport:
             )
         finally:
             if detector.active:
-                await self._emit_audio_input(
+                self._schedule_speech_end(
                     TransportAudioInputEvent(
                         kind=TransportAudioInputKind.ENDED,
                         participant_identity=identity,
                         room_name=room_name,
                     )
                 )
+                await asyncio.sleep(0)
                 logger.info(
                     "livekit_user_speech_ended_on_track_close",
                     extra={"participant": identity, "room": room_name},
                 )
 
     async def _cancel_audio_tasks(self) -> None:
-        tasks = list(self._audio_tasks.values())
+        self._audio_stopping = True
+        tasks = list(self._audio_tasks.values()) + list(self._speech_tasks)
         self._audio_tasks.clear()
+        self._speech_tasks.clear()
         for task in tasks:
             if task.done():
                 continue
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            self._audio_stopping = False
+
+    def _schedule_speech_end(self, event: TransportAudioInputEvent) -> None:
+        # Speech completion includes the entire assistant response. Awaiting it
+        # inside AudioStream blocks microphone consumption and replays stale audio.
+        if self._audio_stopping:
+            return
+        if len(self._speech_tasks) >= 8:
+            raise RuntimeError("Speech processing capacity exceeded")
+
+        async def finish() -> None:
+            try:
+                await self._emit_audio_input(event)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await self._emit_error(
+                    "audio_ingestion_failed", "Speech processing failed", retryable=False
+                )
+
+        task = asyncio.create_task(finish())
+        self._speech_tasks.add(task)
+
+        def completed(task: asyncio.Task[None]) -> None:
+            self._speech_tasks.discard(task)
+            if not task.cancelled() and task.exception() is not None:
+                logger.warning("livekit_speech_completion_failed")
+
+        task.add_done_callback(completed)
 
     async def _handle_room_disconnected(self) -> None:
         await self._cancel_audio_tasks()

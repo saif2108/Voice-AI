@@ -120,6 +120,17 @@ _STT_FINALIZE_TIMEOUT_SECONDS = 15.0
 EventListener = Callable[[Event], None]
 
 
+@contextlib.asynccontextmanager
+async def _closing_provider_stream[T](stream: AsyncIterator[T]) -> AsyncIterator[AsyncIterator[T]]:
+    """Release provider connections before cancellation/fallback starts another stream."""
+    try:
+        yield stream
+    finally:
+        close = getattr(stream, "aclose", None)
+        if callable(close):
+            await close()
+
+
 class AgentRuntime:
     """Orchestrates turns and runtime events without provider adapters."""
 
@@ -1669,26 +1680,29 @@ class AgentRuntime:
                         attributes={"provider": request.provider_key, "model": request.model},
                     ):
                         await self.assert_execution_owner()
-                        async for chunk in self._llm_provider.stream(request, cancel=cancel):
-                            if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
-                                return None
-                            if chunk.delta:
-                                output_chars += len(chunk.delta)
-                                if output_chars > 32768:
-                                    raise RuntimeError("Language model output limit exceeded")
-                                full_text_parts.append(chunk.delta)
-                                if not strict_grounding:
-                                    self.admit_event(
-                                        llm_token_event(
-                                            self._context, turn_id=turn.id, delta=chunk.delta
+                        async with _closing_provider_stream(
+                            self._llm_provider.stream(request, cancel=cancel)
+                        ) as provider_stream:
+                            async for chunk in provider_stream:
+                                if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
+                                    return None
+                                if chunk.delta:
+                                    output_chars += len(chunk.delta)
+                                    if output_chars > 32768:
+                                        raise RuntimeError("Language model output limit exceeded")
+                                    full_text_parts.append(chunk.delta)
+                                    if not strict_grounding:
+                                        self.admit_event(
+                                            llm_token_event(
+                                                self._context, turn_id=turn.id, delta=chunk.delta
+                                            )
                                         )
-                                    )
-                            if chunk.finish_reason:
-                                finish_reason = chunk.finish_reason
-                            if chunk.tool_calls:
-                                if len(accumulated_tool_calls) + len(chunk.tool_calls) > 16:
-                                    raise RuntimeError("Tool call limit exceeded")
-                                accumulated_tool_calls.extend(chunk.tool_calls)
+                                if chunk.finish_reason:
+                                    finish_reason = chunk.finish_reason
+                                if chunk.tool_calls:
+                                    if len(accumulated_tool_calls) + len(chunk.tool_calls) > 16:
+                                        raise RuntimeError("Tool call limit exceeded")
+                                    accumulated_tool_calls.extend(chunk.tool_calls)
                 finally:
                     self._context.provider_call_id = None
             except ProviderError as exc:
@@ -1936,14 +1950,16 @@ class AgentRuntime:
             recorder=self._operation_recorder,
             turn_id=turn.id,
             attributes={"provider": self._tts_config.provider_key if self._tts_config else "none"},
-        ):
-            await self._run_tts_stream_impl(turn, text, cancel)
+        ) as outcome:
+            await self._run_tts_stream_impl(turn, text, cancel, outcome=outcome)
 
     async def _run_tts_stream_impl(
         self,
         turn: RuntimeTurn,
         text: str,
         cancel: EventCancellationToken,
+        *,
+        outcome: ObservationOutcome,
     ) -> None:
         await self.assert_execution_owner()
         if self._tts_provider is None or self._tts_config is None:
@@ -1968,25 +1984,28 @@ class AgentRuntime:
         )
 
         try:
-            async for chunk in self._tts_provider.stream(request, cancel=cancel):
-                if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
-                    return
-                text_range = None
-                if chunk.text_range is not None:
-                    text_range = TextRange(
-                        start=chunk.text_range.start,
-                        end=chunk.text_range.end,
+            async with _closing_provider_stream(
+                self._tts_provider.stream(request, cancel=cancel)
+            ) as provider_stream:
+                async for chunk in provider_stream:
+                    if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
+                        return
+                    text_range = None
+                    if chunk.text_range is not None:
+                        text_range = TextRange(
+                            start=chunk.text_range.start,
+                            end=chunk.text_range.end,
+                        )
+                    self.admit_event(
+                        tts_chunk_event(
+                            self._context,
+                            turn_id=turn.id,
+                            audio_ref=chunk.audio_ref,
+                            text_range=text_range,
+                        )
                     )
-                self.admit_event(
-                    tts_chunk_event(
-                        self._context,
-                        turn_id=turn.id,
-                        audio_ref=chunk.audio_ref,
-                        text_range=text_range,
-                    )
-                )
-                if self._tts_output_waiter is not None:
-                    await self._tts_output_waiter()
+                    if self._tts_output_waiter is not None:
+                        await self._tts_output_waiter()
             if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
                 return
             logger.info(
@@ -1999,6 +2018,7 @@ class AgentRuntime:
         except ProviderError as exc:
             if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
                 return
+            outcome.fail(exc.code.value)
             turn.fail(error_code=exc.code.value)
             self.admit_event(
                 error_event(
@@ -2051,14 +2071,16 @@ class AgentRuntime:
             recorder=self._operation_recorder,
             turn_id=turn.id,
             attributes={"provider": self._stt_config.provider_key if self._stt_config else "none"},
-        ):
-            await self._run_stt_stream_impl(turn, queue, cancel)
+        ) as outcome:
+            await self._run_stt_stream_impl(turn, queue, cancel, outcome=outcome)
 
     async def _run_stt_stream_impl(
         self,
         turn: RuntimeTurn,
         queue: asyncio.Queue[STTAudioFrame | None],
         cancel: EventCancellationToken,
+        *,
+        outcome: ObservationOutcome,
     ) -> None:
         await self.assert_execution_owner()
         if self._turn_boundary is not None:
@@ -2076,25 +2098,29 @@ class AgentRuntime:
         try:
             audio = self._audio_from_queue(queue, cancel)
             async with asyncio.timeout(_STT_STREAM_TIMEOUT_SECONDS):
-                async for chunk in self._stt_provider.transcribe(request, audio, cancel=cancel):
-                    if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
-                        return
-                    self.admit_event(
-                        transcript_frame_event(
-                            self._context,
-                            turn_id=turn.id,
-                            text=chunk.text,
-                            is_final=chunk.is_final,
-                            start_ms=chunk.start_ms,
-                            end_ms=chunk.end_ms,
-                            confidence=chunk.confidence,
+                async with _closing_provider_stream(
+                    self._stt_provider.transcribe(request, audio, cancel=cancel)
+                ) as provider_stream:
+                    async for chunk in provider_stream:
+                        if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
+                            return
+                        self.admit_event(
+                            transcript_frame_event(
+                                self._context,
+                                turn_id=turn.id,
+                                text=chunk.text,
+                                is_final=chunk.is_final,
+                                start_ms=chunk.start_ms,
+                                end_ms=chunk.end_ms,
+                                confidence=chunk.confidence,
+                            )
                         )
-                    )
             if not cancel.cancelled and not self._context.is_turn_cancelled(turn.id):
                 await self._finalize_speech_turn(turn)
         except ProviderError as exc:
             if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
                 return
+            outcome.fail(exc.code.value)
             turn.fail(error_code=exc.code.value)
             self.admit_event(
                 error_event(
@@ -2118,9 +2144,11 @@ class AgentRuntime:
             )
         except TimeoutError:
             cancel.cancel()
+            outcome.fail("timeout")
             self._fail_provider_turn(turn, stage="stt", category="timeout")
         except Exception:
             cancel.cancel()
+            outcome.fail("unexpected_error")
             logger.exception(
                 "stt_stream_failed",
                 extra={
