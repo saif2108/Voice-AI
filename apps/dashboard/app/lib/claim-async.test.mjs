@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createClaimRequestGuard } from "./claim-request-guard.ts";
+import { createClaimRequestGuard, currentClaimRequest } from "./claim-request-guard.ts";
 import { callContentKey } from "./call-history.ts";
 
 function deferred() {
@@ -8,6 +8,29 @@ function deferred() {
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 }
+
+test("an obsolete snapshot failure cannot replace a newer successful refresh or clear its access", async () => {
+  const guard = createClaimRequestGuard(), old = deferred(), next = deferred();
+  const first = currentClaimRequest(old.promise, guard.start());
+  const second = currentClaimRequest(next.promise, guard.start());
+  const canonical = { watermark: 8, permissions: { can_edit: true } };
+  next.resolve(canonical); assert.deepEqual(await second, canonical);
+  old.reject(Object.assign(new Error("Old access expired"), { status: 401 }));
+  assert.equal(await first, undefined);
+});
+
+test("current snapshot errors propagate, while cancelled or unmounted snapshot errors are discarded", async () => {
+  const guard = createClaimRequestGuard();
+  const current = new Error("Current access denied");
+  await assert.rejects(currentClaimRequest(Promise.reject(current), guard.start()), (caught) => caught === current);
+  for (const success of [true, false]) {
+    const response = deferred();
+    const task = currentClaimRequest(response.promise, guard.start());
+    guard.invalidate();
+    if (success) response.resolve("Old claim"); else response.reject(new Error("Old error"));
+    assert.equal(await task, undefined);
+  }
+});
 
 test("handoff A cannot replace selected B when context responses arrive out of order", async () => {
   const requests = createClaimRequestGuard();

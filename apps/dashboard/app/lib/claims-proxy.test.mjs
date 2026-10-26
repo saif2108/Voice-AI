@@ -68,3 +68,38 @@ test("oversized chunked uploads never reach upstream", async () => {
     assert.equal(response.status, 413); assert.equal(calls, 0);
   } finally { globalThis.fetch = original; }
 });
+
+test("customer exchange forwards the public origin and preserves both scoped secure cookies", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    assert.equal(url.pathname, "/v1/customer/access/exchange");
+    assert.equal(init.headers.get("origin"), "https://claims.example.test");
+    assert.equal(init.headers.get("authorization"), null);
+    const headers = new Headers({ "Content-Type": "application/json" });
+    headers.append("Set-Cookie", "xymphony_claim_session=synthetic-session; Path=/v1/customer; HttpOnly; Secure; SameSite=strict");
+    headers.append("Set-Cookie", "xymphony_claim_csrf=synthetic-csrf; Path=/; Secure; SameSite=strict");
+    return new Response(JSON.stringify({ authenticated: true }), { headers });
+  };
+  try {
+    const response = await POST(new Request("https://claims.example.test/v1/customer/access/exchange", { method: "POST", headers: { Origin: "https://claims.example.test", Authorization: "Bearer synthetic-staff" }, body: JSON.stringify({ token: "synthetic-only" }) }), { params: Promise.resolve({ path: ["access", "exchange"] }) });
+    assert.deepEqual(await response.json(), { authenticated: true });
+    const cookies = response.headers.getSetCookie();
+    assert.equal(cookies.length, 2);
+    assert.match(cookies[0], /Path=\/v1\/customer; HttpOnly; Secure/);
+    assert.match(cookies[1], /Path=\/; Secure/);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+  } finally { globalThis.fetch = original; }
+});
+
+test("expired or revoked customer access remains denied without retrying with staff authorization", async () => {
+  const original = globalThis.fetch; let calls = 0;
+  globalThis.fetch = async (url, init) => {
+    calls++; assert.equal(init.headers.get("authorization"), null);
+    return Response.json({ code: "customer_access_invalid", message: "Access is unavailable or has expired" }, { status: 401 });
+  };
+  try {
+    const response = await GET(new Request("https://claims.example.test/v1/customer/claim", { headers: { Cookie: "xymphony_claim_session=synthetic-revoked", Authorization: "Bearer synthetic-staff" } }), { params: Promise.resolve({ path: ["claim"] }) });
+    assert.equal(response.status, 401); assert.equal(calls, 1);
+    assert.deepEqual(await response.json(), { code: "customer_access_invalid", message: "Access is unavailable or has expired" });
+  } finally { globalThis.fetch = original; }
+});

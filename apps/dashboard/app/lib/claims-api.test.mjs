@@ -6,6 +6,8 @@ import { registerHooks } from "node:module";
 registerHooks({ resolve(specifier, context, next) { try { return next(specifier, context); } catch (caught) { if (caught.code === "ERR_MODULE_NOT_FOUND" && specifier.startsWith(".") && !/\.[a-z]+$/i.test(specifier)) return next(`${specifier}.ts`, context); throw caught; } } });
 const { claimBase, claimRequest, claimFile, watchClaim, ClaimError } = await import("./claims.ts");
 const { newDraft, reconcileDraft, reconcileConflictDrafts } = await import("./claims-state.ts");
+const { claimCallBody } = await import("./claim-workflow.ts");
+const { memoryOperationStorage, resolvePendingOperation } = await import("./claim-operation.ts");
 
 const claimId = "11111111-1111-4111-8111-111111111111";
 const snapshot = { claim: { claim_id: claimId, status: "registered", revision: 3 }, form: { form_revision: 4, fields: {} }, watermark: 2 };
@@ -78,16 +80,48 @@ test("caller cancellation remains distinct from a claims request deadline", asyn
   });
 });
 
+test("authorized document download propagates caller cancellation through the request deadline", async () => {
+  const controller = new AbortController();
+  await mockBrowser(async (_url, options) => {
+    assert.equal(options.headers.has("authorization"), false);
+    controller.abort(new DOMException("Review closed", "AbortError"));
+    assert.equal(options.signal.aborted, true);
+    throw options.signal.reason;
+  }, async () => {
+    await assert.rejects(() => claimFile("/v1/customer/claim/evidence/synthetic/download", true, controller.signal), (error) => error.name === "AbortError");
+  });
+});
+
 test("call creation/cancel/reschedule keep server state and actual expected_revision payload", async () => {
   const seen = [];
   await mockBrowser(async (url, options) => { seen.push({ url, body: JSON.parse(options.body) }); assert.ok(options.headers.has("Idempotency-Key")); return Response.json({ call_request_id: "synthetic-request", state: url.endsWith("cancel") ? "ending" : "scheduled", revision: 5 }); }, async () => {
     const base = claimBase(claimId) + "/calls";
-    const result = await claimRequest(base, { method: "POST", headers: { "Idempotency-Key": "create" }, body: JSON.stringify({ agent_version_id: "synthetic-version", expected_claim_revision: 3, consent_reference: "synthetic-contact-consent", reason: "Synthetic call", retry_enabled: false }) });
+    const body = claimCallBody({ id: "synthetic-version", status: "published", tools: [{ tool_name: "propose_claim_fields", enabled: true }] }, 3, "synthetic-contact-consent", "Synthetic call", true);
+    const result = await claimRequest(base, { method: "POST", headers: { "Idempotency-Key": "create" }, body: JSON.stringify(body) });
     assert.equal(result.state, "scheduled");
     assert.equal((await claimRequest(base + "/synthetic-request/cancel", { method: "POST", headers: { "Idempotency-Key": "cancel" }, body: JSON.stringify({ expected_revision: 5, reason: "Synthetic cancellation" }) })).state, "ending");
     await claimRequest(base + "/synthetic-request/reschedule", { method: "POST", headers: { "Idempotency-Key": "schedule" }, body: JSON.stringify({ expected_revision: 5, reason: "Synthetic schedule", scheduled_at: "2030-01-01T00:00:00Z", timezone: "UTC" }) });
   });
   assert.equal(seen[0].body.retry_enabled, false); assert.equal(seen[1].body.expected_revision, 5); assert.equal(seen[2].body.timezone, "UTC");
+});
+
+test("an interrupted call request forwards cancellation and retains the original operation for retry", async () => {
+  const storage = memoryOperationStorage();
+  const body = JSON.stringify(claimCallBody({ id: "synthetic-version", status: "published", tools: [{ tool_name: "propose_claim_fields", enabled: true }] }, 3, "recorded-consent", "Requested call", true));
+  const operation = resolvePendingOperation(storage, "create", body);
+  const controller = new AbortController();
+  let observed;
+  await mockBrowser(async (url, init) => {
+    assert.match(url, /\/calls$/); assert.equal(init.body, operation.body); assert.equal(init.headers.get("Idempotency-Key"), operation.key);
+    observed = init.signal;
+    return new Promise((resolve, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }));
+  }, async () => {
+    const request = claimRequest(claimBase(claimId) + "/calls", { method: "POST", headers: { "Idempotency-Key": operation.key }, body: operation.body, signal: controller.signal });
+    controller.abort();
+    await assert.rejects(request, (error) => error.name === "AbortError");
+  });
+  assert.equal(observed.aborted, true);
+  assert.deepEqual(resolvePendingOperation(storage, "create", "different body"), operation);
 });
 
 test("SSE handles split CRLF, validates scope and reports resync/access expiry", async () => {

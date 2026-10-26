@@ -1,22 +1,28 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { claimBase, claimRequest, ClaimError, type Snapshot } from "../../lib/claims";
-import { clearPendingOperation, memoryOperationStorage, resolvePendingOperation } from "../../lib/claim-operation";
-import { grantAvailability } from "../../lib/claim-workflow";
+import { claimBase, claimRequest } from "../../lib/claims";
+import { currentClaimRequest } from "../../lib/claim-request-guard";
+import { grantAvailability, maskedClaimRecipient } from "../../lib/claim-workflow";
+import { customerLinkStorage, pendingCustomerLink, notificationPresentation, requestCustomerLink, type PendingCustomerLink, type AccessGrant as Grant, type LinkNotification as Delivery, type LinkChannel } from "../../lib/claim-links";
 
-type Grant = { grant_id: string; generation: number; expires_at: string; revoked: boolean; exchanged: boolean };
-type Delivery = { notification_id: string; channel: string; state: string; error_code: string | null };
-export default function LinkManagement({ claimId, canManage = false }: { claimId: string; canManage?: boolean }) {
-  const receipts = useRef(memoryOperationStorage());
+export default function LinkManagement({ claimId, canManage = false, recipient }: { claimId: string; canManage?: boolean; recipient?: string }) {
   const submitting = useRef(false);
   const sequence = useRef(0);
   const mounted = useRef(true);
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; sequence.current += 1; }; }, []);
-  const [grants, setGrants] = useState<Grant[]>([]), [deliveries, setDeliveries] = useState<Delivery[]>([]), [calls, setCalls] = useState<{ call_request_id: string; state: string }[]>([]);
-  const [channel, setChannel] = useState("sms"), [error, setError] = useState(""), [busy, setBusy] = useState(false);
+  const mutation = useRef<AbortController | null>(null);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; sequence.current += 1; mutation.current?.abort(); }; }, []);
+  const [grants, setGrants] = useState<Grant[]>([]), [deliveries, setDeliveries] = useState<Delivery[]>([]);
+  const [channel, setChannel] = useState<LinkChannel | "">(""), [error, setError] = useState(""), [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [loaded, setLoaded] = useState(false);
+  const [pending, setPending] = useState<PendingCustomerLink | null>(null);
+  const [recoveryError, setRecoveryError] = useState("");
+  const refreshRecovery = useCallback(() => {
+    if (!mounted.current) return;
+    try { setPending(pendingCustomerLink(claimId, customerLinkStorage())); setRecoveryError(""); }
+    catch (caught) { setRecoveryError((caught as Error).message); }
+  }, [claimId]);
   const [expiryCheck, setExpiryCheck] = useState(() => Date.now());
   useEffect(() => {
     const now = Date.now();
@@ -25,44 +31,48 @@ export default function LinkManagement({ claimId, canManage = false }: { claimId
     const timer = setTimeout(() => setExpiryCheck(Date.now()), Math.min(2_147_483_647, nextExpiry - now + 1));
     return () => clearTimeout(timer);
   }, [grants, expiryCheck]);
-  const load = useCallback(async (signal?: AbortSignal) => { const request = ++sequence.current; const base = claimBase(claimId); const [g, d, c] = await Promise.all([claimRequest<Grant[]>(base + "/access-links", { signal }), claimRequest<Delivery[]>(base + "/notifications", { signal }), claimRequest<{ call_request_id: string; state: string }[]>(base + "/calls", { signal })]); if (!signal?.aborted && request === sequence.current) { setGrants(g); setDeliveries(d); setCalls(c); setLoaded(true); setError(""); } }, [claimId]);
+  const load = useCallback(async (signal?: AbortSignal) => {
+    refreshRecovery();
+    const request = ++sequence.current, base = claimBase(claimId);
+    const result = await currentClaimRequest(Promise.all([
+      claimRequest<Grant[]>(base + "/access-links", { signal }),
+      claimRequest<Delivery[]>(base + "/notifications", { signal }),
+    ]), () => mounted.current && !signal?.aborted && request === sequence.current);
+    if (result && mounted.current && !signal?.aborted && request === sequence.current) {
+      const [g, d] = result;
+      setGrants(g); setDeliveries(d); setLoaded(true); setError("");
+    }
+  }, [claimId, refreshRecovery]);
   useEffect(() => { const abort = new AbortController(); const refresh = () => { void load(abort.signal).catch((e: Error) => { if (!abort.signal.aborted) setError(e.message); }); }; refresh(); const timer = setInterval(refresh, 10000); return () => { abort.abort(); sequence.current += 1; clearInterval(timer); }; }, [load]);
-  async function action(kind: "create" | "resend" | "revoke", grant?: Grant, reason = "Customer requested access", consent = "") {
+  async function action(kind: "create" | "resend" | "revoke", grant?: Grant, reason = "Customer requested access", consent = "", retry?: PendingCustomerLink) {
     if (!canManage || submitting.current) return;
     submitting.current = true;
+    const abort = new AbortController(); mutation.current = abort;
     setBusy(true); setError(""); setNotice("");
+    const grantId = retry?.grantId ?? grant?.grant_id;
     try {
-      const suffix = kind === "create" ? "/access-links" : `/access-links/${grant!.grant_id}/${kind}`;
-      const storageKey = `xymphony-claim-operation:${claimId}:${suffix}`;
-      let pending = resolvePendingOperation(receipts.current, storageKey, "");
-      const isRetry = pending !== null;
-      if (!pending) {
-        const snapshot = await claimRequest<Snapshot>(claimBase(claimId) + "/live-snapshot");
-        const body = kind === "revoke" ? { reason } : { channel, expected_claim_revision: snapshot.claim.revision, reason, consent_reference: consent };
-        pending = resolvePendingOperation(receipts.current, storageKey, JSON.stringify(body));
-        if (!pending) throw new Error("Unable to prepare the link operation");
-      }
+      const result = await requestCustomerLink(claimId, { kind, grantId, channel: retry?.channel ?? channel, reason, consent }, customerLinkStorage(), abort.signal);
       if (!mounted.current) return;
-      if (isRetry) setNotice("Retrying the same pending operation with its original request and idempotency key.");
-      await claimRequest(claimBase(claimId) + suffix, { method: "POST", headers: { "Idempotency-Key": pending.key }, body: pending.body });
-      clearPendingOperation(receipts.current, storageKey);
-      if (!mounted.current) return;
-      await load();
-      if (mounted.current) setNotice("Operation completed. A queued or accepted notification is not proof of delivery.");
+      // Retain the successful command receipt even if refreshing history fails.
+      sequence.current += 1;
+      setGrants((old) => [result, ...old.filter((item) => item.grant_id !== result.grant_id).map((item) => kind === "resend" && item.grant_id === grantId ? { ...item, revoked: true } : item)]);
+      if (result.notification) { const notification = result.notification; setDeliveries((old) => [notification, ...old.filter((item) => item.notification_id !== notification.notification_id)]); }
+      const delivery = notificationPresentation(result.notification?.state ?? "");
+      setNotice(kind === "revoke" ? "The access grant was revoked. Previously sent messages cannot be recalled." : `Access request recorded. ${delivery.label}: ${delivery.detail}`);
+      try { await load(abort.signal); }
+      catch { if (mounted.current) setError("The request was recorded, but history could not be refreshed. Use Refresh access history before making another request."); }
     } catch (e) {
-      // A definite client error means the server rejected this operation. A
-      // network/5xx failure is ambiguous, so preserve its original body and key.
-      if (e instanceof ClaimError && e.status >= 400 && e.status < 500) {
-        const suffix = kind === "create" ? "/access-links" : `/access-links/${grant!.grant_id}/${kind}`;
-        clearPendingOperation(receipts.current, `xymphony-claim-operation:${claimId}:${suffix}`);
-      }
-      if (mounted.current) setError((e as Error).message);
-    } finally { submitting.current = false; if (mounted.current) setBusy(false); }
+      if (mounted.current && !abort.signal.aborted) setError(`${(e as Error).message} If the result is uncertain, retrying this operation reuses its original request; do not create another request from a different tab.`);
+    } finally { submitting.current = false; mutation.current = null; if (mounted.current) { setBusy(false); refreshRecovery(); } }
   }
-  return <section className="mx-auto max-w-4xl space-y-5 p-6"><h2 className="text-xl font-semibold">Secure access delivery</h2><p>Delivery uses the registered recipient, independent of edited form contact details. Configuration and destination policy must be enabled. Queued or accepted does not mean delivered.</p><p role="alert">{error}</p><p role="status">{notice}</p>
+  return <section className="mx-auto w-full min-w-0 max-w-4xl space-y-5 break-words p-4 sm:p-6"><h2 className="text-xl font-semibold">Request customer information</h2><p className="text-sm">Send a secure link to the claim’s registered recipient so they can save information, upload documents and review their intake on a phone. Edited form contact details do not change the delivery recipient.</p><p className="text-sm text-neutral-600">The configured service delivers the private link directly; it is not returned here for copying. WhatsApp requires an approved template. A queued or accepted request is not proof of delivery.</p>{error && <p role="alert" className="text-sm text-red-700">{error}</p>}{notice && <p role="status" className="rounded border p-3 text-sm">{notice}</p>}
     {!loaded && !error && <p role="status">Loading access and delivery history…</p>}
-    <button type="button" disabled={busy} className="rounded border px-3 py-2 disabled:opacity-40" onClick={() => { void load().catch((caught: Error) => { if (mounted.current) setError(caught.message); }); }}>Refresh access history</button>
-    {canManage && <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); const data = new FormData(e.currentTarget); void action("create", undefined, String(data.get("reason")), String(data.get("consent"))); }}><label className="block text-sm">Channel<select className="mt-1 block min-h-10 w-full rounded border p-2" value={channel} onChange={(e) => setChannel(e.target.value)}><option value="sms">SMS (requires configured permission)</option><option value="whatsapp">WhatsApp (requires approved template)</option></select></label><label className="block text-sm">Delivery reason<input name="reason" required maxLength={200} className="mt-1 block min-h-10 w-full rounded border p-2" /></label><label className="block text-sm">Consent reference<input name="consent" required pattern="[A-Za-z0-9_.:-]+" maxLength={128} className="mt-1 block min-h-10 w-full rounded border p-2" /></label><button disabled={busy} className="rounded border px-3 py-2 disabled:opacity-40">Queue secure access link</button></form>}
-    <h3>Access grants</h3>{loaded && !error && grants.length === 0 && <p>No access grants yet.</p>}{grants.map((grant) => <div className="space-y-3 break-words border p-3" key={grant.grant_id}><p>Generation {grant.generation} · Expires {grant.expires_at} · {grantAvailability(grant)}</p><button disabled={!canManage || busy || grant.revoked} className="underline disabled:opacity-40" onClick={() => { if (window.confirm("Revoke this customer's secure access grant?")) void action("revoke", grant, "Operator revoked access"); }}>Revoke</button>{canManage && <form className="space-y-2" onSubmit={(e) => { e.preventDefault(); const data = new FormData(e.currentTarget); void action("resend", grant, "Customer requested replacement link", String(data.get("consent"))); }}><label className="block">Consent reference for resend<input name="consent" required disabled={busy} pattern="[A-Za-z0-9_.:-]+" maxLength={128} className="mt-1 block w-full border p-2" /></label><button disabled={busy} className="underline disabled:opacity-40">Rotate and resend</button></form>}</div>)}
-    <h3>Notification history (latest 100)</h3>{deliveries.map((delivery) => <p key={delivery.notification_id}>{delivery.channel}: {delivery.state}{delivery.error_code ? ` (${delivery.error_code})` : ""}</p>)}<h3>Call history</h3>{calls.map((call) => <p key={call.call_request_id}>{call.state}</p>)}</section>;
+    {maskedClaimRecipient(recipient) && <p className="text-sm">Registered recipient: {maskedClaimRecipient(recipient)}</p>}
+    {recoveryError && <p role="alert" className="rounded border border-red-200 p-3 text-sm text-red-700">{recoveryError} New requests are blocked. Refresh access history after resolving this issue.</p>}
+    {pending && <section className="space-y-3 rounded border border-amber-300 p-3 text-sm" aria-label="Pending access request recovery"><h3 className="font-semibold">An access request has an unresolved result</h3><p>Original operation: {pending.kind}{pending.kind !== "revoke" && ` via ${pending.channel === "whatsapp" ? "WhatsApp" : "SMS"}`}. It may already be recorded. Refreshing history does not prove whether that specific request succeeded. Re-enter its original inputs to retry the same request safely.</p><p>Recovery is available in this tab after navigation or refresh. Keep this tab open and do not issue a replacement from another tab. If the original inputs are unavailable, ask your operator to investigate before requesting another link.</p>{canManage && <form key={pending.key} onSubmit={(e) => { e.preventDefault(); const data = new FormData(e.currentTarget); void action(pending.kind, undefined, String(data.get("reason")), String(data.get("consent") ?? ""), pending); }}><fieldset disabled={busy || !!recoveryError} className="space-y-3 disabled:opacity-60"><label className="block">Original reason<input name="reason" defaultValue={pending.kind === "revoke" ? "Operator revoked access" : pending.kind === "resend" ? "Customer requested replacement link" : ""} required maxLength={200} className="mt-1 block min-h-11 w-full rounded border p-2" /></label>{pending.kind !== "revoke" && <label className="block">Original consent reference<input name="consent" required pattern="[A-Za-z0-9_.:-]+" maxLength={128} className="mt-1 block min-h-11 w-full rounded border p-2" /></label>}<button className="min-h-11 rounded border px-3 py-2">{busy ? "Checking original request…" : "Retry original request"}</button></fieldset></form>}</section>}
+    <button type="button" disabled={busy} className="min-h-11 rounded border px-3 py-2 disabled:opacity-40" onClick={() => { void load().catch((caught: Error) => { if (mounted.current) setError(caught.message); }); }}>Refresh access history</button>
+    <p className="text-sm text-neutral-600">History refreshes automatically. Delivery requires your explicit request, a consent reference and an authorized channel. The service does not expose automatic channel selection or an automatic claim-requirement delivery trigger.</p>
+    {canManage ? <form onSubmit={(e) => { e.preventDefault(); const data = new FormData(e.currentTarget); void action("create", undefined, String(data.get("reason")), String(data.get("consent"))); }}><fieldset disabled={busy || !!pending || !!recoveryError || !loaded} className="space-y-3 disabled:opacity-60"><legend className="font-medium">Prepare a secure access request</legend><label className="block text-sm">Authorized delivery channel<select required className="mt-1 block min-h-11 w-full rounded border p-2" value={channel} onChange={(e) => setChannel(e.target.value === "whatsapp" ? "whatsapp" : e.target.value === "sms" ? "sms" : "")}><option value="">Choose an authorized channel</option><option value="sms">SMS (requires configured permission)</option><option value="whatsapp">WhatsApp (requires approved template)</option></select></label><label className="block text-sm">Delivery reason<input name="reason" required maxLength={200} className="mt-1 block min-h-11 w-full rounded border p-2" /></label><label className="block text-sm">Consent reference<input name="consent" required pattern="[A-Za-z0-9_.:-]+" maxLength={128} className="mt-1 block min-h-11 w-full rounded border p-2" /></label><p className="text-sm">Neither option implies it is enabled. The backend checks destination policy, channel and budget. Submitting queues a real message when the sender is enabled.</p><button disabled={!channel} className="min-h-11 rounded bg-neutral-950 px-4 py-2 text-white disabled:opacity-40">{busy ? "Recording request…" : channel ? `Queue ${channel === "whatsapp" ? "WhatsApp" : "SMS"} secure link` : "Choose a channel to request access"}</button></fieldset></form> : <p className="text-sm">Your role cannot request or rotate customer links. Access history remains available.</p>}
+    <h3 className="font-semibold">Access grants</h3>{loaded && !error && grants.length === 0 && <p>No access grants yet.</p>}{grants.map((grant) => <div className="space-y-3 rounded border p-3" key={grant.grant_id}><p>Generation {grant.generation} · <strong>{grantAvailability(grant)}</strong></p><p className="text-sm">Expires {new Date(grant.expires_at).toLocaleString()}</p><button disabled={!canManage || busy || !!pending || !!recoveryError || grant.revoked} className="min-h-11 text-red-700 underline disabled:opacity-40" onClick={() => { if (window.confirm("Revoke this customer's secure access grant and its sessions?")) void action("revoke", grant, "Operator revoked access"); }}>Revoke access</button>{canManage && <form className="space-y-2" onSubmit={(e) => { e.preventDefault(); if (!channel) return; const data = new FormData(e.currentTarget); if (window.confirm(`Replace this link and invalidate its existing sessions? A new ${channel === "whatsapp" ? "WhatsApp" : "SMS"} delivery will be queued.`)) void action("resend", grant, "Customer requested replacement link", String(data.get("consent"))); }}><label className="block text-sm">Consent reference for replacement<input name="consent" required disabled={busy || !!pending || !!recoveryError || !channel} pattern="[A-Za-z0-9_.:-]+" maxLength={128} className="mt-1 block min-h-11 w-full rounded border p-2" /></label><button disabled={busy || !!pending || !!recoveryError || !channel} className="min-h-11 underline disabled:opacity-40">{channel ? `Rotate and resend via ${channel === "whatsapp" ? "WhatsApp" : "SMS"}` : "Choose a channel above to resend"}</button></form>}</div>)}
+    <h3 className="font-semibold">Notification history (latest 100)</h3>{loaded && !error && deliveries.length === 0 && <p>No delivery requests recorded.</p>}{deliveries.map((delivery) => { const status = notificationPresentation(delivery.state); const grant = grants.find((item) => item.grant_id === delivery.grant_id); return <div className="space-y-1 rounded border p-3 text-sm" key={delivery.notification_id}><p className="font-medium">{delivery.channel === "whatsapp" ? "WhatsApp" : delivery.channel.toUpperCase()} · {status.label}{grant && ` · Link generation ${grant.generation}`}</p><p>{status.detail}</p><p>Requested {new Date(delivery.created_at).toLocaleString()}</p>{delivery.error_code && <p className="text-red-700">Error: {delivery.error_code}</p>}</div>; })}</section>;
 }

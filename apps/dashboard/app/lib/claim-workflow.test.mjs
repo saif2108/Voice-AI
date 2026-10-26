@@ -1,9 +1,42 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { callCanCancel, callCanReschedule, claimRecordHref, claimSection, claimsAgentBindings, documentRequirementApplies, effectiveClaimModel, grantAvailability, nextBusinessTransition, reviewFieldDisplay, reviewMatchesCurrentSnapshot, scheduledInstant, statusLabel } from "./claim-workflow.ts";
+import { callCanCancel, callCanReschedule, claimCallBody, claimCallVersionEligible, callStateDetail, maskedClaimRecipient, claimConditionValue, claimRecordHref, claimSection, claimsAgentBindings, documentRequirementApplies, effectiveClaimModel, grantAvailability, nextBusinessTransition, reviewFieldDisplay, reviewMatchesCurrentSnapshot, scheduledInstant, statusLabel } from "./claim-workflow.ts";
 import { memoryOperationStorage, resolvePendingOperation } from "./claim-operation.ts";
 import { claimEventSequence } from "./claims-state.ts";
 import { downloadClaimBlob } from "./claim-download.ts";
+
+test("call choices match server publication/tool rules without choosing a route", () => {
+  const published = { id: "synthetic-version", status: "published", tools: [{ tool_name: "propose_claim_fields", enabled: true }] };
+  assert.equal(claimCallVersionEligible(published), true);
+  assert.equal(claimCallVersionEligible({ ...published, tools: [{ tool_name: "propose_claim_fields" }] }), true);
+  for (const version of [{ ...published, status: "draft" }, { ...published, tools: [] }, { ...published, tools: [{ tool_name: "propose_claim_fields", enabled: false }] }]) {
+    assert.equal(claimCallVersionEligible(version), false);
+    assert.throws(() => claimCallBody(version, 4, "recorded-consent", "Customer requested a call", true), /published version/);
+  }
+  assert.throws(() => claimCallBody(undefined, 4, "recorded-consent", "Requested", true), /Choose/);
+});
+
+test("authorized immediate and scheduled calls preserve the actual CallCreate payload", () => {
+  const version = { id: "synthetic-version", status: "published", tools: [{ tool_name: "propose_claim_fields", enabled: true }] };
+  const expected = { agent_version_id: version.id, expected_claim_revision: 4, consent_reference: "recorded-consent", reason: "Customer requested a call", retry_enabled: false };
+  assert.deepEqual(claimCallBody(version, 4, expected.consent_reference, expected.reason, true), expected);
+  const schedule = scheduledInstant("2030-01-02T12:30", "Asia/Kolkata", 0);
+  assert.deepEqual(claimCallBody(version, 4, expected.consent_reference, expected.reason, true, schedule), { ...expected, ...schedule });
+  assert.throws(() => claimCallBody(version, 4, expected.consent_reference, expected.reason, false), /authorization/);
+  for (const consent of ["", "unrecorded consent", "x".repeat(129)]) assert.throws(() => claimCallBody(version, 4, consent, expected.reason, true), /consent/);
+  for (const reason of ["", "  ", "x".repeat(201)]) assert.throws(() => claimCallBody(version, 4, expected.consent_reference, reason, true), /reason/);
+  assert.equal("agent_id" in expected, false);
+});
+
+test("call presentation separates acceptance, connection, outcome and claim completion", () => {
+  assert.match(callStateDetail("queued"), /No phone connection/);
+  assert.match(callStateDetail("scheduled"), /scheduled time/);
+  assert.match(callStateDetail("connected"), /connected call/);
+  assert.match(callStateDetail("completed"), /does not mean the claim is complete/);
+  assert.match(callStateDetail("uncertain"), /investigate/);
+  assert.equal(maskedClaimRecipient("+12025550123"), "•••• 0123");
+  for (const phone of [undefined, "", "bad"]) assert.equal(maskedClaimRecipient(phone), null);
+});
 
 test("call actions follow actual undialed and terminal request states", () => {
   assert.equal(callCanReschedule({ state: "scheduled", attempt_count: 0, cancellation_requested: false }), true);
@@ -121,6 +154,19 @@ test("business completion requires the separate ready_for_review lifecycle stage
   for (const status of ["in_progress", "awaiting_customer_confirmation", "awaiting_documents"]) assert.equal(nextBusinessTransition(status), "ready_for_review");
   assert.equal(nextBusinessTransition("ready_for_review"), "completed");
   for (const status of ["registered", "scheduled", "completed", "cancelled", "customer_confirmed"]) assert.equal(nextBusinessTransition(status), null);
+});
+
+test("conditional fields wait for a valid saved controller and distinguish false from unknown", () => {
+  const condition = { field_id: "otherParty", equals: true };
+  assert.equal(claimConditionValue(null, {}), true);
+  assert.equal(claimConditionValue(condition, {}), null);
+  for (const status of ["pending", "needs_correction", "not_applicable"]) {
+    assert.equal(claimConditionValue(condition, { otherParty: { value: true, status, revision: 2 } }), null);
+  }
+  assert.equal(claimConditionValue(condition, { otherParty: { value: null, status: "awaiting_confirmation", revision: 2 } }), null);
+  assert.equal(claimConditionValue(condition, { otherParty: { value: true, status: "awaiting_confirmation", revision: 2 } }), true);
+  assert.equal(claimConditionValue(condition, { otherParty: { value: false, status: "confirmed", revision: 2 } }), false);
+  assert.equal(claimConditionValue(condition, { otherParty: { value: 1, status: "confirmed", revision: 2 } }), false);
 });
 
 test("conditional evidence waits for saved applicable information, matching the backend condition", () => {

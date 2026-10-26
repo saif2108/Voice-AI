@@ -24,7 +24,7 @@ export default function ClaimWorkspace({ claimId, initialSection }: { claimId: s
     <ClaimForm claimId={claimId} onSnapshot={setSnapshot} initialSection={initialSection} />
     <CallRequests claimId={claimId} snapshot={snapshot} />
     {roleError && <p role="alert" className="mx-auto max-w-4xl px-4 text-sm text-red-700">Link-management permissions could not be loaded: {roleError}. Reload to retry.</p>}
-    <LinkManagement claimId={claimId} canManage={!!snapshot && canManageLinks} />
+    <LinkManagement claimId={claimId} canManage={!!snapshot && canManageLinks} recipient={snapshot?.claim.contact_phone} />
     <CallHistoryPanel claimId={claimId} />
   </>;
 }

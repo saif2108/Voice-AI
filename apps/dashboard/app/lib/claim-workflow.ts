@@ -1,14 +1,19 @@
 /** DTOs mirror claims/contracts.py and telephony/contracts.py. */
 import type { Field, RequirementSpec } from "./claims";
 
-/** Mirror condition_value for presentation; the API still authorizes each upload. */
+/** Mirror form_engine.condition_value, including unknown controller state. */
+export function claimConditionValue(condition: RequirementSpec["applicable_when"], fields: Record<string, Field>): boolean | null {
+  if (!condition) return true;
+  const field = fields[condition.field_id];
+  if (!field || field.value === null || ["pending", "needs_correction", "not_applicable"].includes(field.status)) return null;
+  return field.value === condition.equals;
+}
+
+/** Presentation guard; the API still authorizes each upload. */
 export function documentRequirementApplies(form: { definition: { requirements?: RequirementSpec[] }; fields: Record<string, Field> }, id: string): boolean | null {
   const spec = form.definition.requirements?.find((item) => item.id === id && item.document_id);
   if (!spec) return null;
-  if (!spec.applicable_when) return true;
-  const field = form.fields[spec.applicable_when.field_id];
-  if (!field || field.value === null || ["pending", "needs_correction", "not_applicable"].includes(field.status)) return null;
-  return field.value === spec.applicable_when.equals;
+  return claimConditionValue(spec.applicable_when, form.fields);
 }
 
 export type ClaimStatus = "registered" | "scheduled" | "in_progress" | "awaiting_customer_confirmation" | "awaiting_documents" | "ready_for_review" | "completed" | "cancelled";
@@ -18,6 +23,11 @@ export type CallRequest = { call_request_id: string; claim_id: string; claim_ref
 
 export function statusLabel(status: string): string {
   return status.replaceAll("_", " ").replace(/^./, (letter) => letter.toUpperCase());
+}
+
+/** The staff ClaimView contains the registered number; customer snapshots do not. */
+export function maskedClaimRecipient(phone?: string): string | null {
+  return phone && /^\+[1-9][0-9]{7,14}$/.test(phone) ? `•••• ${phone.slice(-4)}` : null;
 }
 
 export type ClaimSection = "form" | "requirements" | "review";
@@ -68,6 +78,38 @@ export function scheduledInstant(localDateTime: string, timezone: string, now = 
 
 export type ModelBinding = { provider_key?: string; model?: string; params?: Record<string, unknown> };
 export type ClaimAgentConfig = { require_knowledge?: boolean; llm?: ModelBinding; intelligence?: Record<string, unknown> & { models?: Record<string, unknown> & { primary?: ModelBinding } }; tools?: Array<{ tool_name: string; enabled: boolean; [key: string]: unknown }> };
+
+/** Mirrors CallService.create; this filters choices, never assigns an agent. */
+export function claimCallVersionEligible(version: ClaimAgentConfig & { status: string }): boolean {
+  return version.status === "published" && !!version.tools?.some((tool) => tool.tool_name === "propose_claim_fields" && tool.enabled !== false);
+}
+
+export function claimCallBody(version: (ClaimAgentConfig & { id: string; status: string }) | undefined, revision: number, consent: string, reason: string, authorized: boolean, schedule?: { scheduled_at: string; timezone: string }) {
+  if (!authorized) throw new Error("Confirm your authorization and recorded contact consent before requesting a call.");
+  if (!version || !claimCallVersionEligible(version)) throw new Error("Choose a published version with the claims tool enabled.");
+  if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(consent)) throw new Error("Enter a valid contact-consent reference.");
+  if (!reason.trim() || reason.length > 200) throw new Error("Enter a reason of 1 to 200 characters.");
+  return { agent_version_id: version.id, expected_claim_revision: revision, consent_reference: consent, reason, retry_enabled: false, ...schedule };
+}
+
+export function callStateDetail(state: CallState): string {
+  switch (state) {
+    case "queued": return "Request accepted; waiting for worker preparation. No phone connection is confirmed.";
+    case "scheduled": return "Request accepted for the scheduled time; no phone connection is confirmed.";
+    case "preparing": return "The worker is preparing the selected published agent version.";
+    case "ready": return "Preparation is complete; the phone has not connected yet.";
+    case "initiating": return "Call initiation is being requested; connection is not yet confirmed.";
+    case "dialing": return "Dialing the registered recipient; waiting for connection.";
+    case "connected": return "The service reports a connected call.";
+    case "ending": return "The call is ending; waiting for final server reconciliation.";
+    case "completed": return "The call ended. This does not mean the claim is complete or submitted.";
+    case "busy": return "The recipient was busy. Inspect request history before requesting another call.";
+    case "no_answer": return "The recipient did not answer. Inspect request history before requesting another call.";
+    case "failed": return "The request failed. Inspect the reported error before requesting another call.";
+    case "cancelled": return "The call request was cancelled.";
+    case "uncertain": return "The outcome is uncertain. Have an authorized operator investigate before making another request.";
+  }
+}
 
 export function effectiveClaimModel(version: ClaimAgentConfig): ModelBinding | undefined {
   return version.intelligence?.models?.primary ?? version.llm;

@@ -7,7 +7,7 @@ import { claimEventSequence } from "./claims-state";
 export type Spec = { id: string; label: string; type: string; customer_editable: boolean; required: boolean; confirmation_required: boolean; confirmation_sources?: string[]; format?: string | null; max_length?: number; allowed_values: string[]; allow_not_applicable: boolean; applicable_when: { field_id: string; equals: Value } | null };
 export type RequirementSpec = { id: string; document_id?: string | null; applicable_when: { field_id: string; equals: Value } | null };
 export type DomainSnapshot = {
-  claim: { claim_id: string; claim_reference: string; status: string; revision: number };
+  claim: { claim_id: string; claim_reference: string; status: string; revision: number; contact_phone?: string };
   form: { form_revision: number; schema_version: number; fields: Record<string, Field>; definition: { fields: Spec[]; requirements?: RequirementSpec[] }; requirements: { id: string; label: string; kind: string; status: string }[]; progress: { completed: number; total: number; percent: number; ready_for_review: boolean; blockers: string[] } };
 };
 export type Snapshot = DomainSnapshot & {
@@ -67,8 +67,8 @@ export async function claimRequest<T>(url: string, init?: RequestInit, customer 
   return response.status === 204 ? undefined as T : await response.json() as T;
 }
 
-export async function claimFile(url: string, customer = false): Promise<Blob> {
-  return (await claimResponse(url, undefined, customer)).blob();
+export async function claimFile(url: string, customer = false, signal?: AbortSignal): Promise<Blob> {
+  return (await claimResponse(url, { signal }, customer)).blob();
 }
 
 export function claimBase(claimId?: string): string {
