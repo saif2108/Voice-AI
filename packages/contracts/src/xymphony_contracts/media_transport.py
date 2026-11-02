@@ -74,6 +74,7 @@ class TransportAudioInputEvent(BaseModel):
     kind: TransportAudioInputKind
     participant_identity: str = Field(min_length=1, max_length=256)
     room_name: str = Field(min_length=1, max_length=256)
+    utterance_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class TransportAudioOutputFrame(BaseModel):

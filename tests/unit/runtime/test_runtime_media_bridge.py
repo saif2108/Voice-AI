@@ -116,7 +116,8 @@ async def test_bridge_connect_failure_surfaces_runtime_error() -> None:
     transport.fail_on_connect = True
     bridge = make_bridge(transport=transport)
 
-    await bridge.run(bridge_transport_config())
+    with pytest.raises(RuntimeError, match="voice_transport_start_failed"):
+        await bridge.run(bridge_transport_config())
 
     assert bridge.lifecycle_state == RuntimeSessionLifecycleState.FAILED
     assert bridge.runtime.running is False
@@ -175,12 +176,18 @@ async def test_bridge_stale_events_remain_suppressed() -> None:
     assert cancelled_turn_id is not None
     await bridge.handle_input(RuntimeInput.cancel_turn())
 
-    assert bridge.runtime.admit_event(
-        llm_token_event(bridge.runtime.context, turn_id=cancelled_turn_id, delta="stale")
-    ) is False
-    assert bridge.runtime.admit_event(
-        tts_chunk_event(bridge.runtime.context, turn_id=cancelled_turn_id, audio_ref="stale")
-    ) is False
+    assert (
+        bridge.runtime.admit_event(
+            llm_token_event(bridge.runtime.context, turn_id=cancelled_turn_id, delta="stale")
+        )
+        is False
+    )
+    assert (
+        bridge.runtime.admit_event(
+            tts_chunk_event(bridge.runtime.context, turn_id=cancelled_turn_id, audio_ref="stale")
+        )
+        is False
+    )
 
     await bridge.shutdown()
     await run_task
@@ -248,3 +255,18 @@ async def test_bridge_uses_injected_runtime_and_transport() -> None:
     await run_task
 
     assert transport.connect_calls == 1
+
+
+async def test_runtime_stop_failure_still_disconnects_transport(monkeypatch):
+    bridge = make_bridge()
+    task = asyncio.create_task(bridge.run(bridge_transport_config()))
+    await asyncio.sleep(0)
+
+    async def failed_stop(**kwargs):
+        raise RuntimeError("synthetic stop failure")
+
+    monkeypatch.setattr(bridge.runtime, "stop", failed_stop)
+    await bridge.shutdown()
+    with pytest.raises(RuntimeError, match="synthetic stop failure"):
+        await task
+    assert bridge.transport.connection_state == TransportConnectionState.DISCONNECTED

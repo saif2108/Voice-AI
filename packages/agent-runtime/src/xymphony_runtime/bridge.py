@@ -6,7 +6,9 @@ import asyncio
 import logging
 from collections import deque
 from collections.abc import Callable
+from contextlib import aclosing
 from typing import cast
+from uuid import UUID
 
 from xymphony_contracts import Event
 from xymphony_contracts.enums import EventType
@@ -63,6 +65,9 @@ class RuntimeMediaBridge:
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._tts_output_lock = asyncio.Lock()
         self._pending_tts_output: asyncio.Task[None] | None = None
+        self._output_turn_id: UUID | None = None
+        self._utterance_id: str | None = None
+        self._recent_utterances: deque[str] = deque(maxlen=64)
         self._runtime_listener_registered = False
         self._transport_handlers_registered = False
         self._output_chunk_indexes: dict[str, int] = {}
@@ -155,6 +160,7 @@ class RuntimeMediaBridge:
                 "bridge_connect_failed",
                 extra={"session_id": str(self._runtime.context.session_id)},
             )
+            raise RuntimeError("voice_transport_start_failed") from None
         else:
             if self._shutdown.is_set():
                 self._transition(RuntimeSessionLifecycleState.STOPPING)
@@ -167,25 +173,38 @@ class RuntimeMediaBridge:
     async def announce(self, text: str) -> None:
         """Ordered, real TTS output; no synthetic customer transcript or claim update."""
         async with self._tts_output_lock:
-            async with asyncio.timeout(30):
-                index = 0
-                async for audio in self._runtime.announcement_audio(text):
-                    if self._shutdown.is_set():
-                        return
-                    await self._transport.publish_audio_output(
-                        TransportAudioOutputFrame(
-                            room_name=self._transport_config.room_name
-                            if self._transport_config
-                            else "",
-                            data=audio.data,
-                            sample_rate_hz=audio.sample_rate_hz,
-                            channels=audio.channels,
-                            duration_ms=audio.duration_ms,
-                            chunk_index=index,
-                            turn_id="announcement",
-                        )
-                    )
-                    index += 1
+            try:
+                async with asyncio.timeout(30):
+                    index = 0
+                    async with aclosing(self._runtime.announcement_audio(text)) as stream:
+                        async for audio in stream:
+                            if self._shutdown.is_set():
+                                clear = getattr(self._transport, "clear_audio_output", None)
+                                if callable(clear):
+                                    clear()
+                                return
+                            await self._transport.publish_audio_output(
+                                TransportAudioOutputFrame(
+                                    room_name=self._transport_config.room_name
+                                    if self._transport_config
+                                    else "",
+                                    data=audio.data,
+                                    sample_rate_hz=audio.sample_rate_hz,
+                                    channels=audio.channels,
+                                    duration_ms=audio.duration_ms,
+                                    chunk_index=index,
+                                    turn_id="announcement",
+                                )
+                            )
+                            index += 1
+                    playout = getattr(self._transport, "wait_for_audio_playout", None)
+                    if callable(playout):
+                        await playout()
+            except BaseException:
+                clear = getattr(self._transport, "clear_audio_output", None)
+                if callable(clear):
+                    clear()
+                raise
 
     async def handle_input(self, runtime_input: RuntimeInput) -> None:
         if not self._runtime.running:
@@ -211,10 +230,15 @@ class RuntimeMediaBridge:
             self._runtime_events.append(event)
             for handler in self._runtime_event_handlers:
                 handler(event)
-            if event.type == EventType.AGENT_INTERRUPTED:
+            if event.type == EventType.AGENT_INTERRUPTED or (
+                event.type == EventType.ERROR and event.turn_id == self._output_turn_id
+            ):
+                if self._pending_tts_output is not None:
+                    self._pending_tts_output.cancel()
                 clear = getattr(self._transport, "clear_audio_output", None)
                 if callable(clear):
                     clear()
+                self._output_turn_id = None
             if event.type == EventType.TTS_CHUNK:
                 self._pending_tts_output = self._track_task(
                     asyncio.create_task(self._publish_tts_output(event))
@@ -223,6 +247,47 @@ class RuntimeMediaBridge:
 
         self._runtime.on_event(_listener)
         self._runtime.set_tts_output_waiter(self._wait_for_tts_output)
+        playout = getattr(self._transport, "wait_for_audio_playout", None)
+        if callable(playout):
+
+            async def wait_for_playout() -> None:
+                turn_id = self._runtime.current_turn_id
+                task = asyncio.create_task(playout())
+                try:
+                    while not task.done():
+                        await asyncio.wait({task}, timeout=0.1)
+                        await self._runtime.assert_audio_owner()
+                    await task
+                except BaseException:
+                    clear = getattr(self._transport, "clear_audio_output", None)
+                    if callable(clear):
+                        clear()
+                    raise
+                finally:
+                    if not task.done():
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                publish = getattr(self._transport, "publish_runtime_event", None)
+                if turn_id is not None and not self._runtime.context.is_turn_cancelled(turn_id):
+                    self._output_turn_id = None
+                    if callable(publish):
+                        try:
+                            await publish(
+                                {
+                                    "type": "AudioPlayoutComplete",
+                                    "session_id": str(self._runtime.context.session_id),
+                                    "turn_id": str(turn_id),
+                                    "assignment_generation": str(
+                                        self._runtime.context.assignment_generation or 0
+                                    ),
+                                }
+                            )
+                        except Exception:
+                            # Notification delivery cannot undo completed local
+                            # playout or turn it into an uncertain provider failure.
+                            logger.warning("bridge_playout_notice_failed")
+
+            self._runtime.set_playout_waiter(wait_for_playout)
 
     async def _wait_for_tts_output(self) -> None:
         if self._pending_tts_output is not None:
@@ -250,16 +315,30 @@ class RuntimeMediaBridge:
             if turn_id in self._announced_tts_turns:
                 return
             self._announced_tts_turns.add(turn_id)
-        payload: dict[str, str | bool] = {
+            if len(self._announced_tts_turns) > 64:
+                self._announced_tts_turns = {turn_id}
+                self._output_chunk_indexes = {turn_id: self._output_chunk_indexes.get(turn_id, 0)}
+        payload: dict[str, str | bool | float | None] = {
             "type": event.type.value,
             "session_id": str(event.session_id),
             "turn_id": turn_id,
+            "sequence": str(event.sequence),
+            "assignment_generation": str(self._runtime.context.assignment_generation or 0),
         }
         if isinstance(event.payload, TranscriptFramePayload):
             payload["text"] = event.payload.text
         elif isinstance(event.payload, ErrorPayload):
             payload["code"] = event.payload.code
             payload["retryable"] = event.payload.retryable
+            payload["stage"] = event.payload.stage or "runtime"
+            payload["failure_category"] = event.payload.failure_category or event.payload.code
+            payload["retry_after_seconds"] = event.payload.retry_after_seconds
+            if event.payload.provider_key:
+                payload["provider_key"] = event.payload.provider_key
+            payload["trace_id"] = self._runtime.context.trace_id
+            payload["output_generation"] = turn_id
+            if self._transport_config is not None:
+                payload["connection_id"] = self._transport_config.room_name
         try:
             result = publish(payload)
             if asyncio.iscoroutine(result):
@@ -302,6 +381,8 @@ class RuntimeMediaBridge:
             return
         if self._runtime.context.is_turn_cancelled(event.turn_id):
             return
+        if event.turn_id != self._runtime.current_turn_id:
+            return
         if (
             self._lifecycle_state
             in {
@@ -320,15 +401,9 @@ class RuntimeMediaBridge:
             return
         audio = resolver.resolve_output_audio(payload.audio_ref)
         if audio is None:
-            logger.info(
-                "bridge_tts_output_unresolved",
-                extra={
-                    "session_id": str(self._runtime.context.session_id),
-                    "turn_id": str(event.turn_id),
-                    "audio_ref": payload.audio_ref,
-                },
-            )
-            return
+            if payload.is_final:
+                return  # Providers may finish with a metadata-only marker.
+            raise RuntimeError("tts_audio_unavailable")
         turn_key = str(event.turn_id)
         chunk_index = self._output_chunk_indexes.get(turn_key, 0)
         self._output_chunk_indexes[turn_key] = chunk_index + 1
@@ -342,7 +417,7 @@ class RuntimeMediaBridge:
             chunk_index=chunk_index,
             turn_id=turn_key,
         )
-        logger.info(
+        logger.debug(
             "bridge_tts_output_published",
             extra={
                 "session_id": str(self._runtime.context.session_id),
@@ -351,9 +426,14 @@ class RuntimeMediaBridge:
                 "duration_ms": audio.duration_ms,
             },
         )
-        await self._runtime.assert_execution_owner()
+        await self._runtime.assert_audio_owner()
+        if self._runtime.context.is_turn_cancelled(event.turn_id):
+            return
         try:
+            self._runtime.mark_audio_submission(event.turn_id)
             await self._transport.publish_audio_output(output_frame)
+            self._output_turn_id = event.turn_id
+            self._runtime.mark_audio_queued(event.turn_id)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -413,6 +493,10 @@ class RuntimeMediaBridge:
         if not self._voice_input_enabled():
             return
         if event.kind == TransportAudioInputKind.STARTED:
+            if event.utterance_id is not None:
+                if event.utterance_id in self._recent_utterances:
+                    return  # Duplicate/late onset must not cancel a newer turn.
+                self._recent_utterances.append(event.utterance_id)
             current_turn = self._runtime.current_turn
             if current_turn is not None and not current_turn.state.is_terminal:
                 logger.info(
@@ -432,8 +516,11 @@ class RuntimeMediaBridge:
                 },
             )
             await self._runtime.handle_input(RuntimeInput.user_speech_started())
+            self._utterance_id = event.utterance_id
             return
 
+        if event.utterance_id is not None and event.utterance_id != self._utterance_id:
+            return
         turn = self._runtime.current_turn
         if turn is None or turn.state.is_terminal:
             logger.info(
@@ -535,23 +622,25 @@ class RuntimeMediaBridge:
             RuntimeSessionLifecycleState.STOPPING,
         }:
             self._transition(RuntimeSessionLifecycleState.STOPPING)
-        if self._runtime.running:
-            await self._runtime.stop(reason="connection_detached")
         try:
-            if self._transport.connection_state != TransportConnectionState.DISCONNECTED:
-                await self._transport.disconnect()
+            if self._runtime.running:
+                await self._runtime.stop(reason="connection_detached")
         finally:
-            if self._background_tasks:
-                await self._cancel_tasks(set(self._background_tasks))
-            if self._lifecycle_state != RuntimeSessionLifecycleState.FAILED:
-                self._transition(RuntimeSessionLifecycleState.STOPPED)
-            logger.info(
-                "bridge_ended",
-                extra={
-                    "session_id": str(self._runtime.context.session_id),
-                    "lifecycle_state": self._lifecycle_state.value,
-                },
-            )
+            try:
+                if self._transport.connection_state != TransportConnectionState.DISCONNECTED:
+                    await self._transport.disconnect()
+            finally:
+                if self._background_tasks:
+                    await self._cancel_tasks(set(self._background_tasks))
+                if self._lifecycle_state != RuntimeSessionLifecycleState.FAILED:
+                    self._transition(RuntimeSessionLifecycleState.STOPPED)
+                logger.info(
+                    "bridge_ended",
+                    extra={
+                        "session_id": str(self._runtime.context.session_id),
+                        "lifecycle_state": self._lifecycle_state.value,
+                    },
+                )
 
     def _transition(self, state: RuntimeSessionLifecycleState) -> None:
         self._lifecycle_state = state

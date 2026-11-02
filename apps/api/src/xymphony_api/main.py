@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 
@@ -66,10 +67,11 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
         request.state.trace_id = trace_id
         scope = None
         try:
-            scope = trace.get_tracer("xymphony.api").start_as_current_span("http.request")
+            scope = trace.get_tracer("xymphony.api").start_as_current_span(
+                "http.request", record_exception=False, set_status_on_exception=False
+            )
             span = scope.__enter__()
             span.set_attribute("http.method", request.method)
-            span.set_attribute("http.route", request.url.path)
             span.set_attribute("xymphony.trace_id", trace_id)
         except Exception:
             logging.getLogger(__name__).warning("http_trace_start_failed", exc_info=True)
@@ -77,9 +79,25 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
         started = perf_counter()
         try:
             response = await call_next(request)
+            if scope is not None:
+                try:
+                    span.set_attribute("http.status_code", response.status_code)
+                    if response.status_code >= 500:
+                        span.set_status(Status(StatusCode.ERROR, "http_server_error"))
+                except Exception:
+                    logging.getLogger(__name__).warning("http_trace_update_failed")
+        except BaseException as exc:
+            if scope is not None:
+                try:
+                    span.set_status(Status(StatusCode.ERROR, type(exc).__name__))
+                except Exception:
+                    logging.getLogger(__name__).warning("http_trace_update_failed")
+            raise
         finally:
             if scope is not None:
                 try:
+                    route = request.scope.get("route")
+                    span.set_attribute("http.route", getattr(route, "path", "unmatched"))
                     scope.__exit__(None, None, None)
                 except Exception:
                     logging.getLogger(__name__).warning("http_trace_finish_failed", exc_info=True)
@@ -95,6 +113,14 @@ def create_app() -> FastAPI:
     load_dotenv()
     settings = get_settings()
     configure_logging(settings.log_level)
+    logging.getLogger(__name__).info(
+        "server_voice_policy",
+        extra={
+            "voice_enabled": settings.voice_enabled,
+            "livekit_configured": settings.livekit_configured,
+            "sarvam_key_present": bool(settings.sarvam_api_key),
+        },
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:

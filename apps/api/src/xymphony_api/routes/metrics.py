@@ -88,9 +88,19 @@ def metrics(request: Request) -> PlainTextResponse:
         )
         lines.append(f"xymphony_job_oldest_queued_seconds {age}")
         slots = sql.scalar(
-            text("SELECT count(*) FROM provider_slots WHERE expires_at > clock_timestamp()")
+            text(
+                "SELECT count(*) FROM provider_slots WHERE expires_at > clock_timestamp() "
+                "AND account NOT LIKE 's%'"
+            )
         )
         lines.append(f"xymphony_provider_slots_active {slots}")
+        starts = sql.scalar(
+            text(
+                "SELECT count(*) FROM provider_slots WHERE expires_at > clock_timestamp() "
+                "AND account LIKE 's%'"
+            )
+        )
+        lines.append(f"xymphony_provider_session_starts_window {starts}")
         for kind, seconds, count in sql.execute(
             text(
                 "SELECT kind, coalesce(sum(extract(epoch FROM "

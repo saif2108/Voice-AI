@@ -33,7 +33,9 @@ class AudioActivityDetector:
         """Whether recent voiced frames are being retained for onset confirmation."""
         return not self.active and self._speech_ms > 0
 
-    def observe(self, data: bytes, *, duration_ms: int) -> tuple[bool, bool]:
+    def observe(
+        self, data: bytes, *, duration_ms: int, output_playing: bool = False
+    ) -> tuple[bool, bool]:
         """Return ``(started, ended)`` for this frame, if a boundary was crossed."""
         speech = _rms(data) >= self._threshold_rms
         started = False
@@ -50,7 +52,13 @@ class AudioActivityDetector:
                 ended = True
         elif speech:
             self._speech_ms += duration_ms
-            if self._speech_ms >= self._speech_start_ms:
+            # Preserve the low energy floor and short input in listening mode.
+            # During local output require sustained activity before interrupting;
+            # this rejects brief clicks, but is not an echo/speech classifier.
+            confirmation_ms = (
+                max(self._speech_start_ms, 120) if output_playing else self._speech_start_ms
+            )
+            if self._speech_ms >= confirmation_ms:
                 self.active = True
                 self._active_ms = 0
                 self._speech_ms = 0

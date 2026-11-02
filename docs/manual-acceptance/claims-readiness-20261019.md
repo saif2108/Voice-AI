@@ -1,5 +1,12 @@
 # Claims voice acceptance preparation — 2026-10-19
 
+**Offline implementation follow-up (2026-10-26):** see
+[voice reliability and customer intake handoff](voice-customer-intake-20261026.md).
+This adds tested AssemblyAI lifecycle/start-budget safeguards and a customer
+browser voice/review/submission integration. It does not accept live providers,
+SMS delivery, acoustic quality, or production readiness. No existing acceptance
+records, environment files, or safety gates were changed in that follow-up.
+
 **Fresh technical review (2026-10-20):** see
 [final audit](claims-final-audit-20261020.md) and
 [exact commit/file inventory](claims-final-inventory-20261020.md).
@@ -643,3 +650,20 @@ Existing safe services are not automatically restarted into a provider profile.
 To load the new adapter later, restart the relevant worker with the safe launcher;
 it remains disabled. Only explicit operator authorization/configuration can use
 the provider profile and upload gates. M11 remains deferred.
+
+## Browser voice reliability checkpoint — 22 October 2026
+
+See [the reliability implementation and evidence report](voice-reliability-20261022.md)
+for ownership/lifecycle fencing, cancellation/playout, browser recovery, diagnostics,
+isolated PostgreSQL tests and the shared-contract handoff. Existing acceptance
+claims, versions and bindings are preserved. API and both workers were restarted
+under the default safe profile and passed their health checks; browser voice is
+off initially. Automatic approval review blocked enabling the provider profile;
+the operator subsequently enabled browser voice locally. Effective gates and
+readiness were verified. The human retest produced clear audio but failed smooth
+interaction: an unintentional interruption on laptop speakers, a pronunciation
+complaint and a later normalized Groq-path rate limit remain. Persisted evidence
+includes two committed pairs, one interrupted pair and a successful claim-tool
+roundtrip. API/voice were restored to safe/off afterward and health checks pass.
+Passing automated tests does not accept echo robustness, pronunciation, sustained
+provider capacity or M1–M10 external functionality. M11 stays deferred.

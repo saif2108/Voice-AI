@@ -102,6 +102,7 @@ class TextRange(FrozenPayload):
 class TTSChunkPayload(FrozenPayload):
     audio_ref: str = Field(min_length=1, max_length=1024)
     text_range: TextRange | None = None
+    is_final: bool = False
 
 
 class AgentInterruptedPayload(FrozenPayload):
@@ -115,6 +116,10 @@ class ErrorPayload(FrozenPayload):
     code: str = Field(min_length=1, max_length=128)
     message: str = Field(min_length=1, max_length=4000)
     retryable: bool
+    stage: str | None = Field(default=None, max_length=32)
+    failure_category: str | None = Field(default=None, max_length=128)
+    provider_key: str | None = Field(default=None, max_length=64)
+    retry_after_seconds: float | None = Field(default=None, ge=0, le=86400)
 
 
 class SessionStartedPayload(FrozenPayload):

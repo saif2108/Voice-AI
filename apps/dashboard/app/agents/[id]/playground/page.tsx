@@ -14,8 +14,9 @@ type StoredMessage = {
   role: "user" | "assistant" | "system";
   parts: { type: string; payload: Record<string, unknown> }[];
   created_at: string;
+  status?: string;
 };
-type ChatMessage = { id: string; role: "user" | "assistant" | "system"; content: string };
+type ChatMessage = { id: string; role: "user" | "assistant" | "system"; content: string; interrupted?: boolean };
 
 function messageContent(message: StoredMessage): string {
   return message.parts
@@ -44,6 +45,8 @@ export default function PlaygroundPage() {
   const [mode, setMode] = useState<"text" | "voice">("text");
   const [voiceActive, setVoiceActive] = useState(false);
   const historyRequest = useRef(0);
+  const pendingCreate = useRef<{ signature: string; key: string } | null>(null);
+  const pendingText = useRef<{ session: string; content: string; key: string } | null>(null);
 
   const projectPath = `/v1/projects/${getProjectId()}`;
   const selectedSession = sessions.find((session) => session.id === sessionId);
@@ -65,6 +68,7 @@ export default function PlaygroundPage() {
       id: message.id,
       role: message.role,
       content: messageContent(message),
+      interrupted: message.status === "interrupted",
     })).filter((message) => message.role === "user" || message.role === "assistant"));
   }, [projectPath]);
 
@@ -106,6 +110,7 @@ export default function PlaygroundPage() {
       if (requestedId && !requestedSession) {
         const requestedResponse = await fetch(
           `${API_BASE_URL}${projectPath}/sessions/${encodeURIComponent(requestedId)}`,
+          { signal: AbortSignal.timeout(10_000) },
         );
         if (requestedResponse.ok) {
           const candidate: SessionInfo = await requestedResponse.json();
@@ -155,12 +160,17 @@ export default function PlaygroundPage() {
 
   useEffect(() => {
     if (mode !== "voice" || !sessionId) return;
+    let polling = false;
+    let obsolete = false;
     const timer = window.setInterval(() => {
+      if (polling) return;
+      polling = true;
       void loadHistory(sessionId).catch((caught) => {
+        if (obsolete) return;
         setError(caught instanceof Error ? caught.message : "Unable to load voice conversation.");
-      });
+      }).finally(() => { polling = false; });
     }, 3000);
-    return () => window.clearInterval(timer);
+    return () => { obsolete = true; historyRequest.current += 1; window.clearInterval(timer); };
   }, [mode, sessionId, loadHistory]);
 
   async function openSession(id: string) {
@@ -197,14 +207,18 @@ export default function PlaygroundPage() {
     if (!versionId) return;
     setError("");
     setLoading(true);
+    const signature = JSON.stringify([projectPath, agentId, versionId, workflowVersionId]);
+    if (pendingCreate.current?.signature !== signature) pendingCreate.current = { signature, key: crypto.randomUUID() };
     try {
       const response = await fetch(`${API_BASE_URL}${projectPath}/sessions`, {
         method: "POST",
+        signal: AbortSignal.timeout(15_000),
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ agent_id: agentId, agent_version_id: versionId, workflow_version_id: workflowVersionId || null, channel: "playground" }),
+        body: JSON.stringify({ agent_id: agentId, agent_version_id: versionId, workflow_version_id: workflowVersionId || null, channel: "playground", client_request_id: pendingCreate.current.key }),
       });
       if (!response.ok) throw await responseError(response);
       const session: SessionInfo = await response.json();
+      pendingCreate.current = null;
       const next = [session, ...sessions];
       setSessions(next);
       historyRequest.current += 1;
@@ -225,7 +239,7 @@ export default function PlaygroundPage() {
     setSessionAction(action);
     setError("");
     try {
-      const response = await fetch(`${API_BASE_URL}${projectPath}/sessions/${sessionId}/${action}`, { method: "POST" });
+      const response = await fetch(`${API_BASE_URL}${projectPath}/sessions/${sessionId}/${action}`, { method: "POST", signal: AbortSignal.timeout(15_000) });
       if (!response.ok) throw await responseError(response);
       const updated: SessionInfo = await response.json();
       setSessions((current) => current.map((session) => session.id === updated.id ? updated : session));
@@ -238,7 +252,7 @@ export default function PlaygroundPage() {
 
   const refreshSession = useCallback(async () => {
     if (!sessionId) return;
-    const response = await fetch(`${API_BASE_URL}${projectPath}/sessions/${sessionId}`);
+    const response = await fetch(`${API_BASE_URL}${projectPath}/sessions/${sessionId}`, { signal: AbortSignal.timeout(10_000) });
     if (!response.ok) return;
     const updated: SessionInfo = await response.json();
     setSessions((current) => current.map((session) => session.id === updated.id ? updated : session));
@@ -251,17 +265,22 @@ export default function PlaygroundPage() {
     setSending(true);
     setError("");
     const localId = crypto.randomUUID();
+    if (pendingText.current?.session !== sessionId || pendingText.current.content !== content) {
+      pendingText.current = { session: sessionId, content, key: localId };
+    }
     setMessages((previous) => [...previous, { id: localId, role: "user", content }]);
     setInput("");
     try {
       const response = await fetch(`${API_BASE_URL}${projectPath}/sessions/${sessionId}/messages`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(125_000),
+        headers: { "Content-Type": "application/json", "Idempotency-Key": pendingText.current.key },
         body: JSON.stringify({ content }),
       });
       if (!response.ok) throw await responseError(response);
       const result: { role: "assistant"; content: string } = await response.json();
       if (!result.content.trim()) throw new Error("The agent returned an empty response.");
+      pendingText.current = null;
       setMessages((previous) => [...previous, { id: crypto.randomUUID(), role: "assistant", content: result.content }]);
       try {
         await refreshSession();
@@ -318,7 +337,7 @@ export default function PlaygroundPage() {
       </div>
       {mode === "voice" && (sessionEnded ? <p className="rounded border bg-neutral-50 p-4 text-sm">This session has ended. Its conversation remains available below.</p> : <VoiceSession key={sessionId} sessionId={sessionId} onActiveChanged={setVoiceActive} onConversationChanged={() => { if (sessionId) void loadHistory(sessionId); }} onSessionChanged={() => { void refreshSession(); }} />)}
       <div className={`${mode === "voice" ? "mt-3 h-64 min-h-40 max-h-[60vh] resize-y shrink-0" : "flex-1"} space-y-4 overflow-y-auto rounded-xl border bg-neutral-50 p-5`} aria-label="Conversation history">
-        {loading ? <p className="text-sm text-neutral-500">Loading sessions and published versions…</p> : messages.length === 0 ? <div className="flex h-full flex-col items-center justify-center text-center text-neutral-500"><Sparkles className="mb-3 h-7 w-7" /><p className="font-medium">{sessionId ? "This session has no messages yet." : "Create or choose a session to start."}</p></div> : messages.map((message) => <article key={message.id} className={`flex ${message.role === "user" ? "justify-end" : "justify-start"}`}><div className={`max-w-[80%] whitespace-pre-wrap rounded-2xl px-4 py-3 text-sm ${message.role === "user" ? "bg-neutral-950 text-white" : "border bg-white text-neutral-900"}`}><p className="mb-1 text-[10px] font-semibold uppercase opacity-60">{message.role}</p>{message.content}</div></article>)}
+        {loading ? <p className="text-sm text-neutral-500">Loading sessions and published versions…</p> : messages.length === 0 ? <div className="flex h-full flex-col items-center justify-center text-center text-neutral-500"><Sparkles className="mb-3 h-7 w-7" /><p className="font-medium">{sessionId ? "This session has no messages yet." : "Create or choose a session to start."}</p></div> : messages.map((message) => <article key={message.id} className={`flex ${message.role === "user" ? "justify-end" : "justify-start"}`}><div className={`max-w-[80%] whitespace-pre-wrap rounded-2xl px-4 py-3 text-sm ${message.role === "user" ? "bg-neutral-950 text-white" : "border bg-white text-neutral-900"}`}><p className="mb-1 text-[10px] font-semibold uppercase opacity-60">{message.role}</p>{message.interrupted && <p className="mb-2 text-xs font-medium">Interrupted delivery — generated text below may not have been heard.</p>}{message.content}</div></article>)}
         {sending && <div className="flex items-center gap-2 text-sm text-neutral-500"><Loader2 className="h-4 w-4 animate-spin" />Waiting for the agent response…</div>}
       </div>
       <form onSubmit={sendMessage} className="mt-3 flex items-end gap-2">

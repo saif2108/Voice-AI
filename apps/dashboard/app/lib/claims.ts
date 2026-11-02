@@ -27,7 +27,7 @@ export function csrf(): string {
   return document.cookie.split("; ").find((entry) => entry.startsWith("xymphony_claim_csrf="))?.split("=")[1] ?? "";
 }
 
-async function claimResponse(url: string, init?: RequestInit, customer = false): Promise<Response> {
+export async function claimResponse(url: string, init?: RequestInit, customer = false): Promise<Response> {
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has("Content-Type") && typeof init.body === "string") headers.set("Content-Type", "application/json");
   if (customer && init?.method && init.method !== "GET") headers.set("X-CSRF-Token", csrf());

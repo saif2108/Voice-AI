@@ -9,12 +9,37 @@ from typing import Any
 
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
+        sdk = record.name.split(".", 1)[0] in {
+            "httpx",
+            "httpcore",
+            "openai",
+            "groq",
+            "assemblyai",
+            "elevenlabs",
+            "livekit",
+        }
         payload: dict[str, Any] = {
             "timestamp": datetime.now(tz=UTC).isoformat(),
             "level": record.levelname,
-            "msg": record.getMessage(),
+            "msg": (
+                "provider_sdk_diagnostic"
+                if sdk
+                else "http_access"
+                if record.name == "uvicorn.access"
+                else record.getMessage()
+            ),
             "logger": record.name,
         }
+        if record.name == "uvicorn.access":
+            # Customer links and credentials can occur in paths/query strings.
+            # Request middleware already supplies safe correlation IDs separately.
+            payload["msg"] = "http_access"
+            if isinstance(record.args, tuple) and len(record.args) == 5:
+                method, code = record.args[1], record.args[4]
+                if method in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}:
+                    payload["method"] = method
+                if isinstance(code, int):
+                    payload["status"] = code
         for key in (
             "request_id",
             "trace_id",
@@ -42,6 +67,31 @@ class JsonFormatter(logging.Formatter):
             "cause_code",
             "error_code",
             "provider_key",
+            "failure_category",
+            "duration_ms",
+            "state",
+            "room",
+            "connection_id",
+            "model",
+            "retry_after_seconds",
+            "provider_session_hash",
+            "assignment_generation",
+            "output_generation",
+            "retryable",
+            "event_type",
+            "chunk_index",
+            "voice_enabled",
+            "livekit_configured",
+            "sarvam_key_present",
+            "telephony_enabled",
+            "messaging_enabled",
+            "claim_media_enabled",
+            "claim_audio_stt_enabled",
+            "claim_audio_stt_upload_authorized",
+            "handoff_enabled",
+            "llm_provider_key",
+            "stt_provider_key",
+            "tts_provider_key",
         ):
             if hasattr(record, key):
                 payload[key] = getattr(record, key)
@@ -57,6 +107,10 @@ def configure_logging(level: str = "INFO") -> None:
     root.handlers.clear()
     root.addHandler(handler)
     root.setLevel(level.upper())
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        server_logger = logging.getLogger(name)
+        server_logger.handlers.clear()
+        server_logger.propagate = True
     for name in ("httpx", "httpcore", "openai", "assemblyai", "elevenlabs"):
         logging.getLogger(name).setLevel(logging.WARNING)
 

@@ -26,12 +26,18 @@ class ProviderError(Exception):
         message: str,
         provider_key: str,
         retryable: bool = False,
+        category: str | None = None,
+        status: int | None = None,
+        retry_after_seconds: float | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.provider_key = provider_key
         self.retryable = retryable
+        self.category = category or code.value
+        self.status = status
+        self.retry_after_seconds = retry_after_seconds
 
 
 class CancellationToken(Protocol):

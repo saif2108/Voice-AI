@@ -39,7 +39,9 @@ from tests.integration.claims.test_review_evidence import (  # noqa: F401
     test_scanning_and_review_are_separate_and_block_readiness,
 )
 from tests.integration.claims.test_runtime import (  # noqa: F401
+    test_atomic_batch_receipt_replay_and_canonical_reload,
     test_correction_after_context_load_wins,
+    test_interruption_before_write_blocks_and_after_commit_preserves,
     test_simulated_conversation_runs_real_runtime_tool_and_persists,
 )
 

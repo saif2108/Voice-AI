@@ -115,7 +115,9 @@ class SessionCreateRequest(BaseModel):
     deployment_id: UUID | None = None
     workflow_version_id: UUID | None = None
     channel: Channel = Channel.PLAYGROUND
+    # Accepted only by internal telephone orchestration, never public session creation.
     livekit_room: str | None = Field(default=None, max_length=256)
+    client_request_id: UUID | None = None
 
 
 class MessageListResponse(BaseModel):

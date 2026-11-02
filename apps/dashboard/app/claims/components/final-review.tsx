@@ -14,6 +14,7 @@ type Review = {
   evidence: Evidence[]; exports: Export[]; confirmation: { current: boolean; confirmed_at: string } | null;
   permissions: { can_confirm: boolean; can_upload: boolean; can_review: boolean; can_export: boolean };
   decision_history?: { evidence_id: string; revision: number; decision: string; rejection_code: string | null; actor: string; at: string }[];
+  submission?: { state: "submitted"; submitted_at: string; snapshot_digest: string } | null;
 };
 
 export default function FinalReview({ claimId, snapshot, dirty, operationGate, operationPending, onOperationPending }: { claimId?: string; snapshot: Snapshot; dirty: boolean; operationGate: ClaimOperationGate; operationPending: boolean; onOperationPending: (pending: boolean) => void }) {
@@ -23,6 +24,7 @@ export default function FinalReview({ claimId, snapshot, dirty, operationGate, o
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
   const [attestedDigest, setAttestedDigest] = useState<string | null>(null);
   const requestSequence = useRef(0);
   const receipts = useRef(memoryOperationStorage());
@@ -47,6 +49,7 @@ export default function FinalReview({ claimId, snapshot, dirty, operationGate, o
     submitting.current = true;
     onOperationPending?.(true);
     setBusy(true); setError(""); setNotice("");
+    setBusyAction(path);
     const storageKey = `claim-review:${snapshot.claim.claim_id}:${path}`;
     try {
       const pending = resolvePendingOperation(receipts.current, storageKey, JSON.stringify(data));
@@ -59,7 +62,7 @@ export default function FinalReview({ claimId, snapshot, dirty, operationGate, o
       if (!mounted.current) return;
       if (caught instanceof ClaimError && caught.status >= 400 && caught.status < 500) clearPendingOperation(receipts.current, storageKey);
       setError((caught as Error).message); await load().catch(() => {});
-    } finally { submitting.current = false; operationGate?.release(); onOperationPending?.(false); if (mounted.current) setBusy(false); }
+    } finally { submitting.current = false; operationGate?.release(); onOperationPending?.(false); if (mounted.current) { setBusy(false); setBusyAction(null); } }
   }
 
   async function upload(requirement: string, file: File | undefined, replaces?: Evidence) {
@@ -138,6 +141,13 @@ export default function FinalReview({ claimId, snapshot, dirty, operationGate, o
     {customer && <><label className="block"><input type="checkbox" checked={attestedDigest === review.snapshot_digest} disabled={busy || operationPending || dirty || !matchesCurrentSnapshot || !review.permissions.can_confirm} onChange={(e) => setAttestedDigest(e.target.checked ? review.snapshot_digest : null)} /> I have reviewed this saved revision and confirm the intake information is accurate. This does not submit a claim to an insurer.</label><button className="rounded border p-2 disabled:opacity-40" disabled={busy || operationPending || dirty || !matchesCurrentSnapshot || attestedDigest !== review.snapshot_digest || !review.permissions.can_confirm} onClick={() => void action("/confirm", { ...revisions, snapshot_digest: review.snapshot_digest, text_version: "final-intake-accuracy-v1" })}>Confirm reviewed revision</button></>}
     <button className="rounded border p-2 disabled:opacity-40" disabled={busy || operationPending || dirty || !matchesCurrentSnapshot || !review.permissions.can_export || !review.confirmation?.current || !review.ready} onClick={() => void action("/exports", revisions)}>Generate intake summary PDF</button>
     {review.exports.map((item) => { const current = matchesCurrentSnapshot && item.current; return <div key={item.id}><p>PDF · Claim {item.claim_revision} / Form {item.form_revision} · {item.status} · {current ? "Current" : "Superseded or historical"}{item.error_code && ` · ${item.error_code}`}</p><button className="underline disabled:opacity-40" disabled={busy || operationPending || item.status !== "ready"} onClick={() => void download(`/exports/${item.id}/download`, `claim-summary-r${item.claim_revision}.pdf`)}>Download {current ? "current" : "historical"} PDF</button>{item.status === "failed" && current && <button className="ml-3 underline" disabled={busy || operationPending} onClick={() => void action("/exports", revisions)}>Retry PDF generation</button>}</div>; })}
+    {!customer && review.submission && <p role="status">The customer submitted this intake for claims review at {new Date(review.submission.submitted_at).toLocaleString()}. {review.submission.snapshot_digest !== review.snapshot_digest && "The current staff record differs from the preserved submitted snapshot."}</p>}
+    {customer && <section aria-label="Submit intake for review" className="space-y-3 rounded border p-4">
+      <h3 className="font-semibold">Submit your intake for claims review</h3>
+      <p>Finish the conversation, resolve the requirements above, and confirm the reviewed revision before submitting. Submission sends the saved intake to your claims team; it does not file a claim with an insurer.</p>
+      {review.submission ? <p role="status">Intake submitted for claims review at {new Date(review.submission.submitted_at).toLocaleString()}. {review.submission.snapshot_digest !== review.snapshot_digest && "The staff record has changed since submission; your submitted snapshot is preserved."}</p> :
+        <button type="button" className="min-h-11 rounded bg-neutral-900 px-4 text-white disabled:opacity-40" disabled={actionUnavailable || dirty || !review.ready || !review.confirmation?.current} onClick={() => void action("/submit", { ...revisions, snapshot_digest: review.snapshot_digest, text_version: "final-intake-accuracy-v1", authorize_submission: true })}>{busyAction === "/submit" ? "Submitting intake…" : "Submit intake for claims review"}</button>}
+    </section>}
     <p>Customer confirmation, operator review and insurer submission are separate. This workflow does not submit to an insurer.</p>
     <style jsx global>{`@media print { @page { margin: 12mm; } body:has(.claim-summary-print) *:not(:has(.claim-summary-print)):not(.claim-summary-print):not(.claim-summary-print *) { display: none !important; } body:has(.claim-summary-print), body *:has(.claim-summary-print) { display: block !important; height: auto !important; min-height: 0 !important; margin: 0 !important; padding: 0 !important; border: 0 !important; } .claim-summary-print { display: block !important; width: auto; background: white; color: black; } }`}</style>
   </section>;

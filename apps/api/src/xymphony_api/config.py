@@ -56,6 +56,10 @@ class Settings(BaseSettings):
     )
     provider_deadline_seconds: float = Field(default=60, ge=1, le=120)
     provider_cooldown_seconds: int = Field(default=30, ge=1, le=300)
+    assemblyai_session_starts_per_minute: int = Field(default=5, ge=1, le=1000)
+    assemblyai_session_start_scope: str = Field(
+        default="server", pattern=r"^[A-Za-z0-9_.:-]{1,64}$"
+    )
     evaluation_deadline_seconds: int = Field(default=1200, ge=30, le=3600)
     project_document_limit: int = Field(default=1000, ge=1, le=100000)
     project_knowledge_bytes: int = Field(default=50000000, ge=1000, le=1000000000)

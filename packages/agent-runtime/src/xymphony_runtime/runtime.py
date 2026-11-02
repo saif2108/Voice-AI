@@ -7,9 +7,10 @@ import contextlib
 import inspect
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime
+from time import perf_counter
 from typing import Any, cast
 from uuid import UUID, uuid4
 
@@ -162,6 +163,7 @@ class AgentRuntime:
         workflow_run_store: WorkflowRunStore | None = None,
         operation_recorder: OperationRecorder | None = None,
         execution_guard: Callable[[], Awaitable[None]] | None = None,
+        audio_execution_guard: Callable[[], Awaitable[None]] | None = None,
         domain_context: Callable[[UUID], Awaitable[LLMMessage]] | None = None,
         turn_boundary: TurnBoundary | None = None,
         context_manifest_recorder: ContextManifestRecorder | None = None,
@@ -175,6 +177,7 @@ class AgentRuntime:
         self._context_manifest_recorder = context_manifest_recorder
         self._context = context
         self._execution_guard = execution_guard
+        self._audio_execution_guard = audio_execution_guard
         self._domain_context = domain_context
         self._turn_boundary = turn_boundary
         self._execution_control = execution_control
@@ -257,6 +260,18 @@ class AgentRuntime:
         self._current_turn_id: UUID | None = None
         self._admitted_events: list[Event] = []
         self._active_tasks: set[asyncio.Task[None]] = set()
+        self._pipeline_tasks: dict[UUID, asyncio.Task[None]] = {}
+        self._settlement_tasks: set[asyncio.Task[None]] = set()
+        self._playout_waiter: Callable[[], Awaitable[None]] | None = None
+        self._delivery: dict[UUID, str] = {}
+        self._turn_deadlines: dict[UUID, float] = {}
+        self._generated_exchanges: dict[UUID, tuple[str, str]] = {}
+        self._queued_turns: set[UUID] = set()
+        self._turn_timings: dict[UUID, dict[str, float]] = {}
+        self._receipt_turns: set[UUID] = set()
+        self._closing_stt_tasks: set[asyncio.Task[None]] = set()
+        self._settling_turns: set[UUID] = set()
+        self._speech_overrides: dict[UUID, str] = {}
         self._listeners: list[EventListener] = []
         self._llm_cancel_tokens: dict[UUID, EventCancellationToken] = {}
         self._stt_cancel_tokens: dict[UUID, EventCancellationToken] = {}
@@ -289,6 +304,11 @@ class AgentRuntime:
     async def assert_execution_owner(self) -> None:
         if self._execution_guard is not None:
             await self._execution_guard()
+
+    async def assert_audio_owner(self) -> None:
+        guard = self._audio_execution_guard or self._execution_guard
+        if guard is not None:
+            await guard()
 
     @property
     def running(self) -> bool:
@@ -335,7 +355,30 @@ class AgentRuntime:
         """Apply media backpressure before requesting the next synthesized chunk."""
         self._tts_output_waiter = waiter
 
-    async def announcement_audio(self, text: str) -> AsyncIterator[TTSOutputAudioFrame]:
+    def set_playout_waiter(self, waiter: Callable[[], Awaitable[None]]) -> None:
+        self._playout_waiter = waiter
+
+    def delivery_status(self, turn_id: UUID) -> str:
+        return self._delivery.get(turn_id, "not_started")
+
+    def mark_audio_queued(self, turn_id: UUID) -> None:
+        if not self._context.is_turn_cancelled(turn_id):
+            self._queued_turns.add(turn_id)
+            self._delivery[turn_id] = "queued"
+
+    def mark_audio_submission(self, turn_id: UUID) -> None:
+        # capture_frame may enqueue audio before its await completes. Treat a
+        # cancelled in-flight submission as uncertain, never definitely unheard.
+        if not self._context.is_turn_cancelled(turn_id):
+            self._queued_turns.add(turn_id)
+            self._delivery[turn_id] = "submission_pending"
+            timings = self._turn_timings.setdefault(turn_id, {})
+            if "endpoint_observed" in timings and "endpoint_to_first_submission_ms" not in timings:
+                timings["endpoint_to_first_submission_ms"] = (
+                    perf_counter() - timings["endpoint_observed"]
+                ) * 1000
+
+    async def announcement_audio(self, text: str) -> AsyncGenerator[TTSOutputAudioFrame, None]:
         """Synthesize a server-authored announcement, never a fabricated user turn."""
         await self.assert_execution_owner()
         if not self.running or self._tts_provider is None or self._tts_config is None:
@@ -365,6 +408,11 @@ class AgentRuntime:
             token.cancel()
 
     async def aclose(self) -> None:
+        if self._settlement_tasks:
+            done, pending = await asyncio.wait(self._settlement_tasks, timeout=15)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*done, *pending, return_exceptions=True)
         for provider in (
             self._llm_provider,
             self._summary_llm_provider,
@@ -397,6 +445,10 @@ class AgentRuntime:
         self._context.request_shutdown()
         await self._cancel_active_turn()
         await self._cancel_active_tasks()
+        if self._settlement_tasks:
+            await asyncio.wait_for(
+                asyncio.gather(*tuple(self._settlement_tasks), return_exceptions=True), timeout=15
+            )
         self.admit_event(session_ended_event(self._context, reason=reason))
         if reason in {"connection_detached", "worker_draining"}:
             self._context.session_status = SessionStatus.PAUSED
@@ -480,20 +532,63 @@ class AgentRuntime:
         await self._run_assistant_pipeline(turn, runtime_input.text.strip())
 
     async def _run_assistant_pipeline(self, turn: RuntimeTurn, user_text: str) -> None:
-        if self._turn_boundary is not None:
-            await asyncio.to_thread(self._turn_boundary.running, turn.id, user_text)
+        task = asyncio.current_task()
+        if task is not None:
+            self._pipeline_tasks[turn.id] = task
         with observe(
             self._context, "agent.turn", recorder=self._operation_recorder, turn_id=turn.id
-        ):
+        ) as outcome:
             try:
-                await self._run_assistant_pipeline_impl(turn, user_text)
-            finally:
-                if self._turn_boundary is not None:
-                    await asyncio.to_thread(
-                        self._turn_boundary.finish_failure,
-                        turn.id,
-                        cancelled=self._context.is_turn_cancelled(turn.id),
+                async with asyncio.timeout_at(self._turn_deadlines.get(turn.id)):
+                    older = tuple(
+                        value
+                        for key, value in self._pipeline_tasks.items()
+                        if key != turn.id and value is not task and not value.done()
                     )
+                    if older:
+                        await asyncio.shield(asyncio.gather(*older, return_exceptions=True))
+                    if self._turn_boundary is not None:
+                        if self._settlement_tasks:
+                            await asyncio.shield(asyncio.gather(*tuple(self._settlement_tasks)))
+                        if turn.id not in self._receipt_turns:
+                            await self._admit_receipt(turn.id)
+                        await asyncio.to_thread(self._turn_boundary.running, turn.id, user_text)
+                    await self._run_assistant_pipeline_impl(turn, user_text)
+                if turn.error_code:
+                    outcome.fail(turn.error_code)
+                elif self._context.is_turn_cancelled(turn.id):
+                    outcome.fail("cancelled")
+            except asyncio.CancelledError:
+                outcome.fail("cancelled")
+                if not self._context.is_turn_cancelled(turn.id):
+                    raise
+            except TimeoutError:
+                self._fail_provider_turn(turn, stage="turn", category="timeout")
+                outcome.fail("turn_timeout")
+            finally:
+                outcome.attributes["delivery_status"] = self.delivery_status(turn.id)
+                outcome.attributes.update(
+                    {
+                        key: value
+                        for key, value in self._turn_timings.get(turn.id, {}).items()
+                        if key.endswith("_ms")
+                    }
+                )
+                if turn.error_code and turn.id in self._queued_turns:
+                    try:
+                        await asyncio.to_thread(self._persist_interrupted_exchange, turn.id)
+                    except Exception:
+                        logger.warning("interrupted_delivery_record_unavailable")
+                        outcome.attributes["delivery_recorded"] = False
+                try:
+                    if self._turn_boundary is not None and turn.id in self._receipt_turns:
+                        await asyncio.to_thread(
+                            self._turn_boundary.finish_failure,
+                            turn.id,
+                            cancelled=self._context.is_turn_cancelled(turn.id),
+                        )
+                finally:
+                    self._pipeline_tasks.pop(turn.id, None)
 
     async def _run_assistant_pipeline_impl(self, turn: RuntimeTurn, user_text: str) -> None:
         cancel_token = EventCancellationToken()
@@ -516,10 +611,29 @@ class AgentRuntime:
                     assistant_text = await self._run_llm_stream(turn, user_text, cancel_token)
             if assistant_text is None or turn.state.is_terminal:
                 return
+            self._delivery[turn.id] = "generated"
+            self._generated_exchanges[turn.id] = (user_text, assistant_text)
             if self._tts_provider is not None and self._tts_config is not None:
                 stage = "tts"
+                self._delivery[turn.id] = "synthesis_started"
                 async with asyncio.timeout(_TTS_STAGE_TIMEOUT_SECONDS):
                     await self._run_tts_stream(turn, assistant_text, cancel_token)
+                    if (
+                        self._playout_waiter is not None
+                        and not turn.state.is_terminal
+                        and turn.id not in self._queued_turns
+                    ):
+                        raise ProviderError(
+                            code=ProviderErrorCode.PROVIDER,
+                            provider_key=self._tts_config.provider_key,
+                            message="No speech audio was submitted",
+                            retryable=False,
+                        )
+                    if self._playout_waiter is not None and not turn.state.is_terminal:
+                        self._delivery[turn.id] = "queued"
+                        await self._playout_waiter()
+                        if not self._context.is_turn_cancelled(turn.id):
+                            self._delivery[turn.id] = "local_playout_completed"
             if turn.state.is_terminal:
                 return
             await asyncio.to_thread(self._persist_turn_exchange, turn, user_text, assistant_text)
@@ -556,7 +670,9 @@ class AgentRuntime:
             self._fail_provider_turn(turn, stage="rag", category="unavailable")
         except ProviderError as exc:
             cancel_token.cancel()
-            self._fail_provider_turn(turn, stage=stage, category=exc.code.value)
+            self._fail_provider_turn(
+                turn, stage=stage, category=exc.code.value, retryable=exc.retryable
+            )
         except Exception:
             cancel_token.cancel()
             logger.exception(
@@ -576,12 +692,19 @@ class AgentRuntime:
             if turn.state.is_terminal and self._current_turn_id == turn.id:
                 self._current_turn_id = None
 
-    def _fail_provider_turn(self, turn: RuntimeTurn, *, stage: str, category: str) -> None:
+    def _fail_provider_turn(
+        self, turn: RuntimeTurn, *, stage: str, category: str, retryable: bool | None = None
+    ) -> None:
+        if retryable is None:
+            retryable = category not in {"auth", "invalid_request", "unexpected_error"}
         code = "knowledge_unavailable" if stage == "rag" else f"{stage}_{category}"
+        self._delivery[turn.id] = (
+            "delivery_failed_uncertain" if turn.id in self._queued_turns else f"{stage}_failed"
+        )
         message = (
             "Required knowledge is unavailable; no grounded answer was generated."
             if stage == "rag"
-            else f"The {stage.upper()} stage failed. Please try another turn."
+            else f"The {stage.upper()} stage failed. Review the session before retrying."
         )
         if not turn.state.is_terminal:
             turn.fail(error_code=code)
@@ -591,7 +714,8 @@ class AgentRuntime:
                     turn_id=turn.id,
                     code=code,
                     message=message,
-                    retryable=True,
+                    retryable=retryable,
+                    stage=stage,
                 )
             )
         if self._current_turn_id == turn.id:
@@ -894,7 +1018,9 @@ class AgentRuntime:
         return answer
 
     async def _handle_user_speech_started(self) -> None:
-        turn = await self._begin_turn()
+        # Capturing/transcribing has no business authority. Admit durable execution
+        # only once a real transcript is ready, so SQL cannot stall mic capture.
+        turn = await self._begin_turn(defer_receipt=self.speech_input_enabled)
         self.admit_event(user_speech_started_event(self._context, turn_id=turn.id))
         if self._stt_provider is None or self._stt_config is None:
             return
@@ -922,6 +1048,7 @@ class AgentRuntime:
         if turn.state.is_terminal or turn.id in self._finalizing_turns:
             return
         self._finalizing_turns.add(turn.id)
+        self._turn_timings.setdefault(turn.id, {})["endpoint_observed"] = perf_counter()
         try:
             if turn.id not in self._speech_ended_turn_ids:
                 self._speech_ended_turn_ids.add(turn.id)
@@ -933,7 +1060,18 @@ class AgentRuntime:
 
             queue = self._stt_audio_queues.get(turn.id)
             if queue is not None:
-                await queue.put(None)
+                if queue.full():
+                    token = self._stt_cancel_tokens.get(turn.id)
+                    if token is not None:
+                        token.cancel()
+                    pending = self._stt_tasks.get(turn.id)
+                    if pending is not None:
+                        pending.cancel()
+                        await asyncio.gather(pending, return_exceptions=True)
+                    self._cleanup_stt_turn(turn.id)
+                    self._fail_provider_turn(turn, stage="stt", category="buffer_overflow")
+                    return
+                queue.put_nowait(None)
 
             task = self._stt_tasks.get(turn.id)
             if task is not None and task is not asyncio.current_task():
@@ -1023,15 +1161,34 @@ class AgentRuntime:
         else:
             self.admit_event(error_event(self._context, code=code, message=message))
 
-    async def _begin_turn(self) -> RuntimeTurn:
+    async def _admit_receipt(self, turn_id: UUID) -> None:
+        assert self._turn_boundary is not None
+        admission = asyncio.create_task(asyncio.to_thread(self._turn_boundary.begin, turn_id))
+        try:
+            await asyncio.shield(admission)
+        except asyncio.CancelledError:
+            # The SQL thread still owns its transaction; settle AFTER it returns.
+            await asyncio.shield(admission)
+            await asyncio.to_thread(self._turn_boundary.finish_failure, turn_id, cancelled=True)
+            raise
+        self._receipt_turns.add(turn_id)
+
+    async def _begin_turn(self, *, defer_receipt: bool = False) -> RuntimeTurn:
+        if len(self._settlement_tasks) >= 16:
+            raise InvalidRuntimeInputError("Previous turn cleanup is still in progress")
         if self._current_turn_id is not None:
             current = self._turns[self._current_turn_id]
             if not current.state.is_terminal:
                 raise InvalidRuntimeInputError("a turn is already active")
 
         turn_id = uuid4()
-        if self._turn_boundary is not None:
-            await asyncio.to_thread(self._turn_boundary.begin, turn_id)
+        if self._settlement_tasks and not defer_receipt:
+            # Playback has already stopped. Serialize only the durable admission boundary.
+            await asyncio.wait_for(
+                asyncio.shield(asyncio.gather(*tuple(self._settlement_tasks))), timeout=15
+            )
+        if self._turn_boundary is not None and not defer_receipt:
+            await self._admit_receipt(turn_id)
         turn = RuntimeTurn.create(
             turn_id=turn_id,
             session_id=self._context.session_id,
@@ -1040,11 +1197,26 @@ class AgentRuntime:
         )
         turn.activate()
         if len(self._turns) >= 64:
-            oldest = next(iter(self._turns))
-            if self._turns[oldest].state.is_terminal:
+            oldest = next(
+                (
+                    key
+                    for key, value in self._turns.items()
+                    if value.state.is_terminal and key not in self._settling_turns
+                ),
+                None,
+            )
+            if oldest is not None:
                 self._turns.pop(oldest)
                 self._tool_exchanges.pop(oldest, None)
+                self._delivery.pop(oldest, None)
+                self._turn_deadlines.pop(oldest, None)
+                self._generated_exchanges.pop(oldest, None)
+                self._queued_turns.discard(oldest)
+                self._turn_timings.pop(oldest, None)
+                self._receipt_turns.discard(oldest)
+                self._speech_overrides.pop(oldest, None)
         self._turns[turn_id] = turn
+        self._turn_deadlines[turn_id] = asyncio.get_running_loop().time() + 120
         self._current_turn_id = turn_id
         logger.info(
             "turn_started",
@@ -1061,7 +1233,7 @@ class AgentRuntime:
         if self._context.is_turn_cancelled(turn.id):
             raise StaleTurnEventError(f"turn {turn.id} is cancelled")
         turn.complete()
-        if self._turn_boundary is not None:
+        if self._turn_boundary is not None and turn.id in self._receipt_turns:
             await asyncio.to_thread(self._turn_boundary.finish_failure, turn.id, cancelled=True)
         if self._current_turn_id == turn.id:
             self._current_turn_id = None
@@ -1090,11 +1262,45 @@ class AgentRuntime:
             tts_cancel_token.cancel()
         self._context.cancel_turn(turn_id)
         turn.cancel()
-        if self._turn_boundary is not None:
-            await asyncio.to_thread(self._turn_boundary.finish_failure, turn.id, cancelled=True)
+        self._delivery[turn.id] = "interrupted_delivery_uncertain"
+        started = perf_counter()
         self.admit_event(agent_interrupted_event(self._context, turn_id=turn_id))
+        self._turn_timings.setdefault(turn_id, {})["output_clear_call_ms"] = (
+            perf_counter() - started
+        ) * 1000
         if self._current_turn_id == turn_id:
             self._current_turn_id = None
+        pipeline = self._pipeline_tasks.get(turn_id)
+        if pipeline is not None and pipeline is not asyncio.current_task():
+            pipeline.cancel()
+        stt_task = self._stt_tasks.get(turn_id)
+        if stt_task is not None and stt_task is not asyncio.current_task():
+            stt_task.cancel()
+            self._closing_stt_tasks.add(stt_task)
+            stt_task.add_done_callback(self._closing_stt_tasks.discard)
+        settlement = asyncio.create_task(self._settle_cancelled_turn(turn_id, pipeline))
+        self._settling_turns.add(turn_id)
+        self._settlement_tasks.add(settlement)
+        settlement.add_done_callback(self._settlement_tasks.discard)
+        settlement.add_done_callback(lambda _: self._settling_turns.discard(turn_id))
+        settlement.add_done_callback(self._observe_cleanup)
+
+    @staticmethod
+    def _observe_cleanup(task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and task.exception() is not None:
+            logger.warning("turn_cleanup_failed", extra={"stage": "settlement"})
+
+    async def _settle_cancelled_turn(
+        self, turn_id: UUID, pipeline: asyncio.Task[None] | None
+    ) -> None:
+        if pipeline is not None and pipeline is not asyncio.current_task():
+            await asyncio.wait_for(
+                asyncio.shield(asyncio.gather(pipeline, return_exceptions=True)), timeout=15
+            )
+        if self._turn_boundary is not None and turn_id in self._receipt_turns:
+            await asyncio.to_thread(self._turn_boundary.finish_failure, turn_id, cancelled=True)
+        if turn_id in self._queued_turns and turn_id in self._generated_exchanges:
+            await asyncio.to_thread(self._persist_interrupted_exchange, turn_id)
         stt_task = self._stt_tasks.get(turn_id)
         if stt_task is not None and stt_task is not asyncio.current_task():
             # A cooperative flag cannot wake a stream waiting on queue.get().
@@ -1133,6 +1339,8 @@ class AgentRuntime:
 
         def _done(completed: asyncio.Task[None]) -> None:
             self._active_tasks.discard(completed)
+            if not completed.cancelled() and completed.exception() is not None:
+                logger.warning("runtime_task_failed", extra={"stage": "background"})
 
         task.add_done_callback(_done)
         return task
@@ -1449,8 +1657,8 @@ class AgentRuntime:
                 "provider": self._llm_config.provider_key if self._llm_config else "none",
                 "model": self._llm_config.model if self._llm_config else "none",
             },
-        ):
-            return await self._run_llm_stream_impl(
+        ) as outcome:
+            result = await self._run_llm_stream_impl(
                 turn,
                 text,
                 cancel,
@@ -1461,6 +1669,11 @@ class AgentRuntime:
                 plan_proposal=plan_proposal,
                 grounding_repair=grounding_repair,
             )
+            if turn.error_code:
+                outcome.fail(turn.error_code)
+            elif cancel.cancelled:
+                outcome.fail("cancelled")
+            return result
 
     async def _run_llm_stream_impl(
         self,
@@ -1716,6 +1929,8 @@ class AgentRuntime:
                         message=exc.message,
                         turn_id=turn.id,
                         retryable=exc.retryable,
+                        stage="llm",
+                        provider_key=exc.provider_key,
                     )
                 )
                 if self._current_turn_id == turn.id:
@@ -1773,6 +1988,15 @@ class AgentRuntime:
                     full_text = await self._finalize_grounded_answer(
                         turn, full_text, cancel, text, repair_sources, model_request_id
                     )
+                    if "```" in raw_text and normalize_response(raw_text) == normalize_response(
+                        full_text
+                    ):
+                        prose = normalize_response(speech_response(raw_text))
+                        self._speech_overrides[turn.id] = (
+                            prose
+                            or "The response includes formatted information. "
+                            "Please review the text response."
+                        )
                     self.admit_event(
                         llm_response_event(
                             self._context,
@@ -1965,7 +2189,7 @@ class AgentRuntime:
         if self._tts_provider is None or self._tts_config is None:
             return
 
-        text = speech_response(text)
+        text = self._speech_overrides.get(turn.id, speech_response(text))
         if not text:
             return
         request = TTSRequest(
@@ -1974,6 +2198,15 @@ class AgentRuntime:
             text=text,
             params=self._tts_config.params,
         )
+        profile = getattr(self._tts_provider, "speech_profile", None)
+        if callable(profile):
+            effective = profile(request)
+            digest = effective.get("digest")
+            if isinstance(digest, str):
+                outcome.attributes["speech_profile_sha256"] = digest
+            for key, value in effective.items():
+                if isinstance(value, (str, int, float)):
+                    outcome.attributes["speech_" + key] = value
         logger.info(
             "tts_started",
             extra={
@@ -1984,12 +2217,19 @@ class AgentRuntime:
         )
 
         try:
+            first_audio_started = perf_counter()
+            first_audio = True
             async with _closing_provider_stream(
                 self._tts_provider.stream(request, cancel=cancel)
             ) as provider_stream:
                 async for chunk in provider_stream:
                     if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
                         return
+                    if first_audio and not chunk.is_final:
+                        outcome.attributes["first_audio_ms"] = (
+                            perf_counter() - first_audio_started
+                        ) * 1000
+                        first_audio = False
                     text_range = None
                     if chunk.text_range is not None:
                         text_range = TextRange(
@@ -2002,6 +2242,7 @@ class AgentRuntime:
                             turn_id=turn.id,
                             audio_ref=chunk.audio_ref,
                             text_range=text_range,
+                            is_final=chunk.is_final,
                         )
                     )
                     if self._tts_output_waiter is not None:
@@ -2027,6 +2268,8 @@ class AgentRuntime:
                     message=exc.message,
                     turn_id=turn.id,
                     retryable=exc.retryable,
+                    stage="tts",
+                    provider_key=exc.provider_key,
                 )
             )
             if self._current_turn_id == turn.id:
@@ -2082,9 +2325,20 @@ class AgentRuntime:
         *,
         outcome: ObservationOutcome,
     ) -> None:
+        if self._closing_stt_tasks:
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(
+                        asyncio.gather(*tuple(self._closing_stt_tasks), return_exceptions=True)
+                    ),
+                    timeout=12,
+                )
+            except TimeoutError:
+                outcome.fail("cleanup_timeout")
+                self._fail_provider_turn(turn, stage="stt", category="cleanup_timeout")
+                self._cleanup_stt_turn(turn.id)
+                return
         await self.assert_execution_owner()
-        if self._turn_boundary is not None:
-            await asyncio.to_thread(self._turn_boundary.running, turn.id, "")
         if self._stt_provider is None or self._stt_config is None:
             return
 
@@ -2093,6 +2347,8 @@ class AgentRuntime:
             model=self._stt_config.model,
             language=self._stt_config.language,
             params=self._stt_config.params,
+            session_id=self._context.session_id,
+            turn_id=turn.id,
         )
 
         try:
@@ -2129,6 +2385,10 @@ class AgentRuntime:
                     message=exc.message,
                     turn_id=turn.id,
                     retryable=exc.retryable,
+                    stage="stt",
+                    provider_key=exc.provider_key,
+                    failure_category=exc.category,
+                    retry_after_seconds=exc.retry_after_seconds,
                 )
             )
             if self._current_turn_id == turn.id:
@@ -2160,7 +2420,11 @@ class AgentRuntime:
             self._fail_provider_turn(turn, stage="stt", category="unexpected_error")
         finally:
             self._cleanup_stt_turn(turn.id)
-            if self._turn_boundary is not None and turn.state.is_terminal:
+            if (
+                self._turn_boundary is not None
+                and turn.state.is_terminal
+                and turn.id in self._receipt_turns
+            ):
                 await asyncio.to_thread(
                     self._turn_boundary.finish_failure,
                     turn.id,
@@ -2205,9 +2469,13 @@ class AgentRuntime:
             text=user_text,
         )
         tool_exchanges = self._tool_exchanges.get(turn.id)
-        part_metadata: dict[str, JsonValue] | None = (
-            {"tool_exchanges": cast(JsonValue, tool_exchanges)} if tool_exchanges else None
-        )
+        part_metadata: dict[str, JsonValue] = {"delivery_status": self.delivery_status(turn.id)}
+        if self.voice_output_enabled:
+            part_metadata["synthesis_text"] = self._speech_overrides.get(
+                turn.id, speech_response(assistant_text)
+            )
+        if tool_exchanges:
+            part_metadata["tool_exchanges"] = cast(JsonValue, tool_exchanges)
         assistant_message = build_text_message(
             session_id=self._context.session_id,
             turn_id=turn.id,
@@ -2229,6 +2497,27 @@ class AgentRuntime:
                 "turn_id": str(turn.id),
             },
         )
+
+    def _persist_interrupted_exchange(self, turn_id: UUID) -> None:
+        """Generated text is auditable, never presented as fully delivered history."""
+        from xymphony_contracts.enums import MessageStatus
+
+        append = getattr(self._conversation_repository, "append_interrupted_exchange", None)
+        if not callable(append):
+            return
+        user, assistant = self._generated_exchanges[turn_id]
+        messages = tuple(
+            build_text_message(
+                session_id=self._context.session_id,
+                turn_id=turn_id,
+                organization_id=self._context.organization_id,
+                role=role,
+                text=text,
+                part_metadata={"delivery_status": "interrupted_delivery_uncertain"},
+            ).model_copy(update={"status": MessageStatus.INTERRUPTED})
+            for role, text in ((MessageRole.USER, user), (MessageRole.ASSISTANT, assistant))
+        )
+        append(messages)
 
     def _sync_session_status(
         self,

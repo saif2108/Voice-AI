@@ -1,6 +1,7 @@
 """Dedicated cookie-authenticated customer surface. No staff credentials issued."""
 
 from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Request, Response
 from fastapi.responses import StreamingResponse
@@ -17,7 +18,7 @@ from xymphony_api.claims.customer_access import (
     exchange,
 )
 from xymphony_api.claims.streams import reserve, stream
-from xymphony_api.config import get_settings
+from xymphony_api.config import Settings, get_settings
 from xymphony_api.db import get_session_factory
 from xymphony_api.deps import get_db_session
 from xymphony_api.errors import AppError
@@ -133,6 +134,138 @@ def get_claim(
     service = customer(request, sql)
     admission(request, "customer-read", str(service.repo.customer.id))
     return service.snapshot()
+
+
+class CustomerVoiceStart(Contract):
+    connection_id: UUID
+
+
+class CustomerVoiceStop(Contract):
+    room_name: str | None = Field(default=None, min_length=1, max_length=256)
+
+
+@router.post("/claim/voice-token")
+def customer_voice_token(
+    body: CustomerVoiceStart,
+    request: Request,
+    response: Response,
+    sql: Session = Depends(get_db_session),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    from xymphony_api.claims.intake import CustomerIntake
+    from xymphony_api.routes.sessions import VoiceConnectionRequest, start_session_voice
+    from xymphony_api.services import SessionService
+    from xymphony_api.voice_policy import VoicePolicy
+
+    claims = customer(request, sql)
+    # Admission before any persistent session creation; never probe providers.
+    if not VoicePolicy(settings.voice_enabled, settings.livekit_configured).allowed:
+        raise AppError(
+            code="livekit_not_configured",
+            message="Browser voice is disabled or unavailable",
+            status_code=503,
+        )
+    runtime = CustomerIntake(claims).prepare(body.connection_id)
+    credentials = start_session_voice(
+        claims.repo.project_id,
+        runtime.id,
+        SessionService(sql),
+        settings,
+        VoiceConnectionRequest(connection_id=body.connection_id),
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return {**credentials.model_dump(mode="json"), "session_id": str(runtime.id)}
+
+
+@router.get("/claim/voice")
+def customer_voice_status(
+    request: Request, response: Response, sql: Session = Depends(get_db_session)
+) -> dict[str, Any]:
+    from xymphony_api.claims.intake import CustomerIntake, voice_settling
+
+    response.headers["Cache-Control"] = "no-store, private"
+
+    claims = customer(request, sql)
+    admission(request, "customer-read", str(claims.repo.customer.id))
+    intake = CustomerIntake(claims)
+    receipt = intake.current()
+    if receipt and receipt.customer_session_id != claims.repo.customer.id:
+        return {"session_id": None, "status": "recovery_required"}
+    runtime = intake.runtime()
+    return {
+        "session_id": str(runtime.id) if runtime else None,
+        "status": runtime.status if runtime else "ready",
+        "settled": not voice_settling(sql, claims.repo.customer.claim_id),
+    }
+
+
+@router.get("/claim/voice/messages")
+def customer_voice_messages(
+    request: Request, response: Response, sql: Session = Depends(get_db_session)
+) -> dict[str, Any]:
+    from xymphony_api.claims.intake import CustomerIntake
+    from xymphony_api.services import SessionService
+
+    response.headers["Cache-Control"] = "no-store, private"
+
+    claims = customer(request, sql)
+    admission(request, "customer-read", str(claims.repo.customer.id))
+    intake = CustomerIntake(claims)
+    receipt = intake.current()
+    if receipt and receipt.customer_session_id != claims.repo.customer.id:
+        return {"items": []}
+    runtime = intake.runtime()
+    if runtime is None:
+        return {"items": []}
+    items = SessionService(sql).list_messages(claims.repo.project_id, runtime.id, limit=200)
+    return {
+        "items": [
+            {
+                "role": item.role.value,
+                "content": "".join(
+                    str(part.payload["text"])
+                    for part in item.parts
+                    if part.type == "text" and isinstance(part.payload.get("text"), str)
+                ),
+            }
+            for item in items
+            if item.role.value in {"user", "assistant"}
+        ]
+    }
+
+
+@router.post("/claim/voice-stop")
+def customer_voice_stop(
+    body: CustomerVoiceStop,
+    request: Request,
+    sql: Session = Depends(get_db_session),
+) -> dict[str, Any]:
+    from xymphony_api.claims.intake import CustomerIntake
+    from xymphony_api.services import SessionService
+
+    claims = customer(request, sql)
+    runtime = CustomerIntake(claims).runtime()
+    if runtime is not None and runtime.status not in {"completed", "failed", "terminated"}:
+        if body.room_name is None:
+            raise AppError(
+                code="voice_room_required", message="Connection is required", status_code=422
+            )
+        stopped = SessionService(sql).stop_session(
+            claims.repo.project_id, runtime.id, expected_room=body.room_name
+        )
+        return {"state": stopped.status.value}
+    return {"state": runtime.status if runtime is not None else "ready"}
+
+
+@router.post("/claim/voice-end")
+def customer_voice_end(
+    body: CustomerVoiceStop,
+    request: Request,
+    sql: Session = Depends(get_db_session),
+) -> dict[str, str]:
+    from xymphony_api.claims.intake import CustomerIntake
+
+    return CustomerIntake(customer(request, sql)).end(body.room_name)
 
 
 @router.patch("/claim/form/fields/{field_id}")

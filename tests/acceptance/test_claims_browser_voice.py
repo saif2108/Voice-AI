@@ -29,7 +29,10 @@ from xymphony_api.worker_coordination import WorkerCoordinator
 
 
 def test_existing_api_binds_browser_session_without_call_or_voice_dispatch(
-    client, bound, test_settings, monkeypatch  # noqa: F811
+    client,  # noqa: F811
+    bound,  # noqa: F811
+    test_settings,  # noqa: F811
+    monkeypatch,  # noqa: F811
 ):
     factory, _, project, claim, original, _ = bound
     monkeypatch.setattr(test_settings, "voice_enabled", False)
@@ -68,11 +71,14 @@ def test_existing_api_binds_browser_session_without_call_or_voice_dispatch(
         runtime = sql.get(SessionRow, UUID(runtime_id))
         assert runtime is not None and runtime.channel == "playground"
         assert runtime.livekit_room is None
-        assert sql.scalar(
-            select(func.count()).select_from(CallRequestRow).where(
-                CallRequestRow.project_id == project
+        assert (
+            sql.scalar(
+                select(func.count())
+                .select_from(CallRequestRow)
+                .where(CallRequestRow.project_id == project)
             )
-        ) == 0
+            == 0
+        )
 
 
 @pytest.mark.asyncio
@@ -80,7 +86,7 @@ async def test_browser_room_uses_claim_tool_and_actual_worker_fence_without_sip(
     factory, actor, project, claim, runtime, _ = bound
     with factory.begin() as sql:
         room = SessionService(sql).prepare_voice_session(project, runtime.id)
-        assert room.startswith("xymphony-session-")
+        assert room.startswith("xymphony-voice-")
     with pytest.raises(ConflictError) as unguarded:
         await RuntimeClaimAdapter(factory, project, runtime.id).context(uuid4())
     assert unguarded.value.code == "claim_worker_required"

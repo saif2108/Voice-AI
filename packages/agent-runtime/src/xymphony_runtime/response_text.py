@@ -67,6 +67,15 @@ def normalize_response(text: str) -> str:
 
 
 def speech_response(text: str) -> str:
-    """Omit machine-readable provenance labels; keep the normalized answer's facts."""
+    """Speak public prose; structured data stays intact in the displayed transcript."""
+    try:
+        structured = json.loads(text)
+    except (ValueError, RecursionError):
+        pass
+    else:
+        if isinstance(structured, (dict, list)):
+            return "The response contains structured information. Please review the text response."
+    # Never read a fenced program or hidden machine payload as conversational speech.
+    text = re.sub(r"```[\s\S]*?(?:```|$)", "", text)
     text = re.sub(r"\[source:[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}\]", "", text)
     return "\n".join(line.strip() for line in text.splitlines() if line.strip()).strip()

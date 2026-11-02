@@ -168,6 +168,8 @@ class CustomerClaimService(ClaimService):
         self.repo = CustomerRepository(sql, secret)
 
     def snapshot(self) -> dict[str, Any]:
+        from xymphony_api.claims.intake import submission
+
         # Shared organization lock serializes snapshot/call-event watermarks with
         # all existing domain writers; no transaction survives the HTTP request.
         self.repo.authorize(write=True)
@@ -178,7 +180,8 @@ class CustomerClaimService(ClaimService):
             state.pop("confirmation", None)
             if not spec.customer_editable:
                 state["value"] = None
-        terminal = snapshot.claim.status in {"completed", "cancelled"}
+        submitted = submission(self.sql, snapshot.claim.claim_id)
+        terminal = snapshot.claim.status in {"completed", "cancelled"} or submitted is not None
         proofs = self.sql.scalars(
             select(CustomerAttestationRow).where(
                 CustomerAttestationRow.claim_id == snapshot.claim.claim_id,
@@ -205,7 +208,13 @@ class CustomerClaimService(ClaimService):
             permissions=dict(
                 can_edit=not terminal,
                 can_attest=not terminal,
-                read_only_reason="This claim is terminal" if terminal else None,
+                read_only_reason=(
+                    "This intake has been submitted"
+                    if submitted
+                    else "This claim is terminal"
+                    if terminal
+                    else None
+                ),
             ),
             attestations=[
                 dict(
@@ -222,7 +231,13 @@ class CustomerClaimService(ClaimService):
         )
 
     def mutate(self, field_id: str, body: FieldMutation, key: str, action: str) -> dict[str, Any]:
+        from xymphony_api.claims.intake import submission
+
         self.repo.authorize(write=True)
+        if submission(self.sql, self.repo.customer.claim_id):
+            raise AppError(
+                code="intake_submitted", message="Submitted intake is read-only", status_code=409
+            )
         snapshot = self.get(self.repo.customer.claim_id)
         self._editable(self.repo.claim(snapshot.claim.claim_id, lock=True))
         spec = field_spec(snapshot.form.definition, field_id)

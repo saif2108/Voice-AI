@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import gettempdir
 from uuid import UUID
@@ -15,9 +16,48 @@ from xymphony_api.models import WorkerProcessRow
 
 
 def record(kind: str, process_id: UUID) -> None:
-    Path(gettempdir(), "xymphony-" + kind + ".json").write_text(
-        json.dumps({"pid": os.getpid(), "process_id": str(process_id)}), encoding="utf-8"
+    path = Path(gettempdir(), "xymphony-" + kind + ".json")
+    previous = json.loads(path.read_text()) if path.exists() else {}
+    _write(
+        path,
+        {
+            "pid": os.getpid(),
+            "process_id": str(process_id),
+            "status": "active",
+            "started_at": datetime.now(UTC).isoformat(),
+            "previous_exit": previous.get("exit", previous.get("previous_exit")),
+        },
     )
+
+
+def _write(path: Path, state: dict[str, object]) -> None:
+    temporary = path.with_suffix(f".{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(state), encoding="utf-8")
+    temporary.replace(path)
+
+
+def record_exit(kind: str, process_id: UUID, reason: str) -> None:
+    """Content-free stop evidence survives terminal loss; never clobber a replacement."""
+    path = Path(gettempdir(), "xymphony-" + kind + ".json")
+    try:
+        state = json.loads(path.read_text())
+        if state.get("process_id") != str(process_id):
+            return
+        state["status"] = "stopped"
+        state["exit"] = {"at": datetime.now(UTC).isoformat(), "reason": reason[:64]}
+        _write(path, state)
+    except (OSError, ValueError):
+        # Diagnostics cannot replace the underlying shutdown outcome.
+        pass
+
+
+def record_current_exit(kind: str, reason: str) -> None:
+    try:
+        state = json.loads(Path(gettempdir(), "xymphony-" + kind + ".json").read_text())
+        if state.get("pid") == os.getpid():
+            record_exit(kind, UUID(state["process_id"]), reason)
+    except (OSError, ValueError, KeyError):
+        pass
 
 
 def process_alive(pid: int) -> bool:
@@ -50,6 +90,8 @@ def process_alive(pid: int) -> bool:
 def main() -> None:
     kind = sys.argv[1]
     state = json.loads(Path(gettempdir(), "xymphony-" + kind + ".json").read_text())
+    if state.get("status") == "stopped":
+        raise SystemExit(1)
     if not process_alive(int(state["pid"])):
         raise SystemExit(1)
     with get_session_factory(get_settings())() as sql:

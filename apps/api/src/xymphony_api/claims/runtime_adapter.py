@@ -98,6 +98,10 @@ class RuntimeClaimAdapter:
         runtime = sql.get(SessionRow, self.session_id, with_for_update=True)
         if runtime is None or runtime.project_id != self.project_id:
             raise NotFoundError("Runtime session not found")
+        from xymphony_api.claims.intake import customer_voice_valid
+
+        if not customer_voice_valid(sql, runtime.id):
+            raise ConflictError("customer_access_invalid", "Customer voice access has expired")
         if runtime.status not in {"initializing", "active"}:
             raise ConflictError("claim_runtime_unavailable", "Runtime session is not active")
         if runtime.channel == "telephony":

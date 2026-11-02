@@ -6,6 +6,90 @@ was performed during implementation. Existing external-action gates stay unchang
 
 Current reliability follow-up: [voice repair and retest evidence](manual-acceptance/sarvam-voice-reliability-20261022.md).
 
+## Optional pronunciation dictionary (2026-10-26)
+
+The existing adapter now accepts optional `tts.params.dict_id` and forwards it
+unchanged as `dict_id` on REST and HTTP-stream synthesis. Omitted/null values add
+no field; existing voices, pacing and text are unchanged. This is an existing
+vendor dictionary ID, **not** an inline map, file path or upload instruction.
+The shared API/version and adapter validator rejects nonstrings, empty IDs,
+whitespace/control/non-ASCII characters and values over 256 characters before
+HTTP. These are local input bounds, not a claimed vendor ID pattern.
+
+The official [creation reference](https://docs.sarvam.ai/api-reference/pronunciation-dictionary/create),
+[REST reference](https://docs.sarvam.ai/api-reference/text-to-speech/convert) and
+[stream reference](https://docs.sarvam.ai/api-reference/text-to-speech/convert-stream)
+explicitly support v3/v4 Flash. The
+[dictionary guide](https://docs.sarvam.ai/api/api-guides-tutorials/text-to-speech/pronunciation-dictionary)
+still has a conflicting “v3 only” limits row. Endpoint support is documented;
+live v4 account acceptance and audible correction remain **untested**.
+
+No dictionary-management endpoint/UI, upload, paid request or automatic retry was
+added. A rejected dictionary fails without silently dropping it. Only an ID hash
+is added to the effective speech profile; it is not a hash of mutable dictionary
+contents. Keep a reviewed contents snapshot for any future listening campaign.
+See the [separate controlled procedures](manual-acceptance/voice-interruption-pronunciation-20261026.md)
+for the illustrative `en-IN` vehicle entry, evidence limits and required future
+authorization. Ordinary synthesis text is never respelled by this integration.
+
+## Controlled browser pacing follow-up (2026-10-22)
+
+`SARVAM_TTS_PACE` is an optional **process environment override** for Sarvam
+synthesis. Leave it unset for the published version's existing `params.speed`
+behavior. The authorized acceptance worker uses `0.95` (modestly slower than
+1.0). This setting applies to every Sarvam provider constructed in that process;
+use it only in the isolated acceptance services. It does not update published
+versions, config hashes, sessions, bindings, or ElevenLabs. Remove the process
+setting and restart the affected services to restore version-derived pacing.
+Only finite values from 0.5 to 2.0 are accepted; invalid settings fail locally.
+
+The REST and HTTP-stream endpoint references explicitly document `pace` 0.5–2.0
+for v4 Flash. The voice catalog identifies `simran_en_customer` as an English
+customer persona; it stays the baseline. `sanchita_en_insurance` remains an
+optional separately authorized audition, not a silent voice change.
+
+The current official documents disagree about other controls: the endpoint
+references say pitch/loudness are v2-only and temperature supports v4, while the
+v4 best-practice guide says pitch/loudness are supported and temperature is
+ignored. This follow-up adds neither pitch/loudness nor an expressiveness knob.
+Existing temperature 0.6 is retained without claiming improved expressiveness.
+No SSML, emotion tags, fillers, text stretching, volume gain, retries or fallback
+are added. Punctuation and concise natural wording remain responsible for pauses.
+
+Short answers remain one synthesis request. When text exceeds the adapter's
+2,500-character bound, splitting now prefers the last complete sentence within
+that bound, retaining every character and falling back to whitespace when no
+sentence boundary is available. Existing 16 kHz mono linear16 streaming, ordered
+20 ms frames, cancellation, queue clearing, deadlines and bounds remain intact.
+The runtime synthesizes the final normalized answer after tool handling; it
+does not synthesize incremental tool-call arguments. Its existing normalizer
+removes presentation Markdown/provenance but deliberately preserves data/code
+when the final answer contains them; it is not a universal JSON/code redactor.
+Do not claim arbitrary structured model output can never reach speech.
+
+The manual voice profile must explicitly set `VOICE_ENABLED=true` and keep
+`TELEPHONY_ENABLED`, `MESSAGING_ENABLED`, `CLAIM_MEDIA_ENABLED`,
+`CLAIM_AUDIO_STT_ENABLED`, `CLAIM_AUDIO_STT_UPLOAD_AUTHORIZED`, `HANDOFF_ENABLED`
+false. Start API and voice via the existing launcher with `--provider-config`;
+that flag retains operator settings and still checks the acceptance DB and
+pending-work guard. It does not enable gates itself. Keep customer origin local,
+customer secure-cookie setting false for localhost, and CORS restricted to the
+two local dashboard origins as in the safe profile. No `.env` edit is needed.
+
+Configuration preparation sends no provider requests and creates no room. The
+existing stopped session remains pinned to v2 with stored speed 1.0; actual
+synthesis uses the explicit process override. Live audio quality, intonation,
+provider quota and smooth repeat turns still require the human browser test.
+No active local cooldown proves only local admission is clear; it does not prove
+Groq account quota recovered. Stop after the first provider failure.
+
+Sources checked for this follow-up:
+
+- [HTTP stream API reference](https://docs.sarvam.ai/api-reference/text-to-speech/convert-stream)
+- [REST API reference](https://docs.sarvam.ai/api-reference/text-to-speech/convert)
+- [v4 best-practice guide](https://docs.sarvam.ai/api/api-guides-tutorials/text-to-speech/best-practices)
+- [Voice catalog](https://docs.sarvam.ai/api/api-guides-tutorials/text-to-speech/voices)
+
 ## Configuration and version flow
 
 ElevenLabs remains the default for new agents and unchanged published versions.

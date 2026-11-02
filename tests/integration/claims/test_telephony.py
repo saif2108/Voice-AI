@@ -777,7 +777,8 @@ def test_public_sessions_cannot_join_private_telephone_rooms(client, calls):
                 "livekit_room": "claim-call-private",
             },
         )
-        assert response.status_code == 409
+        assert response.status_code == 422
+        assert response.json()["code"] == "room_server_owned"
     assert client.post("/v1/dev/livekit/token", params={
         "room":"claim-call-private", "identity":"unrelated",
     }).status_code == 403

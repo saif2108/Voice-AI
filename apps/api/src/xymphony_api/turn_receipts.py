@@ -28,6 +28,7 @@ class PostgresTurnBoundary:
         content: str | None = None,
         guard: Guard | None = None,
         cleanup_guard: Guard | None = None,
+        voice: bool = False,
     ) -> None:
         self.factory = factory
         self.session_id = session_id
@@ -37,6 +38,7 @@ class PostgresTurnBoundary:
         self.guard = guard
         self.cleanup_guard = cleanup_guard or guard
         self.receipt_id: UUID | None = None
+        self.voice = voice
 
     def completed_response(self) -> str | None:
         if self.request_key is None:
@@ -97,7 +99,7 @@ class PostgresTurnBoundary:
                     active.updated_at = now
                 conflict = True
             else:
-                key = self.request_key or str(turn_id)
+                key = self.request_key or ("voice:" + str(turn_id) if self.voice else str(turn_id))
                 if sql.scalar(
                     select(TurnReceiptRow.id).where(
                         TurnReceiptRow.session_id == self.session_id,

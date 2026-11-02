@@ -6,6 +6,7 @@ telemetry backend must never change an agent turn's outcome.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -95,7 +96,7 @@ def observe(
     span = None
     try:
         try:
-            scope = _tracer.start_as_current_span(kind)
+            scope = _tracer.start_as_current_span(kind, record_exception=False)
             span = scope.__enter__()
             for key, value in safe_attributes.items():
                 span.set_attribute(key, value)
@@ -108,18 +109,19 @@ def observe(
         try:
             yield outcome
         except BaseException as exc:
-            status = "error"
+            status = "cancelled" if isinstance(exc, asyncio.CancelledError) else "error"
             error_code = getattr(exc, "code", type(exc).__name__)
             if span is not None:
                 try:
-                    span.record_exception(exc)
+                    # Exception strings/tracebacks can include prompts or provider bodies.
+                    span.add_event("operation_failed", {"exception.type": type(exc).__name__})
                 except Exception:
                     logger.warning("otel_record_exception_failed", exc_info=True)
             raise
     finally:
         safe_attributes.update(outcome.attributes)
         if outcome.error_code is not None and status != "error":
-            status = "error"
+            status = "cancelled" if outcome.error_code == "cancelled" else "error"
             error_code = outcome.error_code
         if span is not None and status == "error":
             try:
