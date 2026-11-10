@@ -21,11 +21,12 @@ from xymphony_api.claims.contracts import (
     AttemptCreate,
     ClaimStatus,
     ClaimTransition,
+    Contract,
     utcnow,
 )
 from xymphony_api.claims.customer_access import CustomerClaimService, denied
 from xymphony_api.claims.events import append_change
-from xymphony_api.claims.models import ClaimSessionRow
+from xymphony_api.claims.models import ClaimRequestRow, ClaimSessionRow
 from xymphony_api.claims.review import ConfirmReview, ReviewService
 from xymphony_api.claims.review_models import ReviewOperationRow
 from xymphony_api.claims.service import digest
@@ -43,6 +44,19 @@ class SubmitIntake(ConfirmReview):
     def explicit_authorization(cls, value: Any) -> bool:
         if value is not True:
             raise ValueError("Explicit submission authorization is required")
+        return True
+
+
+class NewConversation(Contract):
+    request_id: UUID
+    previous_session_id: UUID
+    authorize_new_conversation: Literal[True]
+
+    @field_validator("authorize_new_conversation", mode="before")
+    @classmethod
+    def explicit_authorization(cls, value: Any) -> bool:
+        if value is not True:
+            raise ValueError("Explicit new conversation authorization is required")
         return True
 
 
@@ -161,9 +175,10 @@ class CustomerIntake:
                     claim_id=self.claim_id,
                     project_id=self.project,
                     customer_session_id=self.customer.id,
-                    request_key="browser-intake:" + str(request_id),
+                    request_key="browser-recover:" + str(request_id),
                     input_hash=digest({"kind": "browser_intake", "request_id": str(request_id)}),
                     result=dict(receipt.result),
+                    created_at=self.sql.scalar(select(func.clock_timestamp())),
                 )
             )
             self.sql.flush()
@@ -184,12 +199,104 @@ class CustomerIntake:
         claim = self.claims.repo.claim(self.claim_id, lock=True)
         self.claims._editable(claim)
         existing = self.runtime(recover=True, request_id=request_id)
+        # A staff-selected new immutable version applies only at a safe pause.
+        # Never rewrite a runtime's pinned version or migrate an active room.
+        selected_id = AccessSettings().customer_voice_versions.get(str(self.project))
+        if (
+            existing is not None
+            and existing.status == "paused"
+            and selected_id
+            and selected_id != existing.agent_version_id
+        ):
+            selected = self.sql.get(AgentVersionRow, selected_id)
+            if not (
+                selected
+                and selected.project_id == self.project
+                and selected.organization_id == existing.organization_id
+                and selected.agent_id == existing.agent_id
+                and selected.status == "published"
+                and any(
+                    t.get("tool_name") == "propose_claim_fields" and t.get("enabled", True)
+                    for t in selected.tools
+                )
+            ):
+                raise ConflictError(
+                    "customer_voice_unavailable",
+                    "The configured version cannot recover this conversation",
+                )
+            role = self.sql.scalar(
+                select(MembershipRow.role).where(
+                    MembershipRow.organization_id == selected.organization_id,
+                    MembershipRow.user_id == claim.created_by,
+                )
+            )
+            if role not in {"owner", "admin", "developer"}:
+                raise ConflictError(
+                    "customer_voice_unavailable", "Claims operator assistance is required"
+                )
+            if existing.livekit_room or voice_settling(self.sql, self.claim_id):
+                raise ConflictError(
+                    "claim_attempt_active", "Wait for the previous voice worker to stop"
+                )
+            self.end(None)
+            existing = None
         if existing is not None:
             if existing.status in {"completed", "terminated", "failed"}:
                 raise ConflictError(
                     "intake_ended", "The conversation ended; continue with the review form"
                 )
             return existing
+        return self._create(request_id, claim)
+
+    def new_conversation(self, body: NewConversation) -> dict[str, str]:
+        """Append a new intake; never reset terminal runtimes or submit claim data."""
+        self.lock()
+        key = "browser-new:" + str(body.request_id)
+        fingerprint = digest(body.model_dump(mode="json"))
+        prior = self.sql.scalar(
+            select(CustomerOperationRow).where(
+                CustomerOperationRow.customer_session_id == self.customer.id,
+                CustomerOperationRow.request_key == key,
+            )
+        )
+        if prior is not None:
+            if prior.input_hash != fingerprint:
+                raise ConflictError("idempotency_conflict", "Request ID was already used")
+            return dict(prior.result)
+        if submission(self.sql, self.claim_id):
+            raise ConflictError("intake_submitted", "This intake has already been submitted")
+        claim = self.claims.repo.claim(self.claim_id, lock=True)
+        self.claims._editable(claim)
+        existing = self.runtime(recover=True, request_id=body.request_id)
+        if existing is None or existing.id != body.previous_session_id:
+            raise ConflictError("stale_intake", "Reload the current conversation before continuing")
+        if existing.status != "completed":
+            raise ConflictError("intake_not_completed", "Complete the current conversation first")
+        if existing.livekit_room or voice_settling(self.sql, self.claim_id):
+            raise ConflictError(
+                "claim_voice_settling", "Wait for the previous voice worker to stop"
+            )
+        runtime = self._create(uuid5(self.customer.id, "new:" + str(body.request_id)), claim)
+        result = {
+            "session_id": str(runtime.id),
+            "previous_session_id": str(existing.id),
+            "status": "created",
+        }
+        self.sql.add(
+            CustomerOperationRow(
+                claim_id=self.claim_id,
+                project_id=self.project,
+                customer_session_id=self.customer.id,
+                request_key=key,
+                input_hash=fingerprint,
+                result=result,
+            )
+        )
+        self.sql.flush()
+        append_change(self.sql, self.claim_id, self.project, category="browser_intake_created")
+        return result
+
+    def _create(self, request_id: UUID, claim: ClaimRequestRow) -> SessionRow:
         if self.sql.scalar(
             select(ClaimSessionRow.id)
             .where(
@@ -251,7 +358,7 @@ class CustomerIntake:
                 expected_claim_revision=claim.revision,
                 runtime_session_id=runtime.id,
             ),
-            "browser-bind:" + str(self.customer.id),
+            "browser-bind:" + str(self.customer.id) + ":" + str(request_id),
         )
         assert attempt.claim_session is not None
         self.sql.add(
@@ -266,6 +373,7 @@ class CustomerIntake:
                     "runtime_session_id": str(runtime.id),
                     "claim_session_id": str(attempt.claim_session.claim_session_id),
                 },
+                created_at=self.sql.scalar(select(func.clock_timestamp())),
             )
         )
         self.sql.flush()

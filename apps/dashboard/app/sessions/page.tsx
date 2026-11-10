@@ -1,13 +1,12 @@
 "use client";
 
-import { getProjectId, pagedItems } from "../lib/api";
+import { API_BASE_URL, getProjectId, pagedItems } from "../lib/api";
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { MessageSquare, Search, ArrowUpRight } from "lucide-react";
 import DashboardShell from "../components/dashboard-shell";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 interface SessionInfo {
   id: string;

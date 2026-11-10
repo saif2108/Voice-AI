@@ -88,6 +88,11 @@ def main() -> None:
             ),
             uuid4().hex,
         )
+        if "--voice-draft" in sys.argv:
+            from tests.manual.acceptance_voice_draft import prepare_voice_draft
+
+            agent, version = prepare_voice_draft(sql, project.id)
+            print("Synthetic draft (not published):", agent.id, version.id, flush=True)
         delivery = NotificationService(sql, project.id, user.id).create(
             claim.snapshot.claim.claim_id,
             LinkRequest(
@@ -154,7 +159,6 @@ def main() -> None:
 
         threading.Thread(target=fixture_worker, daemon=True).start()
 
-    @app.get("/browser-fixture", response_class=HTMLResponse)
     def fixture() -> str:
         if "--review-evidence" in sys.argv:
             return (
@@ -163,11 +167,6 @@ def main() -> None:
                 '<form method="post" action="/browser-fixture-open">'
                 '<button>Open isolated customer claim</button></form>'
             )
-        return (
-            '<h1>Disposable local fixture only</h1><a href="http://localhost:3002/claims/access#token='
-            + token
-            + '">Open isolated customer claim</a>'
-        )
 
     if "--review-evidence" in sys.argv:
         from fastapi.responses import RedirectResponse
@@ -190,6 +189,16 @@ def main() -> None:
             response.set_cookie("xymphony_claim_csrf", csrf, samesite="strict", path="/")
             return response
 
+    if "--review-evidence" in sys.argv:
+        app.add_api_route("/browser-fixture", fixture, response_class=HTMLResponse)
+    else:
+        from tests.manual.fresh_customer_fixture import install_fresh_customer_fixture
+
+        install_fresh_customer_fixture(
+            app, sessionmaker(engine, expire_on_commit=False), project.id, user.id,
+            claim.snapshot.claim.claim_id,
+            MessagingSettings().model_copy(update={"messaging_cooldown_seconds": 1}),
+        )
     print("Retained isolated browser database:", name)
     try:
         uvicorn.run(app, host="127.0.0.1", port=8002, access_log=False)

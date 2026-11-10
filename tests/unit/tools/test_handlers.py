@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+
 import pytest
+
 from xymphony_contracts.llm import LLMToolCall
 from xymphony_contracts.tools import ToolErrorCode
 from xymphony_tools import (
@@ -18,7 +20,6 @@ from xymphony_tools import (
     register_builtin_tools,
 )
 from xymphony_tools.handlers import create_calculator_tool  # tool name="calculator"
-
 
 # --- Calculator Tests ---
 
@@ -128,9 +129,7 @@ def test_lookup_customer_not_found() -> None:
 
 
 def test_custom_customer_database() -> None:
-    custom_db = [
-        {"id": "c_99", "name": "Custom User", "email": "custom@test.com", "phone": "123"}
-    ]
+    custom_db = [{"id": "c_99", "name": "Custom User", "email": "custom@test.com", "phone": "123"}]
     res = lookup_customer("c_99", customers=custom_db)
     assert res["found"] is True
     assert res["customer"]["name"] == "Custom User"

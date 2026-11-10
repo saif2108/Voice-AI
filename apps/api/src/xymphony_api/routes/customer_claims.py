@@ -17,6 +17,7 @@ from xymphony_api.claims.customer_access import (
     check_csrf,
     exchange,
 )
+from xymphony_api.claims.intake import NewConversation
 from xymphony_api.claims.streams import reserve, stream
 from xymphony_api.config import Settings, get_settings
 from xymphony_api.db import get_session_factory
@@ -144,6 +145,19 @@ class CustomerVoiceStop(Contract):
     room_name: str | None = Field(default=None, min_length=1, max_length=256)
 
 
+@router.post("/claim/voice-new")
+def customer_voice_new(
+    body: NewConversation,
+    request: Request,
+    response: Response,
+    sql: Session = Depends(get_db_session),
+) -> dict[str, str]:
+    from xymphony_api.claims.intake import CustomerIntake
+
+    response.headers["Cache-Control"] = "no-store, private"
+    return CustomerIntake(customer(request, sql)).new_conversation(body)
+
+
 @router.post("/claim/voice-token")
 def customer_voice_token(
     body: CustomerVoiceStart,
@@ -181,7 +195,7 @@ def customer_voice_token(
 def customer_voice_status(
     request: Request, response: Response, sql: Session = Depends(get_db_session)
 ) -> dict[str, Any]:
-    from xymphony_api.claims.intake import CustomerIntake, voice_settling
+    from xymphony_api.claims.intake import CustomerIntake, customer_voice_valid, voice_settling
 
     response.headers["Cache-Control"] = "no-store, private"
 
@@ -190,6 +204,22 @@ def customer_voice_status(
     intake = CustomerIntake(claims)
     receipt = intake.current()
     if receipt and receipt.customer_session_id != claims.repo.customer.id:
+        from xymphony_api.models import SessionRow
+
+        previous = sql.get(SessionRow, UUID(receipt.result["runtime_session_id"]))
+        if (
+            previous is not None
+            and previous.project_id == claims.repo.project_id
+            and previous.status == "completed"
+            and not customer_voice_valid(sql, previous.id)
+        ):
+            # Expose only this authorized claim's settled history. Ownership is
+            # recovered by the existing explicit, CSRF-protected voice-new POST.
+            return {
+                "session_id": str(previous.id),
+                "status": "completed",
+                "settled": not voice_settling(sql, claims.repo.customer.claim_id),
+            }
         return {"session_id": None, "status": "recovery_required"}
     runtime = intake.runtime()
     return {
@@ -203,8 +233,12 @@ def customer_voice_status(
 def customer_voice_messages(
     request: Request, response: Response, sql: Session = Depends(get_db_session)
 ) -> dict[str, Any]:
+    from sqlalchemy import select
+
     from xymphony_api.claims.intake import CustomerIntake
-    from xymphony_api.services import SessionService
+    from xymphony_api.claims.models import ClaimSessionRow
+    from xymphony_api.mapping import message_to_contract
+    from xymphony_api.models import ConversationMessageRow, SessionRow
 
     response.headers["Cache-Control"] = "no-store, private"
 
@@ -217,7 +251,24 @@ def customer_voice_messages(
     runtime = intake.runtime()
     if runtime is None:
         return {"items": []}
-    items = SessionService(sql).list_messages(claims.repo.project_id, runtime.id, limit=200)
+    # A safe version cutover creates a new immutable runtime; claim-scoped access
+    # still includes the preserved conversation from its previous attempts.
+    rows = sql.scalars(
+        select(ConversationMessageRow)
+        .join(
+            ClaimSessionRow, ClaimSessionRow.runtime_session_id == ConversationMessageRow.session_id
+        )
+        .join(SessionRow, SessionRow.id == ConversationMessageRow.session_id)
+        .where(
+            ClaimSessionRow.claim_id == claims.repo.customer.claim_id,
+            ClaimSessionRow.project_id == claims.repo.project_id,
+            SessionRow.project_id == claims.repo.project_id,
+            ConversationMessageRow.organization_id == SessionRow.organization_id,
+        )
+        .order_by(ConversationMessageRow.created_at.desc(), ConversationMessageRow.sequence.desc())
+        .limit(200)
+    ).all()
+    items = [message_to_contract(row) for row in reversed(rows)]
     return {
         "items": [
             {

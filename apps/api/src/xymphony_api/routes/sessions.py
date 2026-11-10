@@ -196,14 +196,16 @@ def start_session_voice(
     )
     participant = mint_participant_token(
         LiveKitCredentials(
-            url=settings.livekit_url,  # type: ignore[arg-type]
+            url=settings.livekit_public_url or settings.livekit_url,  # type: ignore[arg-type]
             api_key=settings.livekit_api_key,  # type: ignore[arg-type]
             api_secret=settings.livekit_api_secret,  # type: ignore[arg-type]
         ),
         room_name=room,
         identity=browser_identity(room) or f"browser-{uuid4().hex}",
         ttl_seconds=600,
-        can_publish_data=False,
+        # The room-scoped browser sends nonce/generation-bound playback observations.
+        # Worker transport accepts only that protocol, not client runtime/claim events.
+        can_publish_data=True,
         can_publish_sources=["microphone"],
     )
     return LiveKitTokenResponse(

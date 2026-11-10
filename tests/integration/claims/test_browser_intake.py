@@ -79,6 +79,177 @@ def start(d, headers, connection=None):
     return response.json()
 
 
+@pytest.mark.parametrize("paused,fresh_owner", [(False, False), (True, False), (True, True)])
+def test_staff_version_mapping_rotates_only_a_safe_pause_and_preserves_history(
+    intake, monkeypatch, paused, fresh_owner
+):
+    from datetime import UTC, datetime
+
+    from xymphony_api.models import AgentVersionRow, ConversationMessageRow
+
+    d = intake
+    headers = login(d)
+    connection = uuid4()
+    original = start(d, headers, connection)
+    original_id = UUID(original["session_id"])
+    with d["factory"].begin() as sql:
+        runtime = sql.get(SessionRow, original_id)
+        old = sql.get(AgentVersionRow, runtime.agent_version_id)
+        old_id = old.id
+        version = uuid4()
+        sql.add(
+            AgentVersionRow(
+                id=version,
+                organization_id=old.organization_id,
+                project_id=old.project_id,
+                agent_id=old.agent_id,
+                version_n=old.version_n + 1,
+                status="published",
+                published_at=datetime.now(UTC),
+                instructions=old.instructions,
+                personality=old.personality,
+                require_knowledge=old.require_knowledge,
+                intelligence=old.intelligence,
+                locale=old.locale,
+                llm=old.llm,
+                stt=old.stt,
+                tts=old.tts,
+                tools=old.tools,
+                config_hash="b" * 64,
+            )
+        )
+        message_id = uuid4()
+        sql.add(
+            ConversationMessageRow(
+                id=message_id,
+                session_id=runtime.id,
+                turn_id=uuid4(),
+                organization_id=runtime.organization_id,
+                role="user",
+                status="committed",
+                parts=[{"type": "text", "payload": {"text": "Preserved synthetic answer"}}],
+                sequence=1,
+            )
+        )
+    monkeypatch.setenv("CUSTOMER_VOICE_VERSIONS", json.dumps({str(d["project"]): str(version)}))
+    if paused:
+        assert (
+            d["client"]
+            .post(
+                "/v1/customer/claim/voice-stop",
+                headers=headers,
+                json={"room_name": original["room_name"]},
+            )
+            .status_code
+            == 200
+        )
+    if fresh_owner:
+        from datetime import timedelta
+        from urllib.parse import parse_qs, urlsplit
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from sqlalchemy import update
+        from tests.manual.fresh_customer_fixture import install_fresh_customer_fixture
+
+        from xymphony_api.claims.contracts import utcnow
+
+        with d["factory"].begin() as sql:
+            sql.execute(
+                update(NotificationRow)
+                .where(NotificationRow.id == d["notification"])
+                .values(created_at=utcnow() - timedelta(seconds=120))
+            )
+        app = FastAPI()
+        install_fresh_customer_fixture(
+            app,
+            d["factory"],
+            d["project"],
+            d["actor"],
+            d["claim"],
+            d["settings"],
+            recover_paused_owner=True,
+        )
+        with TestClient(app, follow_redirects=False) as fixture:
+            issued = fixture.post("/browser-fixture/open", headers={"Origin": "http://testserver"})
+        assert issued.status_code == 303
+        token = parse_qs(urlsplit(issued.headers["location"]).fragment)["token"][0]
+        assert (
+            d["client"]
+            .post(
+                "/v1/customer/access/exchange",
+                json={"token": token},
+                headers={"Origin": "http://localhost:3002"},
+            )
+            .status_code
+            == 200
+        )
+        headers = {
+            **headers,
+            "X-CSRF-Token": d["client"].cookies.get("xymphony_claim_csrf"),
+            "Idempotency-Key": uuid4().hex,
+        }
+    current = start(d, headers, uuid4() if paused else connection)
+    with d["factory"]() as sql:
+        previous = sql.get(SessionRow, original_id)
+        selected = sql.get(SessionRow, UUID(current["session_id"]))
+        assert (selected.id != previous.id) == paused
+        assert selected.agent_version_id == (version if paused else old_id)
+        assert previous.agent_version_id == old_id
+        if paused:
+            assert previous.status == "completed"
+        assert sql.get(ConversationMessageRow, message_id) is not None
+    history = d["client"].get("/v1/customer/claim/voice/messages")
+    assert history.status_code == 200
+    assert history.json()["items"] == [{"role": "user", "content": "Preserved synthetic answer"}]
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_local_fixture_recovery_revokes_only_a_paused_unleased_owner(intake, paused):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from tests.manual.fresh_customer_fixture import install_fresh_customer_fixture
+
+    d = intake
+    headers = login(d)
+    credentials = start(d, headers)
+    if paused:
+        stopped = d["client"].post(
+            "/v1/customer/claim/voice-stop",
+            headers=headers,
+            json={"room_name": credentials["room_name"]},
+        )
+        assert stopped.status_code == 200
+    app = FastAPI()
+    install_fresh_customer_fixture(
+        app,
+        d["factory"],
+        d["project"],
+        d["actor"],
+        d["claim"],
+        d["settings"],
+        recover_paused_owner=True,
+    )
+    with d["factory"].begin() as sql:
+        # Isolate notification cooldown from the lifecycle/ownership assertion.
+        from datetime import timedelta
+
+        from sqlalchemy import update
+
+        from xymphony_api.claims.contracts import utcnow
+
+        sql.execute(
+            update(NotificationRow)
+            .where(NotificationRow.id == d["notification"])
+            .values(created_at=utcnow() - timedelta(seconds=120))
+        )
+    with TestClient(app, follow_redirects=False) as fixture:
+        issued = fixture.post("/browser-fixture/open", headers={"Origin": "http://testserver"})
+        assert issued.status_code == (303 if paused else 409)
+    with d["factory"]() as sql:
+        assert (sql.get(AccessGrantRow, d["grant"]).revoked_at is not None) == paused
+
+
 @pytest.mark.asyncio
 async def test_customer_journey_from_mock_sms_to_explicit_durable_submission(intake):
     d = intake
@@ -188,14 +359,12 @@ def test_safe_gate_csrf_context_ownership_and_stale_room(intake, test_settings, 
     assert d["client"].get("/v1/customer/claim/voice").status_code == 401
     headers = login(d)
     monkeypatch.setattr(test_settings, "voice_enabled", False)
-    assert (
-        d["client"]
-        .post(
-            "/v1/customer/claim/voice-token", json={"connection_id": str(uuid4())}, headers=headers
-        )
-        .status_code
-        == 503
+    disabled = d["client"].post(
+        "/v1/customer/claim/voice-token", json={"connection_id": str(uuid4())}, headers=headers
     )
+    assert disabled.status_code == 503
+    assert disabled.json()["code"] == "livekit_not_configured"
+    assert disabled.json()["message"] == "Browser voice is disabled or unavailable"
     with d["factory"]() as sql:
         assert not sql.scalar(
             select(CustomerOperationRow.id).where(CustomerOperationRow.claim_id == d["claim"])

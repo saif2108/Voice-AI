@@ -5,6 +5,7 @@ import Link from "next/link";
 import {
   Activity,
   Code2,
+  ClipboardList,
   LayoutDashboard,
   MessageSquare,
   GitBranch,
@@ -23,7 +24,7 @@ const navigation = [
   { label: "Overview", href: "/", icon: LayoutDashboard },
   { label: "Agents", href: "/agents", icon: Sparkles },
   { label: "Sessions", href: "/sessions", icon: MessageSquare },
-  { label: "Claims", href: "/claim-management", icon: MessageSquare },
+  { label: "Claims", href: "/claim-management", icon: ClipboardList },
   { label: "Workflows", href: "/workflows", icon: GitBranch },
   { label: "Deployments", href: "/deployments", icon: Server },
   { label: "Execution", href: "/execution", icon: Activity },
@@ -52,7 +53,7 @@ export default function DashboardShell({
 
   const currentPage =
     breadcrumb ??
-    navigation.find((item) => item.href === pathname)?.label ??
+    navigation.find((item) => item.href === pathname || (item.href === "/claim-management" && pathname.startsWith("/claim-management/")))?.label ??
     "Overview";
 
   return (
@@ -114,6 +115,7 @@ export default function DashboardShell({
                   <Link
                     key={item.href}
                     href={item.href}
+                    aria-current={active ? "page" : undefined}
                     className={`flex h-8 items-center gap-2.5 rounded-md px-2.5 text-[12px] transition-colors ${
                       active
                         ? "bg-neutral-100 font-medium text-neutral-950"

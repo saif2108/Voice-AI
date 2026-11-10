@@ -1,13 +1,12 @@
 "use client";
 
-import { getProjectId } from "../../lib/api";
+import { API_BASE_URL, getProjectId } from "../../lib/api";
 
 import { useEffect, useState } from "react";
 import { useParams, usePathname } from "next/navigation";
 import Link from "next/link";
 import DashboardShell from "../../components/dashboard-shell";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 const TABS = [
   { label: "Overview", href: "overview" },

@@ -7,7 +7,7 @@ import logging
 import sys
 import time
 from collections import Counter, deque
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from hashlib import sha256
 from threading import Lock
 from typing import Any, Protocol
@@ -127,6 +127,10 @@ class AssemblyAISTTProvider:
         self._io_tasks: dict[_StreamingSession, list[asyncio.Task[Any]]] = {}
         self._owners: dict[_StreamingSession, asyncio.Task[Any]] = {}
         self._closed = False
+        # A single runtime owns this adapter. Retain only an unleased, healthy
+        # SDK connection, keyed by conversation and immutable wire configuration.
+        self._idle: tuple[tuple[str, str, str], _AssemblyAISession] | None = None
+        self._transcribing = False
         _providers.add(self)
 
     async def _admit_start(self) -> None:
@@ -230,6 +234,7 @@ class AssemblyAISTTProvider:
 
     async def aclose(self) -> None:
         self._closed = True
+        self._idle = None
         for owner in list(self._owners.values()):
             if owner is not asyncio.current_task() and not owner.done():
                 owner.cancel()
@@ -248,6 +253,32 @@ class AssemblyAISTTProvider:
         *,
         cancel: CancellationToken,
     ) -> AsyncIterator[STTTranscriptChunk]:
+        if self._transcribing:
+            raise ProviderError(
+                code=ProviderErrorCode.PROVIDER,
+                category="stream_busy",
+                message="Speech stream is already in use.",
+                provider_key=self.provider_key,
+                retryable=True,
+            )
+        self._transcribing = True
+        stream = self._transcribe_turn(request, audio, cancel=cancel)
+        try:
+            async for chunk in stream:
+                yield chunk
+        finally:
+            try:
+                await stream.aclose()
+            finally:
+                self._transcribing = False
+
+    async def _transcribe_turn(
+        self,
+        request: STTRequest,
+        audio: AsyncIterator[STTAudioFrame],
+        *,
+        cancel: CancellationToken,
+    ) -> AsyncGenerator[STTTranscriptChunk, None]:
         async def next_chunk(source: AsyncIterator[STTTranscriptChunk]) -> STTTranscriptChunk:
             return await anext(source)
 
@@ -255,24 +286,52 @@ class AssemblyAISTTProvider:
             raise RuntimeError("STT provider is closed")
         await self._drain_cleanups()
         model = request.model or self._model
-        session = self._session_factory(self._api_key)
+        language = request.language.split("-")[0].lower()
+        key = (str(request.session_id), model, language)
+        idle, self._idle = self._idle, None
+        session: _StreamingSession
+        reused = False
+        if idle is not None:
+            idle_key, idle_session = idle
+            if idle_key == key and request.session_id is not None and idle_session.reusable:
+                session = idle_session
+                reused = True
+            else:
+                self._cleanup(idle_session)
+                await self._drain_cleanups()
+        if self._closed:
+            raise RuntimeError("STT provider is closed")
+        if not reused:
+            session = self._session_factory(self._api_key)
         self._active.add(session)
         owner = asyncio.current_task()
         if owner is not None:
             self._owners[session] = owner
-        context = {"connection_id": str(uuid4()), "model": "configured"}
+        context = (
+            dict(session.context)
+            if reused and isinstance(session, _AssemblyAISession)
+            else {"connection_id": str(uuid4()), "model": "configured"}
+        )
         if request.session_id:
             context["session_id"] = str(request.session_id)
         if request.turn_id:
             context["turn_id"] = str(request.turn_id)
         if isinstance(session, _AssemblyAISession):
-            session.language = request.language.split("-")[0].lower()
+            session.language = language
             session.context = context
         sample_rate_hz = 16_000
         send_task: asyncio.Task[None] | None = None
         reader: asyncio.Task[STTTranscriptChunk] | None = None
+        sender_finishing = False
+        completed = False
+        persistent = isinstance(session, _AssemblyAISession) and request.session_id is not None
+        if isinstance(session, _AssemblyAISession):
+            session.accepting_turn = True
+            session._turn_final = False
+            session._sent_audio = False
 
         async def _send_audio() -> None:
+            nonlocal sender_finishing
             buffer: bytearray = bytearray()
             buffered_duration_ms = 0
             buffered_sample_rate_hz = sample_rate_hz
@@ -310,7 +369,11 @@ class AssemblyAISTTProvider:
                             duration_ms=buffered_duration_ms,
                         )
                     )
-                await session.finish()
+                sender_finishing = True
+                if persistent and isinstance(session, _AssemblyAISession):
+                    await session.finish_turn()
+                else:
+                    await session.finish()
             except BaseException:
                 raise
 
@@ -319,11 +382,15 @@ class AssemblyAISTTProvider:
                 return
             if isinstance(session, _AssemblyAISession):
                 context["model"] = _resolve_speech_model(model).value
-            await self._admit_start()
-            _event("connection_attempt", **context)
-            await asyncio.wait_for(
-                session.start(model=model, sample_rate_hz=sample_rate_hz), _CONNECT_TIMEOUT_SECONDS
-            )
+            if not reused:
+                await self._admit_start()
+                _event("connection_attempt", **context)
+                await asyncio.wait_for(
+                    session.start(model=model, sample_rate_hz=sample_rate_hz),
+                    _CONNECT_TIMEOUT_SECONDS,
+                )
+            else:
+                _event("connection_reused", **context)
             send_task = asyncio.create_task(_send_audio())
             self._io_tasks[session] = [send_task]
 
@@ -349,6 +416,26 @@ class AssemblyAISTTProvider:
                 if cancel.cancelled:
                     return
                 yield chunk
+                if chunk.is_final and isinstance(session, _AssemblyAISession):
+                    # AssemblyAI end_of_turn is an utterance boundary, unlike
+                    # generic STT segment finals. Release the input reader so
+                    # orchestration need not wait for a separate local VAD end.
+                    if not sender_finishing:
+                        send_task.cancel()
+                        done, _ = await asyncio.wait({send_task}, timeout=_SENDER_STOP_SECONDS)
+                        if not done:
+                            raise TimeoutError("STT input sender did not stop at endpoint")
+                        if not send_task.cancelled():
+                            await send_task  # Preserve a concurrent sender failure.
+                        if not persistent:
+                            await asyncio.wait_for(session.finish(), _CLEANUP_TIMEOUT_SECONDS)
+                    else:
+                        await send_task
+                    send_task = None
+                    if session._error is not None:
+                        raise session._error
+                    completed = True
+                    break
 
             if send_task is not None:
                 await send_task
@@ -371,30 +458,47 @@ class AssemblyAISTTProvider:
             if cancel.cancelled:
                 _event("cancelled_by_token", **context)
             failing = sys.exc_info()[0] is not None
-            cleanup = self._cleanup(session, send_task, reader)
-            try:
-                await _settle(cleanup, _CLEANUP_TIMEOUT_SECONDS)
-            except TimeoutError:
-                _event("cleanup_timeout", **context)
-                if not failing:
-                    raise ProviderError(
-                        code=ProviderErrorCode.TIMEOUT,
-                        category="cleanup_unknown",
-                        message="Speech connection cleanup is unconfirmed; wait and reconnect.",
-                        provider_key=self.provider_key,
-                        retryable=True,
-                    ) from None
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                if not failing:
-                    raise ProviderError(
-                        code=ProviderErrorCode.PROVIDER,
-                        category="cleanup_unknown",
-                        message="Speech connection cleanup failed; wait and reconnect.",
-                        provider_key=self.provider_key,
-                        retryable=True,
-                    ) from None
+            if isinstance(session, _AssemblyAISession):
+                session.accepting_turn = False
+            if (
+                persistent
+                and completed
+                and not failing
+                and not cancel.cancelled
+                and not self._closed
+                and isinstance(session, _AssemblyAISession)
+                and session.reusable
+            ):
+                # The final callback seals the vendor turn before yielding. No
+                # reader/sender may remain attached when returning the lease.
+                self._io_tasks.pop(session, None)
+                self._owners.pop(session, None)
+                self._idle = (key, session)
+            else:
+                cleanup = self._cleanup(session, send_task, reader)
+                try:
+                    await _settle(cleanup, _CLEANUP_TIMEOUT_SECONDS)
+                except TimeoutError:
+                    _event("cleanup_timeout", **context)
+                    if not failing:
+                        raise ProviderError(
+                            code=ProviderErrorCode.TIMEOUT,
+                            category="cleanup_unknown",
+                            message="Speech connection cleanup is unconfirmed; wait and reconnect.",
+                            provider_key=self.provider_key,
+                            retryable=True,
+                        ) from None
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    if not failing:
+                        raise ProviderError(
+                            code=ProviderErrorCode.PROVIDER,
+                            category="cleanup_unknown",
+                            message="Speech connection cleanup failed; wait and reconnect.",
+                            provider_key=self.provider_key,
+                            retryable=True,
+                        ) from None
 
 
 class _AssemblyAISession:
@@ -412,6 +516,38 @@ class _AssemblyAISession:
         self._started_at = time.monotonic()
         self._begun = False
         self._terminated = False
+        self._terminating = False
+        self._last_final_turn_order = -1
+        self.accepting_turn = True
+        self._turn_final = False
+        self._sent_audio = False
+
+    @property
+    def reusable(self) -> bool:
+        client = self._client
+        socket = getattr(client, "_websocket", None)
+        stopped = getattr(client, "_stop_event", None)
+        return (
+            self._connected
+            and not self._closed
+            and not self._terminated
+            and self._error is None
+            and not self._overflow
+            and self._queue.empty()
+            and (socket is None or getattr(socket, "close_code", None) is None)
+            and (stopped is None or not stopped.is_set())
+        )
+
+    async def finish_turn(self) -> None:
+        # ForceEndpoint flushes a local VAD boundary without TerminateSession.
+        # Wait for its final Turn via transcripts(); never synthesize a final.
+        if self._error is not None:
+            raise self._error
+        if not self._turn_final:
+            if self._sent_audio:
+                await self._client.force_endpoint()
+            else:
+                self._offer(None)
 
     def _offer(self, value: STTTranscriptChunk | ProviderError | None) -> None:
         if self._overflow:
@@ -446,10 +582,27 @@ class _AssemblyAISession:
         )
 
         async def on_turn(_client: Any, event: Any) -> None:
+            if self._closed:
+                return
+            turn_order = getattr(event, "turn_order", None)
+            if not self.accepting_turn:
+                if isinstance(turn_order, int) and getattr(event, "end_of_turn", False):
+                    self._last_final_turn_order = max(self._last_final_turn_order, turn_order)
+                return
             text = getattr(event, "transcript", "") or ""
             if not text:
                 return
+            if isinstance(turn_order, int) and turn_order <= self._last_final_turn_order:
+                return  # Replayed/formatted versions of an already-final vendor turn.
             is_final = bool(getattr(event, "end_of_turn", False))
+            if is_final:
+                self._turn_final = True
+                # Ignore every later callback until the next lease. This also
+                # fences queued formatted finals without a vendor turn order.
+                self.accepting_turn = False
+                if isinstance(turn_order, int):
+                    self._last_final_turn_order = turn_order
+                _event("transcript_final_received", **self.context)
             self._offer(
                 STTTranscriptChunk(
                     text=text,
@@ -497,6 +650,18 @@ class _AssemblyAISession:
             if self._terminated:
                 return
             self._terminated = True
+            self._connected = False
+            if not self._terminating:
+                self._error = ProviderError(
+                    code=ProviderErrorCode.PROVIDER,
+                    category="network",
+                    message="Speech connection ended unexpectedly.",
+                    provider_key=_ASSEMBLYAI_PROVIDER_KEY,
+                    retryable=True,
+                )
+                self._offer(self._error)
+            else:
+                self._offer(None)
             _event("termination_acknowledged", **self.context)
 
         self._client.on(RealTimeEvents.Turn, on_turn)
@@ -523,14 +688,18 @@ class _AssemblyAISession:
                 provider_key=_ASSEMBLYAI_PROVIDER_KEY,
                 retryable=False,
             )
+        self._sent_audio = True
         await self._client.stream(frame.data)
 
     async def finish(self) -> None:
         async with self._disconnect_lock:
             if self._client is not None and self._connected:
+                self._terminating = True
                 _event("termination_requested", **self.context)
                 await self._client.disconnect(terminate=True)
                 self._connected = False
+        if self._error is not None:
+            raise self._error
         self._offer(None)
 
     async def transcripts(self) -> AsyncIterator[STTTranscriptChunk]:

@@ -147,16 +147,10 @@ async def run_worker(
         generation = coordinator.generation(worker_id, session_id)
 
         def guard(write_sql: SqlSession) -> None:
-            from xymphony_api.claims.intake import customer_voice_valid
-
             assert worker_id is not None and generation is not None
-            coordinator.assert_owner(write_sql, worker_id, session_id, generation)
-            VoicePolicy(settings.voice_enabled, settings.livekit_configured).require_execution()
-            current = write_sql.get(SessionRow, session_id, with_for_update=True)
-            if current is None or current.livekit_room != expected_room:
-                raise PermissionError("stale_voice_connection")
-            if not customer_voice_valid(write_sql, session_id):
-                raise PermissionError("customer_access_invalid")
+            assert_voice_execution(
+                write_sql, settings, worker_id, session_id, generation, expected_room
+            )
 
         def cleanup_guard(write_sql: SqlSession) -> None:
             # Only old turn receipts/interrupted audit records, never lifecycle or business writes.
@@ -439,6 +433,34 @@ async def run_worker(
     )
 
 
+def assert_voice_execution(
+    sql: SqlSession,
+    settings: Settings,
+    worker_id: UUID,
+    session_id: UUID,
+    generation: int,
+    expected_room: str,
+) -> None:
+    from xymphony_api.claims.intake import customer_voice_valid
+    from xymphony_api.voice_policy import VoicePolicy
+    from xymphony_runtime.errors import VoiceExecutionRevoked
+
+    WorkerCoordinator.assert_owner(sql, worker_id, session_id, generation)
+    if not VoicePolicy(settings.voice_enabled, settings.livekit_configured).allowed:
+        raise VoiceExecutionRevoked("disabled")
+    current = sql.get(SessionRow, session_id, with_for_update=True, populate_existing=True)
+    if current is None:
+        raise VoiceExecutionRevoked("ended")
+    if current.status == "paused":
+        raise VoiceExecutionRevoked("paused")
+    if current.status not in {"initializing", "active"}:
+        raise VoiceExecutionRevoked("ended")
+    if current.livekit_room != expected_room:
+        raise VoiceExecutionRevoked("connection_replaced")
+    if not customer_voice_valid(sql, session_id):
+        raise VoiceExecutionRevoked("access_revoked")
+
+
 def pending_voice_sessions(limit: int = 10) -> list[tuple[UUID, str]]:
     settings = Settings()
     from xymphony_api.voice_policy import VoicePolicy, pending_expired
@@ -590,8 +612,8 @@ async def serve_voice_sessions(*, poll_seconds: float = 2.0, idle_seconds: float
                 try:
                     task.result()
                 except Exception:
-                    logger.exception("voice_worker_failed", extra={"session_id": str(session_id)})
                     await asyncio.to_thread(mark_worker_failed, session_id, room)
+                    logger.exception("voice_worker_failed", extra={"session_id": str(session_id)})
 
             available = settings.voice_worker_capacity - len(tasks)
             if available <= 0:

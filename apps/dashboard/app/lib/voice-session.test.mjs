@@ -13,13 +13,17 @@ const require = createRequire(import.meta.url);
 const source = ts.transpileModule(readFileSync(new URL("../components/voice-session.tsx", import.meta.url), "utf8"), {
   compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
+const claimSource = ts.transpileModule(readFileSync(new URL("./claims.ts", import.meta.url), "utf8"), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText;
 const events = Object.fromEntries(["ParticipantConnected", "ParticipantDisconnected", "TrackSubscribed", "TrackUnsubscribed", "DataReceived", "ActiveSpeakersChanged", "Disconnected", "Reconnecting", "Reconnected", "AudioPlaybackStatusChanged", "MediaDevicesError", "LocalTrackPublished", "LocalTrackUnpublished"].map((key) => [key, key]));
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
 
-function harness({ denied = false, blocked = false, delayedToken = false, tokenFailures = 0, captureSettings = {}, customer = false, settling = false } = {}) {
+function harness({ denied = false, blocked = false, pendingMicrophone = false, delayedToken = false, tokenFailures = 0, captureSettings = {}, customer = false, settling = false, approvalClosed = false } = {}) {
   let cursor = 0;
   const hooks = [], effects = [], calls = [], rooms = [];
   let resolveToken;
+  let resolveMicrophone;
   let settlementChecks = 0;
   let uuidCounter = 0;
   const same = (a, b) => a && b && a.length === b.length && a.every((value, index) => value === b[index]);
@@ -51,8 +55,9 @@ function harness({ denied = false, blocked = false, delayedToken = false, tokenF
       this.canPlaybackAudio = !blocked;
       this.remoteParticipants = new Map([["worker", { identity: "xymphony-worker-synthetic" }]]);
       this.microphone = false;
-      this.localParticipant = { audioTrackPublications: new Map(), setMicrophoneEnabled: async (enabled) => {
+      this.localParticipant = { audioTrackPublications: new Map(), publishData: async (data, options) => { calls.push({ ack: JSON.parse(new TextDecoder().decode(data)), options }); }, setMicrophoneEnabled: async (enabled) => {
         if (enabled && denied) throw new DOMException("Denied", "NotAllowedError");
+        if (enabled && pendingMicrophone) await new Promise((resolve) => { resolveMicrophone = resolve; });
         this.microphone = enabled;
       }, getTrackPublication: () => ({ track: { mediaStreamTrack: { getSettings: () => captureSettings } } }) };
     }
@@ -61,6 +66,12 @@ function harness({ denied = false, blocked = false, delayedToken = false, tokenF
     async startAudio() { this.canPlaybackAudio = true; }
   }
   const loaded = { exports: {} };
+  const claims = { exports: {} };
+  runInNewContext(claimSource, {
+    module: claims, exports: claims.exports, Error, Headers, Response, AbortSignal,
+    fetch: request, document: { cookie: "xymphony_claim_csrf=synthetic" },
+    require: name => name === "./api" ? { API_BASE_URL: "http://synthetic.invalid" } : {},
+  });
   runInNewContext(source, {
     module: loaded, exports: loaded.exports,
     require: (name) => {
@@ -68,11 +79,11 @@ function harness({ denied = false, blocked = false, delayedToken = false, tokenF
       if (name === "livekit-client") return { Room, RoomEvent: events, Track: { Kind: { Audio: "audio" }, Source: { Microphone: "microphone" } } };
       if (name === "../lib/api") return { API_BASE_URL: "http://synthetic.invalid", getProjectId: () => "project", responseError: async () => new Error("rejected") };
       if (name === "../lib/voice-watchdog") return { armVoiceTurnWatchdog: () => null };
-      if (name === "../lib/claims") return { claimResponse: request };
+      if (name === "../lib/claims") return claims.exports;
       return require(name);
     },
     crypto: { randomUUID: () => "00000000-0000-4000-8000-" + String(++uuidCounter).padStart(12, "0") },
-    TextDecoder, DOMException, AbortSignal, console,
+    TextDecoder, TextEncoder, DOMException, AbortSignal, Error, console,
     setTimeout, clearTimeout, setInterval, clearInterval,
     window: { isSecureContext: true }, navigator: { mediaDevices: {} },
     document: { body: { appendChild() {} } },
@@ -81,13 +92,14 @@ function harness({ denied = false, blocked = false, delayedToken = false, tokenF
   async function request(url, init) {
       calls.push({ url, init });
       if (url.endsWith("voice-token")) {
+        if (approvalClosed) return Response.json({ code: "approval_closed", message: "This voice test is closed", reason: "expired", retryable: false }, { status: 409 });
         if (tokenFailures-- > 0) throw new DOMException("Timeout", "TimeoutError");
         const response = { ok: true, json: async () => ({ url: "wss://synthetic.invalid", token: "synthetic", room_name: "owned-room", identity: "browser-synthetic", ...(customer ? { session_id: "session" } : {}) }) };
         if (delayedToken) return new Promise((resolve) => { resolveToken = () => resolve(response); });
         return response;
       }
       if (url.endsWith("voice-end")) return { ok: true, json: async () => ({ state: settling ? "settling" : "review" }) };
-      if (url.endsWith("/voice")) return { ok: true, json: async () => ({ status: "completed", settled: ++settlementChecks > 1 }) };
+      if (url.endsWith("/voice")) return { ok: true, json: async () => ({ status: pendingMicrophone ? "active" : "completed", settled: ++settlementChecks > 1 }) };
       return { ok: true, json: async () => ({ status: "active" }) };
   }
   const Component = loaded.exports.default;
@@ -110,6 +122,7 @@ function harness({ denied = false, blocked = false, delayedToken = false, tokenF
     buttons,
     unmount: async () => { for (const hook of hooks) hook?.cleanup?.(); await flush(); },
     finishToken: () => resolveToken(),
+    finishMicrophone: () => resolveMicrophone(),
     notice: async (notice) => { rooms[0].emit(events.DataReceived, new TextEncoder().encode(JSON.stringify({ session_id: "session", ...notice })), { identity: "xymphony-worker-synthetic" }, null, "xymphony.runtime"); await flush(); },
   };
 }
@@ -146,7 +159,7 @@ test("unrecovered network loss has a bounded deadline and releases capture", asy
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const h = harness(); await h.start();
   await h.notice({ type: "TTSChunk", turn_id: "reply", sequence: "1" });
-  assert.equal(h.phase(), "speaking");
+  assert.equal(h.phase(), "processing"); // A TTS notice is not browser playback evidence.
   h.rooms[0].emit(events.Reconnecting); t.mock.timers.tick(30_001); await flush();
   assert.equal(h.phase(), "error"); assert.equal(h.rooms[0].microphone, false);
   await h.unmount();
@@ -169,7 +182,10 @@ test("autoplay user gesture recovers playback without recreating a room", async 
   h.rooms[0].emit(events.TrackSubscribed, { kind: "audio", attach: () => element }, {}, { identity: "xymphony-worker-synthetic" }); await flush();
   assert.equal(h.blocked(), true);
   h.buttons().find((button) => button.props.children === "Enable audio playback").props.onClick(); await flush();
-  assert.equal(h.blocked(), false); assert.equal(h.rooms.length, 1); await h.unmount();
+  assert.equal(h.blocked(), false); assert.equal(h.rooms.length, 1);
+  h.rooms[0].emit(events.ActiveSpeakersChanged, [{ identity: "xymphony-worker-synthetic" }]); await flush();
+  assert.equal(h.phase(), "speaking");
+  await h.unmount();
 });
 
 test("old turn notices cannot change a newer turn phase", async (t) => {
@@ -257,7 +273,7 @@ test("customer entry does not capture or request a token until Start Claim", asy
   assert.equal(h.phase(), "listening");
   const token = h.calls.find((call) => call.url.endsWith("voice-token"));
   assert.equal(token.url, "/v1/customer/claim/voice-token");
-  assert.equal(token.init.headers["X-Claim-Context"], "claim");
+  assert.equal(token.init.headers.get("X-Claim-Context"), "claim");
   assert.equal(h.calls.some((call) => call.url.includes("projects")), false);
   await h.unmount();
 });
@@ -267,6 +283,23 @@ test("customer microphone denial releases its connection without staff APIs", as
   const h = harness({ customer: true, denied: true }); await h.start();
   assert.equal(h.phase(), "error"); assert.equal(h.rooms[0].microphone, false);
   assert.equal(h.calls.filter((call) => call.url === "/v1/customer/claim/voice-stop").length, 1);
+  await h.unmount();
+});
+
+test("unanswered customer microphone permission times out and late approval cannot restart capture", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const h = harness({ customer: true, pendingMicrophone: true });
+  await h.start();
+  assert.equal(h.phase(), "connecting");
+  t.mock.timers.tick(30_001); await flush();
+  assert.equal(h.phase(), "error");
+  assert.match(h.error(), /Microphone permission did not complete/);
+  assert.equal(h.rooms[0].connected, false);
+  assert.equal(h.calls.filter((call) => call.url === "/v1/customer/claim/voice-token").length, 1);
+  assert.equal(h.calls.filter((call) => call.url === "/v1/customer/claim/voice-stop").length, 1);
+  h.finishMicrophone(); await flush();
+  assert.equal(h.rooms[0].microphone, false);
+  assert.equal(h.phase(), "error");
   await h.unmount();
 });
 
@@ -302,6 +335,64 @@ test("STT session-start rate and concurrent capacity are distinct recovery messa
   await h.unmount();
 });
 
+test("retryable LLM rate limit keeps the customer microphone and room for a later turn", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const h = harness({ customer: true }); await h.start();
+  await h.notice({ type: "UserSpeechStarted", turn_id: "first", sequence: "1" });
+  await h.notice({ type: "Error", turn_id: "first", code: "rate_limit", stage: "llm", failure_category: "rate_limit", retryable: true, retry_after_seconds: 23, sequence: "2" });
+  assert.match(h.error(), /23 seconds/);
+  assert.match(h.error(), /connected/);
+  assert.equal(h.rooms[0].connected, true); assert.equal(h.rooms[0].microphone, true);
+  await h.notice({ type: "UserSpeechStarted", turn_id: "next", sequence: "3" });
+  await h.notice({ type: "WorkerAudioQueueDrained", turn_id: "next", sequence: "4" });
+  assert.equal(h.phase(), "listening");
+  assert.equal(h.calls.filter(c => c.url.endsWith("voice-token")).length, 1);
+  assert.equal(h.calls.filter(c => c.url.endsWith("voice-stop")).length, 0);
+  await h.unmount();
+});
+
+test("retryable STT finalization timeout retains customer access and accepts the next turn", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const h = harness({ customer: true }); await h.start();
+  await h.notice({ type: "UserSpeechStarted", turn_id: "timed-out", sequence: "1" });
+  await h.notice({ type: "UserSpeechEnded", turn_id: "timed-out", sequence: "2" });
+  // Actual runtime _fail_provider_turn Error shape; category lives in the log,
+  // not the wire event. No transcript or audio is invented for the failed turn.
+  await h.notice({ type: "Error", turn_id: "timed-out", code: "stt_timeout", stage: "stt", retryable: true, sequence: "3" });
+  assert.equal(h.rooms[0].connected, true);
+  assert.equal(h.rooms[0].microphone, true);
+  await h.notice({ type: "UserSpeechStarted", turn_id: "next", sequence: "4" });
+  await h.notice({ type: "WorkerAudioQueueDrained", turn_id: "next", sequence: "5" });
+  assert.equal(h.phase(), "listening");
+  assert.equal(h.calls.filter(c => c.url.endsWith("voice-token")).length, 1);
+  assert.equal(h.calls.filter(c => c.url.endsWith("voice-stop")).length, 0);
+  await h.unmount();
+});
+
+test("a closed acceptance window disables voice retry without ending claim review", async () => {
+  const h = harness({ customer: true, approvalClosed: true });
+  await h.start();
+  assert.match(h.error(), /authorized voice window has ended/i);
+  assert.equal(h.buttons()[0].props.disabled, true);
+  assert.equal(h.buttons()[1].props.disabled, false);
+  assert.equal(h.rooms.length, 0);
+  await h.unmount();
+});
+
+test("worker drain preserves the STT admission error after reconnect grace", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const h = harness({ customer: true }); await h.start();
+  await h.notice({ type: "Error", code: "rate_limit", failure_category: "session_start_rate", sequence: "1" });
+  await h.notice({ type: "UserSpeechStarted", turn_id: "late", sequence: "2" });
+  h.rooms[0].emit(events.ParticipantDisconnected, { identity: "xymphony-worker-old" });
+  t.mock.timers.tick(10_001); await flush();
+  assert.equal(h.phase(), "error");
+  assert.match(h.error(), /start limit/);
+  assert.equal(h.rooms[0].microphone, false);
+  assert.equal(h.rooms.length, 1);
+  await h.unmount();
+});
+
 test("End keeps capture off and waits for actual worker settlement before review", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const h = harness({ customer: true, settling: true }); await h.start();
@@ -313,5 +404,102 @@ test("End keeps capture off and waits for actual worker settlement before review
   assert.equal(h.phase(), "idle");
   assert.equal(h.calls.filter((call) => call.url.endsWith("/voice")).length, 2);
   assert.equal(h.calls.some((call) => call.url.endsWith("submit")), false);
+  await h.unmount();
+});
+
+test("customer final-transcript handoff shows processing and sanitized provider failure", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const h = harness({ customer: true }); await h.start();
+  await h.notice({ type: "UserSpeechStarted", turn_id: "speech", sequence: "1" });
+  await h.notice({ type: "TranscriptFrame", turn_id: "speech", text: "Synthetic input", sequence: "2" });
+  assert.equal(h.phase(), "transcribing");
+  await h.notice({ type: "UserSpeechEnded", turn_id: "speech", sequence: "3" });
+  assert.equal(h.phase(), "processing");
+  await h.notice({ type: "Error", turn_id: "speech", code: "llm_network", stage: "llm", sequence: "4" });
+  assert.match(h.error(), /provider connection failed/i);
+  assert.equal(h.phase(), "listening");
+  assert.equal(h.rooms.length, 1);
+  assert.equal(h.calls.filter((call) => call.url.endsWith("voice-token")).length, 1);
+  assert.equal(h.calls.some((call) => call.url.endsWith("submit")), false);
+  await h.unmount();
+});
+
+test("a terminal streamed tool failure stops capture and leaves the saved claim available", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const h = harness({ customer: true }); await h.start();
+  await h.notice({ type: "UserSpeechStarted", turn_id: "speech", sequence: "1" });
+  await h.notice({ type: "TranscriptFrame", turn_id: "speech", text: "Synthetic input", sequence: "2" });
+  await h.notice({ type: "UserSpeechEnded", turn_id: "speech", sequence: "3" });
+  await h.notice({ type: "Error", turn_id: "speech", code: "provider_error", failure_category: "tool_use_failed", stage: "llm", retryable: false, sequence: "4" });
+  assert.equal(h.phase(), "error");
+  assert.match(h.error(), /valid claim update/i);
+  assert.equal(h.rooms[0].microphone, false);
+  assert.equal(h.rooms[0].connected, false);
+  assert.equal(h.calls.filter(call => call.url.endsWith("voice-stop")).length, 1);
+  assert.equal(h.buttons()[0].props.disabled, true);
+  assert.equal(h.calls.some(call => call.url.endsWith("submit")), false);
+  await h.unmount();
+});
+
+for (const [category, expected] of [["empty_response", /complete answer/i], ["incomplete_stream", /complete answer/i], ["output_limit", /output budget/i]]) test(`terminal ${category} retains transcript and rejects late audio without retry`, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const h = harness({ customer: true }); await h.start();
+  await h.notice({ type: "UserSpeechStarted", turn_id: "speech", sequence: "1" });
+  await h.notice({ type: "TranscriptFrame", turn_id: "speech", text: "Synthetic input", sequence: "2" });
+  await h.notice({ type: "UserSpeechEnded", turn_id: "speech", sequence: "3" });
+  const late = h.rooms[0].listeners(events.DataReceived)[0];
+  await h.notice({ type: "Error", turn_id: "speech", code: "provider", failure_category: category, stage: "llm", retryable: false, sequence: "4" });
+  assert.equal(h.phase(), "error"); assert.match(h.error(), expected);
+  assert.equal(h.rooms[0].microphone, false); assert.equal(h.rooms[0].connected, false);
+  assert.ok(h.nodes(h.render()).some(node => node.type === "p" && React.Children.toArray(node.props.children).join("").includes("Synthetic input")));
+  late(new TextEncoder().encode(JSON.stringify({ session_id: "session", turn_id: "speech", type: "AudioPlayoutComplete", sequence: "5" })), { identity: "xymphony-worker-synthetic" }, null, "xymphony.runtime");
+  t.mock.timers.tick(40_000); await flush();
+  assert.equal(h.phase(), "error"); assert.equal(h.buttons()[0].props.disabled, true);
+  assert.equal(h.calls.filter(call => call.url.endsWith("voice-token")).length, 1);
+  assert.equal(h.calls.filter(call => call.url.endsWith("voice-stop")).length, 1);
+  await h.unmount();
+});
+
+test("paused runtime releases the microphone and preserves the transcript without retry", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const h = harness({ customer: true }); await h.start();
+  await h.notice({ type: "UserSpeechStarted", turn_id: "speech", sequence: "1" });
+  await h.notice({ type: "TranscriptFrame", turn_id: "speech", text: "Synthetic input", sequence: "2" });
+  await h.notice({ type: "Error", turn_id: "speech", code: "voice_session_stopped", failure_category: "paused", retryable: false, sequence: "3" });
+  await flush();
+  assert.equal(h.phase(), "idle");
+  assert.match(h.error(), /paused/i);
+  assert.equal(h.rooms[0].microphone, false);
+  assert.ok(h.nodes(h.render()).some(node => node.type === "p" && React.Children.toArray(node.props.children).join("").includes("Synthetic input")));
+  assert.equal(h.calls.filter(call => call.url.endsWith("voice-token")).length, 1);
+  await h.unmount();
+});
+
+test("speaking requires subscribed playable worker audio, not TTS metadata", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const h = harness({ customer: true }); await h.start();
+  await h.notice({ type: "TTSChunk", turn_id: "reply", sequence: "1" });
+  h.rooms[0].emit(events.ActiveSpeakersChanged, [{ identity: "xymphony-worker-synthetic" }]);
+  await flush(); assert.equal(h.phase(), "processing");
+  const element = { setAttribute() {}, remove() {}, pause() {}, play: async () => {} };
+  h.rooms[0].emit(events.TrackSubscribed, { kind: "audio", attach: () => element }, {}, { identity: "xymphony-worker-synthetic" });
+  await flush();
+  h.rooms[0].emit(events.ActiveSpeakersChanged, [{ identity: "xymphony-worker-synthetic" }]);
+  await flush(); assert.equal(h.phase(), "speaking");
+  await h.notice({ type: "TTSChunk", turn_id: "reply", sequence: "2" });
+  assert.equal(h.phase(), "speaking");
+  await h.unmount();
+});
+
+for (const playable of [true, false]) test(`browser ACK reports only current playable media (${playable})`, async (t) => {
+  t.mock.timers.enable({apis:["setTimeout","setInterval"]});
+  const h=harness(); await h.start();
+  const element={paused:!playable,muted:false,volume:1,readyState:4,setAttribute(){},pause(){},remove(){},async play(){}};
+  h.rooms[0].emit(events.TrackSubscribed,{kind:"audio",attach:()=>element},{},{identity:"xymphony-worker-synthetic"});await flush();
+  await h.notice({type:"UserSpeechStarted",turn_id:"turn",assignment_generation:"1",sequence:"1"});
+  const packet={type:"BrowserPlaybackAcknowledgementRequested",turn_id:"turn",output_generation:"turn",assignment_generation:"1",connection_id:"owned-room",participant_identity:"browser-synthetic",ack_id:"offline-one-use",observation:"audio_element_playing"};
+  await h.notice({...packet,connection_id:"stale-room"});assert.equal(h.calls.filter(c=>c.ack).length,0);
+  await h.notice(packet);assert.equal(h.calls.filter(c=>c.ack).length,playable?1:0);
+  if(playable){const ack=h.calls.find(c=>c.ack);assert.equal(ack.ack.type,"BrowserPlaybackAcknowledged");assert.equal(ack.options.topic,"xymphony.playback");assert.equal(ack.ack.ack_id,packet.ack_id);}
   await h.unmount();
 });

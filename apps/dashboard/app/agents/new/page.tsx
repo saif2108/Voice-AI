@@ -1,6 +1,6 @@
 "use client";
 
-import { getProjectId } from "../../lib/api";
+import { API_BASE_URL, getProjectId } from "../../lib/api";
 import { CONVERSATION_LANGUAGES } from "../../lib/languages";
 
 import { FormEvent, useState } from "react";
@@ -8,7 +8,6 @@ import { ArrowLeft, Plus, X } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 export default function NewAgentPage() {
   const router = useRouter();

@@ -155,8 +155,8 @@ export default function ClaimForm({ claimId, onSnapshot, initialSection = "form"
   const Container = customer ? "main" : "section";
   if (!snapshot) return <Container className="mx-auto max-w-3xl space-y-4 p-4 sm:p-8"><h1 className="text-2xl font-semibold">Claim form</h1><p role={error ? "alert" : "status"}>{error || "Loading claim…"}</p>{error && <><button className="min-h-10 rounded border px-3" onClick={() => { setError(""); setRetry((value) => value + 1); }}>Retry loading</button>{customer && <a className="ml-4 underline" href="/claims/access">Request access</a>}</>}</Container>;
   const readOnly = snapshot.permissions ? !snapshot.permissions.can_edit : ["completed", "cancelled"].includes(snapshot.claim.status);
-  return <Container className="mx-auto max-w-4xl space-y-6 p-4 sm:p-6">
-    {customer && !readOnly && <CustomerConversation key={snapshot.claim.claim_id} claimId={snapshot.claim.claim_id}
+  return <Container className="mx-auto w-full min-w-0 max-w-4xl space-y-6 p-4 [overflow-wrap:anywhere] sm:p-6">
+    {customer && !readOnly && <CustomerConversation key={`conversation:${snapshot.claim.claim_id}`} claimId={snapshot.claim.claim_id}
       onChanged={() => { void load().catch((caught: Error) => setError(caught.message)); }}
       onReview={() => setTabSelection({ source: initialSection, active: "review" })} />}
     <header><h1 className="text-2xl font-semibold">Claim {snapshot.claim.claim_reference}</h1><p className="mt-2 text-sm text-neutral-600">{statusLabel(snapshot.claim.status)} · Schema {snapshot.form.schema_version}</p><p className="mt-1 text-xs text-neutral-500" role="status">{live}</p></header>
@@ -189,7 +189,7 @@ export default function ClaimForm({ claimId, onSnapshot, initialSection = "form"
     </section>
     <section hidden={activeTab !== "requirements"} aria-label="Claim requirements"><h2 className="mb-3 font-semibold">Information and documents</h2><ul className="space-y-3">{snapshot.form.requirements.map((requirement) => <li key={requirement.id} className="rounded-xl border p-4"><p className="font-medium">{requirement.label}</p><p className="mt-1 text-sm text-neutral-600">{requirement.kind === "document" ? "Document" : "Claim information"} · {statusLabel(requirement.status)}</p></li>)}</ul></section>
     {!!snapshot.calls?.length && <section><h2>Call status</h2>{snapshot.calls.map((call, i) => <p key={i}>{call.state} · {call.scheduled_at}</p>)}</section>}
-    {activeTab === "review" && <FinalReview key={snapshot.claim.claim_id} claimId={claimId} snapshot={snapshot} dirty={dirty} operationGate={operationGate} operationPending={operationPending} onOperationPending={setOperationPending} />}
+    {activeTab === "review" && <FinalReview key={`review:${snapshot.claim.claim_id}`} claimId={claimId} snapshot={snapshot} dirty={dirty} operationGate={operationGate} operationPending={operationPending} onOperationPending={setOperationPending} />}
     {!customer && snapshot.permissions?.can_edit && nextBusinessTransition(snapshot.claim.status) && <section className="space-y-3 rounded border p-4"><h2 className="font-semibold">Business lifecycle</h2><p className="text-sm">This changes the staff business record, not customer confirmation or insurer submission. The server checks required information, documents, revisions and active attempts. Revision changes can supersede confirmations and PDFs.</p><button className="min-h-10 rounded border px-3 disabled:opacity-40" disabled={!!busy || operationPending || dirty || !snapshot.form.progress.ready_for_review} onClick={() => void transitionBusiness()}>{busy === "business" ? "Updating business status…" : nextBusinessTransition(snapshot.claim.status) === "completed" ? "Complete business intake" : "Mark ready for business review"}</button></section>}
   </Container>;
 }

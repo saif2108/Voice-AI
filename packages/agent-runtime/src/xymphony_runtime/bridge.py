@@ -7,6 +7,7 @@ import logging
 from collections import deque
 from collections.abc import Callable
 from contextlib import aclosing
+from time import monotonic
 from typing import cast
 from uuid import UUID
 
@@ -66,8 +67,10 @@ class RuntimeMediaBridge:
         self._tts_output_lock = asyncio.Lock()
         self._pending_tts_output: asyncio.Task[None] | None = None
         self._output_turn_id: UUID | None = None
+        self._playback_observation_turn_id: UUID | None = None
         self._utterance_id: str | None = None
         self._recent_utterances: deque[str] = deque(maxlen=64)
+        self._stt_retry_at = 0.0
         self._runtime_listener_registered = False
         self._transport_handlers_registered = False
         self._output_chunk_indexes: dict[str, int] = {}
@@ -220,6 +223,13 @@ class RuntimeMediaBridge:
         self._transport.on_error(self._on_transport_error)
         self._transport.on_audio_input(self._on_transport_audio_input)
         self._transport.on_audio_frame(self._on_transport_audio_frame)
+        set_active_turn_check = getattr(self._transport, "set_active_turn_check", None)
+        if callable(set_active_turn_check):
+            set_active_turn_check(self._has_active_turn)
+
+    def _has_active_turn(self) -> bool:
+        turn = self._runtime.current_turn
+        return turn is not None and not turn.state.is_terminal
 
     def _register_runtime_listener(self) -> None:
         if self._runtime_listener_registered:
@@ -227,6 +237,24 @@ class RuntimeMediaBridge:
         self._runtime_listener_registered = True
 
         def _listener(event: Event) -> None:
+            if event.type in {EventType.USER_SPEECH_STARTED, EventType.AGENT_INTERRUPTED}:
+                self._playback_observation_turn_id = None
+            elif event.turn_id is not None and event.turn_id != self._playback_observation_turn_id:
+                self._playback_observation_turn_id = None
+            if (
+                event.type == EventType.ERROR
+                and isinstance(event.payload, ErrorPayload)
+                and event.payload.code == "voice_session_stopped"
+            ):
+                self._shutdown.set()
+            if (
+                event.type == EventType.ERROR
+                and isinstance(event.payload, ErrorPayload)
+                and event.payload.stage == "stt"
+                and event.payload.failure_category == "session_start_rate"
+                and event.payload.retry_after_seconds is not None
+            ):
+                self._stt_retry_at = monotonic() + event.payload.retry_after_seconds
             self._runtime_events.append(event)
             for handler in self._runtime_event_handlers:
                 handler(event)
@@ -258,6 +286,7 @@ class RuntimeMediaBridge:
                         await asyncio.wait({task}, timeout=0.1)
                         await self._runtime.assert_audio_owner()
                     await task
+                    await self._runtime.assert_audio_owner()
                 except BaseException:
                     clear = getattr(self._transport, "clear_audio_output", None)
                     if callable(clear):
@@ -272,22 +301,93 @@ class RuntimeMediaBridge:
                     self._output_turn_id = None
                     if callable(publish):
                         try:
-                            await publish(
-                                {
-                                    "type": "AudioPlayoutComplete",
-                                    "session_id": str(self._runtime.context.session_id),
-                                    "turn_id": str(turn_id),
-                                    "assignment_generation": str(
-                                        self._runtime.context.assignment_generation or 0
-                                    ),
-                                }
-                            )
+                            scope = {
+                                "output_generation": str(turn_id),
+                                "connection_id": self._transport_config.room_name
+                                if self._transport_config
+                                else "",
+                                "session_id": str(self._runtime.context.session_id),
+                                "turn_id": str(turn_id),
+                                "assignment_generation": str(
+                                    self._runtime.context.assignment_generation or 0
+                                ),
+                            }
+                            await publish({"type": "WorkerAudioQueueDrained", **scope})
+                            self._playback_observation_turn_id = turn_id
+                            request = getattr(self._transport, "request_browser_playback_ack", None)
+                            if callable(request):
+                                self._track_task(
+                                    asyncio.create_task(
+                                        self._observe_browser_playback(turn_id, scope)
+                                    )
+                                )
                         except Exception:
                             # Notification delivery cannot undo completed local
                             # playout or turn it into an uncertain provider failure.
                             logger.warning("bridge_playout_notice_failed")
 
             self._runtime.set_playout_waiter(wait_for_playout)
+
+    async def _observe_browser_playback(self, turn_id: UUID, scope: dict[str, str]) -> None:
+        """Collect optional browser evidence without upgrading delivery receipts."""
+        request = getattr(self._transport, "request_browser_playback_ack", None)
+        publish = getattr(self._transport, "publish_runtime_event", None)
+        if not callable(request) or not callable(publish):
+            return
+        task = None
+        try:
+            await self._runtime.assert_audio_owner()
+            if (
+                self._shutdown.is_set()
+                or self._playback_observation_turn_id != turn_id
+                or self._runtime.current_turn_id not in (None, turn_id)
+                or scope["assignment_generation"]
+                != str(self._runtime.context.assignment_generation or 0)
+                or self._runtime.context.is_turn_cancelled(turn_id)
+            ):
+                return
+            task = asyncio.create_task(request(scope))
+            while not task.done():
+                await asyncio.wait({task}, timeout=0.1)
+                await self._runtime.assert_audio_owner()
+                if (
+                    self._shutdown.is_set()
+                    or self._playback_observation_turn_id != turn_id
+                    or self._runtime.current_turn_id not in (None, turn_id)
+                    or scope["assignment_generation"]
+                    != str(self._runtime.context.assignment_generation or 0)
+                    or self._runtime.context.is_turn_cancelled(turn_id)
+                ):
+                    return
+            result = await task
+            await self._runtime.assert_audio_owner()
+            if (
+                result is not None
+                and not self._shutdown.is_set()
+                and self._playback_observation_turn_id == turn_id
+                and self._runtime.current_turn_id in (None, turn_id)
+                and scope["assignment_generation"]
+                == str(self._runtime.context.assignment_generation or 0)
+                and not self._runtime.context.is_turn_cancelled(turn_id)
+            ):
+                await publish(
+                    {
+                        **scope,
+                        "type": "BrowserPlaybackAcknowledged"
+                        if result
+                        else "BrowserPlaybackUnconfirmed",
+                        "observation": "audio_element_playing" if result else "unconfirmed",
+                    }
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("bridge_browser_playback_observation_failed")
+        finally:
+            if task is not None:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     async def _wait_for_tts_output(self) -> None:
         if self._pending_tts_output is not None:
@@ -459,6 +559,7 @@ class RuntimeMediaBridge:
     def _voice_output_enabled(self) -> bool:
         return (
             self._runtime.running
+            and not self._shutdown.is_set()
             and not self._runtime.context.shutdown_requested
             and self._runtime.voice_output_enabled
             and self._resolve_tts_output_audio() is not None
@@ -493,6 +594,8 @@ class RuntimeMediaBridge:
         if not self._voice_input_enabled():
             return
         if event.kind == TransportAudioInputKind.STARTED:
+            if monotonic() < self._stt_retry_at:
+                return
             if event.utterance_id is not None:
                 if event.utterance_id in self._recent_utterances:
                     return  # Duplicate/late onset must not cancel a newer turn.
@@ -570,11 +673,14 @@ class RuntimeMediaBridge:
     def _voice_input_enabled(self) -> bool:
         return (
             self._runtime.running
+            and not self._shutdown.is_set()
             and not self._runtime.context.shutdown_requested
             and self._runtime.speech_input_enabled
         )
 
     async def _on_transport_error(self, event: TransportErrorEvent) -> None:
+        if self._shutdown.is_set():
+            return
         self._record_transport_error(event)
         if self._runtime.running:
             await self._runtime.handle_input(

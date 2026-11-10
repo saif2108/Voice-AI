@@ -153,7 +153,7 @@ async def test_handled_llm_error_is_error_in_enclosing_spans(code):
 )
 def test_activity_confirmation_preserves_quiet_short_speech(frames, playing, expected):
     detector = AudioActivityDetector()
-    pcm = struct.pack("<h", 300) * 320
+    pcm = struct.pack("<hh", 300, -300) * 160
     starts = [
         detector.observe(pcm, duration_ms=20, output_playing=playing)[0] for _ in range(frames)
     ]
@@ -162,7 +162,7 @@ def test_activity_confirmation_preserves_quiet_short_speech(frames, playing, exp
 
 def test_brief_output_noise_candidate_does_not_interrupt():
     detector = AudioActivityDetector()
-    noise = struct.pack("<h", 2000) * 320
+    noise = struct.pack("<hh", 2000, -2000) * 160
     assert not detector.observe(noise, duration_ms=20, output_playing=True)[0]
     assert detector.onset_pending
     assert not detector.observe(bytes(640), duration_ms=20, output_playing=True)[0]

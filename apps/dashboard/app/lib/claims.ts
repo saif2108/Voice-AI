@@ -20,7 +20,9 @@ export class ClaimError extends Error {
   status: number;
   code: string;
   snapshot?: DomainSnapshot;
-  constructor(status: number, code: string, message: string, snapshot?: DomainSnapshot) { super(message); this.status = status; this.code = code; this.snapshot = snapshot; }
+  reason?: string;
+  retryable?: boolean;
+  constructor(status: number, code: string, message: string, snapshot?: DomainSnapshot, metadata?: { reason?: string; retryable?: boolean }) { super(message); this.status = status; this.code = code; this.snapshot = snapshot; this.reason = metadata?.reason; this.retryable = metadata?.retryable; }
 }
 
 export function csrf(): string {
@@ -57,7 +59,7 @@ export async function claimResponse(url: string, init?: RequestInit, customer = 
       const field = Array.isArray(entry.loc) ? entry.loc.filter((part) => part !== "body" && part !== "query" && (typeof part === "string" || typeof part === "number")).join(".") : "";
       return [`${field || "Request"}: ${typeof entry.msg === "string" ? entry.msg : "Invalid value"}`];
     }).join("; ") : "";
-    throw new ClaimError(response.status, body.code ?? "request_failed", validation || body.message || `Request failed (${response.status}).`, body.details?.snapshot);
+    throw new ClaimError(response.status, body.code ?? "request_failed", validation || body.message || `Request failed (${response.status}).`, body.details?.snapshot, { reason: typeof body.reason === "string" ? body.reason : undefined, retryable: typeof body.retryable === "boolean" ? body.retryable : undefined });
   }
   return response;
 }

@@ -27,7 +27,7 @@ function harness(request) {
     useEffect(fn, deps) { const i = cursor++; if (!same(hooks[i]?.deps, deps)) { hooks[i]?.cleanup?.(); hooks[i] = { fn, deps }; effects.push(() => { hooks[i].cleanup = fn(); }); } },
   };
   const loaded = { exports: {} };
-  runInNewContext(source, { module: loaded, exports: loaded.exports, AbortController,
+  runInNewContext(source, { module: loaded, exports: loaded.exports, AbortController, crypto: { randomUUID: () => "one-request" },
     require(name) {
       if (name === "react") return mockReact;
       if (name === "../../components/voice-session") return { __esModule: true, default: Voice };
@@ -85,5 +85,32 @@ test("restored terminal session does not offer microphone controls", async () =>
   assert.equal(h.voice(), undefined);
   assert.match(h.text(), /Conversation ended/);
   assert.equal(h.calls.length, 2);
+  h.unmount();
+});
+
+
+test("explicit next conversation retains its receipt on uncertainty and never starts voice", async () => {
+  let failures = 1;
+  let status = { status: "completed", session_id: "old-session", settled: true };
+  const h = harness(async (url) => {
+    if (url.endsWith("voice-new")) {
+      if (failures-- > 0) throw new Error("offline uncertain result");
+      status = { status: "created", session_id: "new-session", settled: true };
+      return status;
+    }
+    return url.endsWith("messages") ? { items: [{ role: "user", content: "Synthetic saved history" }] } : status;
+  });
+  await flush();
+  const button = () => h.nodes(h.render()).find(node => node.type === "button" && node.props.children === "Prepare another conversation");
+  const start = button(); start.props.onClick(); start.props.onClick(); await flush();
+  assert.equal(h.calls.filter(([url]) => url.endsWith("voice-new")).length, 1);
+  button().props.onClick(); await flush();
+  const requests = h.calls.filter(([url]) => url.endsWith("voice-new"));
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0][1].body, requests[1][1].body);
+  assert.deepEqual(JSON.parse(requests[0][1].body), { request_id: "one-request", previous_session_id: "old-session", authorize_new_conversation: true });
+  assert.equal(requests[0][1].headers["X-Claim-Context"], "claim");
+  assert.equal(h.calls.some(([url]) => url.endsWith("voice-token")), false);
+  assert.match(h.text(), /Synthetic saved history/);
   h.unmount();
 });

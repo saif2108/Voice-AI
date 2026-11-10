@@ -4,9 +4,8 @@ from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op
-from sqlalchemy.dialects import postgresql
 from pgvector.sqlalchemy import Vector
-
+from sqlalchemy.dialects import postgresql
 
 revision: str = "0005_p4_knowledge_rag"
 down_revision: str | Sequence[str] | None = "0004_p4_tool_management"

@@ -1,7 +1,7 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 "use client";
 
-import { getProjectId, pagedItems, responseError } from "../../../lib/api";
+import { API_BASE_URL, getProjectId, pagedItems, responseError } from "../../../lib/api";
 import { claimsAgentBindings, effectiveClaimModel, type ClaimAgentConfig } from "../../../lib/claim-workflow";
 import TtsSettings from "../../../components/tts-settings";
 import { ttsError } from "../../../lib/tts-config";
@@ -12,7 +12,6 @@ import { ArrowLeft, CheckCircle2, Loader2, Play, Rocket, Sparkles } from "lucide
 import { useParams } from "next/navigation";
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 const DEFAULT_FORM = {
   name: "",

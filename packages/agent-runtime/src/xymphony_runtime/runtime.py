@@ -62,6 +62,7 @@ from xymphony_runtime.errors import (
     KnowledgeUnavailableError,
     RuntimeNotRunningError,
     StaleTurnEventError,
+    VoiceExecutionRevoked,
 )
 from xymphony_runtime.execution_control import (
     ControlledLLMProvider,
@@ -450,15 +451,23 @@ class AgentRuntime:
                 asyncio.gather(*tuple(self._settlement_tasks), return_exceptions=True), timeout=15
             )
         self.admit_event(session_ended_event(self._context, reason=reason))
-        if reason in {"connection_detached", "worker_draining"}:
-            self._context.session_status = SessionStatus.PAUSED
-            self._sync_session_status(SessionStatus.PAUSED)
-        else:
-            self._context.session_status = SessionStatus.TERMINATED
-            self._sync_session_status(
-                SessionStatus.TERMINATED,
-                ended_at=datetime.now(tz=UTC),
-                end_reason=self._map_stop_reason(reason),
+        try:
+            if reason in {"connection_detached", "worker_draining"}:
+                self._context.session_status = SessionStatus.PAUSED
+                self._sync_session_status(SessionStatus.PAUSED)
+            else:
+                self._context.session_status = SessionStatus.TERMINATED
+                self._sync_session_status(
+                    SessionStatus.TERMINATED,
+                    ended_at=datetime.now(tz=UTC),
+                    end_reason=self._map_stop_reason(reason),
+                )
+        except VoiceExecutionRevoked as exc:
+            # The authoritative pause/revocation already fenced this worker.
+            # Leave that state untouched, but finish local teardown normally.
+            logger.info(
+                "runtime_shutdown_fenced",
+                extra={"session_id": str(self._context.session_id), "reason": exc.reason},
             )
         self._running = False
         self._current_turn_id = None
@@ -565,6 +574,9 @@ class AgentRuntime:
             except TimeoutError:
                 self._fail_provider_turn(turn, stage="turn", category="timeout")
                 outcome.fail("turn_timeout")
+            except VoiceExecutionRevoked as exc:
+                self._voice_execution_stopped(turn, exc.reason)
+                outcome.fail("voice_session_stopped")
             finally:
                 outcome.attributes["delivery_status"] = self.delivery_status(turn.id)
                 outcome.attributes.update(
@@ -586,6 +598,7 @@ class AgentRuntime:
                             self._turn_boundary.finish_failure,
                             turn.id,
                             cancelled=self._context.is_turn_cancelled(turn.id),
+                            error_code=turn.error_code,
                         )
                 finally:
                     self._pipeline_tasks.pop(turn.id, None)
@@ -673,6 +686,8 @@ class AgentRuntime:
             self._fail_provider_turn(
                 turn, stage=stage, category=exc.code.value, retryable=exc.retryable
             )
+        except VoiceExecutionRevoked as exc:
+            self._voice_execution_stopped(turn, exc.reason)
         except Exception:
             cancel_token.cancel()
             logger.exception(
@@ -691,6 +706,40 @@ class AgentRuntime:
             self._retrieval_results.pop(turn.id, None)
             if turn.state.is_terminal and self._current_turn_id == turn.id:
                 self._current_turn_id = None
+
+    def _voice_execution_stopped(self, turn: RuntimeTurn, reason: str) -> None:
+        for tokens in (self._llm_cancel_tokens, self._tts_cancel_tokens):
+            token = tokens.get(turn.id)
+            if token is not None:
+                token.cancel()
+        self._context.cancel_turn(turn.id)
+        turn.error_code = "session_" + reason
+        self._delivery[turn.id] = (
+            "interrupted_delivery_uncertain" if turn.id in self._queued_turns else "session_stopped"
+        )
+        if not turn.state.is_terminal:
+            turn.cancel()
+        if self._current_turn_id == turn.id:
+            self._current_turn_id = None
+        self.admit_event(
+            error_event(
+                self._context,
+                turn_id=turn.id,
+                code="voice_session_stopped",
+                message="Voice ownership ended; no further work was started.",
+                retryable=False,
+                stage="session",
+                failure_category=reason,
+            )
+        )
+        logger.info(
+            "voice_execution_revoked",
+            extra={
+                "session_id": str(self._context.session_id),
+                "turn_id": str(turn.id),
+                "failure_category": reason,
+            },
+        )
 
     def _fail_provider_turn(
         self, turn: RuntimeTurn, *, stage: str, category: str, retryable: bool | None = None
@@ -727,6 +776,7 @@ class AgentRuntime:
                 "turn_id": str(turn.id),
                 "stage": stage,
                 "failure_category": category,
+                "retryable": retryable,
                 "voice_state": "listening",
                 "duration_ms": int((datetime.now(UTC) - turn.started_at).total_seconds() * 1000),
             },
@@ -1921,7 +1971,7 @@ class AgentRuntime:
             except ProviderError as exc:
                 if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
                     return None
-                turn.fail(error_code=exc.code.value)
+                turn.fail(error_code=f"llm_{exc.category}" if exc.category else exc.code.value)
                 self.admit_event(
                     error_event(
                         self._context,
@@ -1931,6 +1981,8 @@ class AgentRuntime:
                         retryable=exc.retryable,
                         stage="llm",
                         provider_key=exc.provider_key,
+                        failure_category=exc.category,
+                        retry_after_seconds=exc.retry_after_seconds,
                     )
                 )
                 if self._current_turn_id == turn.id:
@@ -1942,6 +1994,9 @@ class AgentRuntime:
                         "turn_id": str(turn.id),
                         "error_code": exc.code.value,
                         "provider_key": exc.provider_key,
+                        "failure_category": exc.category,
+                        "retryable": exc.retryable,
+                        "retry_after_seconds": exc.retry_after_seconds,
                     },
                 )
                 return None
@@ -2315,7 +2370,13 @@ class AgentRuntime:
             turn_id=turn.id,
             attributes={"provider": self._stt_config.provider_key if self._stt_config else "none"},
         ) as outcome:
-            await self._run_stt_stream_impl(turn, queue, cancel, outcome=outcome)
+            try:
+                await self._run_stt_stream_impl(turn, queue, cancel, outcome=outcome)
+            except VoiceExecutionRevoked as exc:
+                cancel.cancel()
+                self._voice_execution_stopped(turn, exc.reason)
+                self._cleanup_stt_turn(turn.id)
+                outcome.fail("voice_session_stopped")
 
     async def _run_stt_stream_impl(
         self,
@@ -2351,6 +2412,7 @@ class AgentRuntime:
             turn_id=turn.id,
         )
 
+        stage = "stt"
         try:
             audio = self._audio_from_queue(queue, cancel)
             async with asyncio.timeout(_STT_STREAM_TIMEOUT_SECONDS):
@@ -2372,6 +2434,7 @@ class AgentRuntime:
                             )
                         )
             if not cancel.cancelled and not self._context.is_turn_cancelled(turn.id):
+                stage = "turn"
                 await self._finalize_speech_turn(turn)
         except ProviderError as exc:
             if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
@@ -2400,24 +2463,28 @@ class AgentRuntime:
                     "turn_id": str(turn.id),
                     "error_code": exc.code.value,
                     "provider_key": exc.provider_key,
+                    "failure_category": exc.category,
+                    "retry_after_seconds": exc.retry_after_seconds,
                 },
             )
         except TimeoutError:
             cancel.cancel()
             outcome.fail("timeout")
             self._fail_provider_turn(turn, stage="stt", category="timeout")
+        except VoiceExecutionRevoked:
+            raise
         except Exception:
             cancel.cancel()
             outcome.fail("unexpected_error")
             logger.exception(
-                "stt_stream_failed",
+                "speech_handoff_failed" if stage == "turn" else "stt_stream_failed",
                 extra={
                     "session_id": str(self._context.session_id),
                     "turn_id": str(turn.id),
-                    "stage": "stt",
+                    "stage": stage,
                 },
             )
-            self._fail_provider_turn(turn, stage="stt", category="unexpected_error")
+            self._fail_provider_turn(turn, stage=stage, category="unexpected_error")
         finally:
             self._cleanup_stt_turn(turn.id)
             if (

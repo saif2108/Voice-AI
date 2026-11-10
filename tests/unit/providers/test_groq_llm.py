@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from openai import (
     APIConnectionError,
+    APIError,
     APIStatusError,
     AuthenticationError,
     RateLimitError,
@@ -27,6 +29,8 @@ from xymphony_providers.groq_llm import (
     _normalize_groq_error,
     _to_groq_messages,
     _to_groq_tools,
+    _tool_failure_diagnostics,
+    _ToolCallCollector,
 )
 from xymphony_providers.registry import create_llm_provider
 from xymphony_runtime.cancellation import EventCancellationToken
@@ -167,7 +171,20 @@ async def test_groq_stream_passes_generation_parameters() -> None:
 @pytest.mark.asyncio
 async def test_groq_stream_params_fallback() -> None:
     client = MagicMock()
-    client.chat.completions.create = AsyncMock(return_value=_FakeStream([]))
+    client.chat.completions.create = AsyncMock(
+        return_value=_FakeStream(
+            [
+                SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            delta=SimpleNamespace(content="Answer", tool_calls=None),
+                            finish_reason="stop",
+                        )
+                    ]
+                )
+            ]
+        )
+    )
     provider = GroqLLMProvider(model="llama-3.3-70b-versatile", api_key=_SECRET, client=client)
     request = _simple_request(
         params={
@@ -293,6 +310,205 @@ def test_groq_tool_definition_translation() -> None:
     assert tools[0]["function"]["parameters"] == tool_def.parameters
 
 
+def test_registered_tools_preserve_required_optional_and_claim_schema():
+    from xymphony_api.claims.contracts import ProposalBatch
+    from xymphony_api.claims.runtime_adapter import register_claim_tool
+    from xymphony_tools import ToolRegistry, register_builtin_tools
+
+    catalog = ToolRegistry()
+    register_builtin_tools(catalog)
+    register_claim_tool(catalog)
+    definitions = catalog.get_definitions()
+    serialized = _to_groq_tools(_simple_request(tools=definitions))
+    assert len(serialized) == len(definitions)
+    for original, tool in zip(definitions, serialized, strict=True):
+        assert tool["function"]["name"] == original.name
+        schema = tool["function"]["parameters"]
+        assert schema == original.parameters
+        assert set(schema.get("required", [])) <= set(schema.get("properties", {}))
+    claim = next(t for t in serialized if t["function"]["name"] == "propose_claim_fields")
+    assert claim["function"]["parameters"] == ProposalBatch.model_json_schema()
+    assert claim["function"]["parameters"]["required"] == ["proposals"]
+    item = claim["function"]["parameters"]["$defs"]["FieldProposal"]
+    assert item["required"] == ["field_id", "value"]
+    assert {branch["type"] for branch in item["properties"]["value"]["anyOf"]} == {
+        "string",
+        "integer",
+        "boolean",
+        "null",
+    }
+    assert item["additionalProperties"] is False
+
+
+def test_interleaved_fragmented_function_names_and_arguments_preserve_call_identity():
+    collector = _ToolCallCollector()
+    collector.feed_delta(_tool_delta('{"x":', name="tool_", call_id="call-b", index=1))
+    collector.feed_delta(_tool_delta('{"y":', name="tool_", call_id="call-a", index=0))
+    collector.feed_delta(_tool_delta("2}", name="b", call_id=None, index=1))
+    collector.feed_delta(_tool_delta("1}", name="a", call_id=None, index=0))
+    calls = collector.to_tool_calls()
+    assert [(c.id, c.name, c.arguments) for c in calls] == [
+        ("call-a", "tool_a", '{"y":1}'),
+        ("call-b", "tool_b", '{"x":2}'),
+    ]
+
+
+def _tool_delta(arguments, *, name="propose_claim_fields", call_id="synthetic-call", index=0):
+    return SimpleNamespace(
+        index=index, id=call_id, function=SimpleNamespace(name=name, arguments=arguments)
+    )
+
+
+def _tool_chunk(deltas=None, finish=None):
+    return SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                delta=SimpleNamespace(content=None, tool_calls=deltas), finish_reason=finish
+            )
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_gpt_oss_request_disables_unsupported_parallel_calls():
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock(
+        return_value=_FakeStream(
+            [
+                _tool_chunk([_tool_delta('{"proposals":[')]),
+                _tool_chunk(
+                    [_tool_delta('{"field_id":"incidentLocation",', name=None, call_id=None)]
+                ),
+                _tool_chunk([_tool_delta('"value":"Synthetic Road"}]}', name=None, call_id=None)]),
+                _tool_chunk(finish="tool_calls"),
+            ]
+        )
+    )
+    from xymphony_api.claims.contracts import ProposalBatch
+
+    request = _simple_request(
+        model="openai/gpt-oss-20b",
+        tools=(
+            LLMToolDefinition(
+                name="propose_claim_fields", parameters=ProposalBatch.model_json_schema()
+            ),
+        ),
+    )
+    provider = GroqLLMProvider(model=request.model, api_key=_SECRET, client=client)
+    chunks = [c async for c in provider.stream(request, cancel=EventCancellationToken())]
+    assert client.chat.completions.create.call_args.kwargs["parallel_tool_calls"] is False
+    assert client.chat.completions.create.call_args.kwargs["tool_choice"] == "auto"
+    assert chunks[-1].tool_calls[0].name == "propose_claim_fields"
+    assert (
+        ProposalBatch.model_validate_json(chunks[-1].tool_calls[0].arguments).proposals[0].value
+        == "Synthetic Road"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments,call_id,finish",
+    [
+        ("", "call", "tool_calls"),
+        ('{"proposals":', "call", "tool_calls"),
+        ('{"proposals":[]}', None, "tool_calls"),
+        ('{"proposals":[]}', "call", "length"),
+        ('{"proposals":[]}', "call", None),
+        ('{"x":1,"x":2}', "call", "tool_calls"),
+        ('{"x":NaN}', "call", "tool_calls"),
+    ],
+)
+async def test_incomplete_calls_never_become_dispatchable(arguments, call_id, finish):
+    client = MagicMock()
+    chunks = [_tool_chunk([_tool_delta(arguments, call_id=call_id)])]
+    if finish:
+        chunks.append(_tool_chunk(finish=finish))
+    client.chat.completions.create = AsyncMock(return_value=_FakeStream(chunks))
+    provider = GroqLLMProvider(model="openai/gpt-oss-20b", api_key=_SECRET, client=client)
+    emitted = []
+    with pytest.raises(ProviderError) as failure:
+        async for chunk in provider.stream(
+            _simple_request(tools=(LLMToolDefinition(name="propose_claim_fields"),)),
+            cancel=EventCancellationToken(),
+        ):
+            emitted.append(chunk)
+    assert failure.value.category == ("output_limit" if finish == "length" else "invalid_tool_call")
+    assert not any(chunk.tool_calls for chunk in emitted)
+
+
+def test_rejected_generation_diagnostics_redact_values_names_and_ids():
+    import json
+    import logging
+
+    from xymphony_api.claims.contracts import ProposalBatch
+    from xymphony_api.logging import JsonFormatter
+
+    secret = "private-customer-value"
+    request = _simple_request(
+        tools=(
+            LLMToolDefinition(
+                name="propose_claim_fields", parameters=ProposalBatch.model_json_schema()
+            ),
+        )
+    )
+    body = {
+        "failed_generation": json.dumps(
+            {
+                "tool_calls": [
+                    {
+                        "id": secret,
+                        "function": {
+                            "name": "propose_claim_fields",
+                            "arguments": json.dumps(
+                                {
+                                    "proposals": [{"field_id": secret, "value": secret}],
+                                    secret: secret,
+                                }
+                            ),
+                        },
+                    }
+                ]
+            }
+        )
+    }
+    details = _tool_failure_diagnostics(request, _ToolCallCollector(), SimpleNamespace(body=body))
+    record = logging.LogRecord(
+        "xymphony_providers.groq_llm", logging.WARNING, "", 0, "groq_stream_failed", (), None
+    )
+    record.tool_diagnostics = details
+    rendered = JsonFormatter().format(record)
+    assert secret not in rendered
+    assert "propose_claim_fields" in rendered
+    assert details[0]["argument_json_complete"] is True
+    assert details[0]["argument_structure"]["proposals"] == [{"field_id": "str", "value": "str"}]
+
+
+@pytest.mark.asyncio
+async def test_stream_cleanup_failure_preserves_tool_rejection_category(caplog):
+    class RejectedStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise APIError(
+                "private-provider-diagnostic",
+                request=MagicMock(),
+                body={"code": "tool_use_failed"},
+            )
+
+        async def close(self):
+            raise RuntimeError("private-cleanup-detail")
+
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock(return_value=RejectedStream())
+    provider = GroqLLMProvider(model="openai/gpt-oss-20b", api_key=_SECRET, client=client)
+    with pytest.raises(ProviderError) as failure:
+        _ = [c async for c in provider.stream(_simple_request(), cancel=EventCancellationToken())]
+    assert failure.value.category == "tool_use_failed"
+    assert "private-provider-diagnostic" not in caplog.text
+    assert "private-cleanup-detail" not in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_groq_stream_single_tool_call() -> None:
     client = MagicMock()
@@ -412,9 +628,13 @@ async def test_groq_stream_multiple_tool_calls() -> None:
     ]
     client.chat.completions.create = AsyncMock(return_value=_FakeStream(stream_chunks))
     provider = GroqLLMProvider(model="llama-3.3-70b-versatile", api_key=_SECRET, client=client)
-    chunks = [
-        chunk async for chunk in provider.stream(_simple_request(), cancel=EventCancellationToken())
-    ]
+    request = _simple_request(
+        tools=(
+            LLMToolDefinition(name="tool_a"),
+            LLMToolDefinition(name="tool_b"),
+        )
+    )
+    chunks = [chunk async for chunk in provider.stream(request, cancel=EventCancellationToken())]
     final = chunks[-1]
     assert final.finish_reason == "tool_calls"
     assert len(final.tool_calls) == 2
@@ -445,6 +665,53 @@ def test_normalize_rate_limit_error() -> None:
     assert normalized.code == ProviderErrorCode.RATE_LIMIT
     assert normalized.provider_key == "groq"
     assert normalized.retryable is True
+
+
+@pytest.mark.parametrize(
+    "header,expected", [("23.5", 23.5), ("nan", None), ("-2", None), ("90000", None)]
+)
+def test_groq_rate_limit_preserves_bounded_retry_metadata(header, expected):
+    err = RateLimitError(
+        message=_SECRET,
+        response=SimpleNamespace(
+            status_code=429, request=MagicMock(), headers={"retry-after": header}
+        ),
+        body=None,
+    )
+    error = _normalize_groq_error(err)
+    assert error.status == 429
+    assert error.retry_after_seconds == expected
+    assert _SECRET not in error.message
+
+
+@pytest.mark.asyncio
+async def test_groq_cooldown_blocks_new_network_calls_then_recovers(monkeypatch):
+    import importlib
+
+    module = importlib.import_module("xymphony_providers.groq_llm")
+    clock = [100.0]
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0], raising=False)
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock(side_effect=[
+        RateLimitError(message="Synthetic rejection", response=SimpleNamespace(
+            status_code=429, request=MagicMock(), headers={"retry-after": "23"}), body=None),
+        _FakeStream([SimpleNamespace(choices=[SimpleNamespace(
+            delta=SimpleNamespace(content="Recovered.", tool_calls=None), finish_reason="stop")])]),
+    ])
+    provider = GroqLLMProvider(model="synthetic", api_key=_SECRET, client=client)
+    for expected in [23, 23]:
+        with pytest.raises(ProviderError) as raised:
+            _ = [chunk async for chunk in provider.stream(
+                _simple_request(), cancel=EventCancellationToken()
+            )]
+        assert raised.value.retry_after_seconds == expected
+        assert client.chat.completions.create.await_count == 1
+    clock[0] += 24
+    chunks = [chunk async for chunk in provider.stream(
+        _simple_request(), cancel=EventCancellationToken()
+    )]
+    assert chunks[0].delta == "Recovered."
+    assert client.chat.completions.create.await_count == 2
 
 
 def test_normalize_connection_error() -> None:
@@ -489,3 +756,230 @@ async def test_groq_stream_raises_normalized_error() -> None:
             pass
     assert exc_info.value.code == ProviderErrorCode.AUTH
     assert exc_info.value.provider_key == "groq"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content,reasoning,finish,category",
+    [
+        (None, "synthetic hidden reasoning", "length", "output_limit"),
+        (None, "synthetic hidden reasoning", "stop", "empty_response"),
+        (" \n", None, "stop", "empty_response"),
+        ("partial answer", None, None, "incomplete_stream"),
+        ("partial answer", None, "length", "output_limit"),
+    ],
+)
+async def test_reasoning_and_incomplete_output_fail_without_retry(
+    content, reasoning, finish, category, caplog
+):
+    import logging
+
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock(
+        return_value=_FakeStream(
+            [
+                SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            delta=SimpleNamespace(
+                                content=content, reasoning=reasoning, tool_calls=None
+                            ),
+                            finish_reason=finish,
+                        )
+                    ],
+                    usage=SimpleNamespace(completion_tokens=512),
+                ),
+            ]
+        )
+    )
+    provider = GroqLLMProvider(model="openai/gpt-oss-20b", api_key=_SECRET, client=client)
+    with caplog.at_level(logging.INFO), pytest.raises(ProviderError) as failure:
+        _ = [
+            chunk
+            async for chunk in provider.stream(_simple_request(), cancel=EventCancellationToken())
+        ]
+    assert failure.value.category == category
+    assert failure.value.retryable is False
+    assert client.chat.completions.create.await_count == 1
+    summary = next(r for r in caplog.records if r.message == "groq_stream_summary")
+    assert summary.stream_finish_reason == finish
+    assert summary.completion_tokens == 512
+    assert summary.content_chars == len(content or "")
+    assert summary.reasoning_chars == len(reasoning or "")
+    assert "synthetic hidden reasoning" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_reasoning_is_not_spoken_and_usage_tail_preserves_finish():
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock(
+        return_value=_FakeStream(
+            [
+                SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            delta=SimpleNamespace(
+                                content=None, reasoning="private reasoning", tool_calls=None
+                            ),
+                            finish_reason=None,
+                        )
+                    ]
+                ),
+                SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            delta=SimpleNamespace(content="Usable answer", tool_calls=None),
+                            finish_reason="stop",
+                        )
+                    ]
+                ),
+                SimpleNamespace(choices=[], usage=SimpleNamespace(completion_tokens=123)),
+            ]
+        )
+    )
+    provider = GroqLLMProvider(model="openai/gpt-oss-20b", api_key=_SECRET, client=client)
+    result = [
+        chunk
+        async for chunk in provider.stream(
+            _simple_request(model="openai/gpt-oss-20b", params={"reasoning_effort": "low"}),
+            cancel=EventCancellationToken(),
+        )
+    ]
+    assert "".join(c.delta for c in result) == "Usable answer"
+    assert result[-1].finish_reason == "stop"
+    assert client.chat.completions.create.call_args.kwargs["reasoning_effort"] == "low"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effort", ["none", "unbounded", {}, False])
+async def test_invalid_reasoning_configuration_never_contacts_provider(effort):
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock()
+    provider = GroqLLMProvider(model="openai/gpt-oss-20b", api_key=_SECRET, client=client)
+    with pytest.raises(ProviderError) as failure:
+        _ = [
+            chunk
+            async for chunk in provider.stream(
+                _simple_request(model="openai/gpt-oss-20b", params={"reasoning_effort": effort}),
+                cancel=EventCancellationToken(),
+            )
+        ]
+    assert failure.value.category == "invalid_configuration"
+    client.chat.completions.create.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cooldown", [0, 23])
+async def test_cancelled_request_skips_network_and_cooldown_error(monkeypatch, cooldown):
+    monkeypatch.setattr("xymphony_providers.groq_llm.monotonic", lambda: 100.0)
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock(return_value=_FakeStream([]))
+    provider = GroqLLMProvider(model="synthetic", api_key=_SECRET, client=client)
+    provider._cooldown_until = 100.0 + cooldown
+    cancel = EventCancellationToken()
+    cancel.cancel()
+
+    assert [c async for c in provider.stream(_simple_request(), cancel=cancel)] == []
+    client.chat.completions.create.assert_not_called()
+    assert provider._cooldown_until == 100.0 + cooldown
+
+
+@pytest.mark.asyncio
+async def test_task_cancellation_survives_stream_cleanup_failure():
+    started = asyncio.Event()
+
+    class BlockedStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            started.set()
+            await asyncio.Event().wait()
+
+        close = AsyncMock(side_effect=RuntimeError("private-cleanup-detail"))
+
+    stream = BlockedStream()
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock(return_value=stream)
+    provider = GroqLLMProvider(model="synthetic", api_key=_SECRET, client=client)
+
+    async def consume():
+        return [
+            c async for c in provider.stream(_simple_request(), cancel=EventCancellationToken())
+        ]
+
+    task = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2)
+        assert task.cancelled()
+        stream.close.assert_awaited_once()
+        client.chat.completions.create.assert_awaited_once()
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "header", [None, "Wed, 21 Oct 2015 07:28:00 GMT", "Wed, 21 Oct 2099 07:28:00 GMT", "5"]
+)
+async def test_repeated_stream_rate_limits_do_not_replay_or_leak_tools(monkeypatch, header):
+    clock = [100.0]
+    monkeypatch.setattr("xymphony_providers.groq_llm.monotonic", lambda: clock[0])
+    delay = 5 if header == "5" else None
+
+    class RejectedStream(_FakeStream):
+        def __init__(self, chunks):
+            super().__init__(chunks)
+            self.close = AsyncMock()
+
+        async def __anext__(self):
+            if self._chunks:
+                return await super().__anext__()
+            raise RateLimitError(
+                message=_SECRET,
+                response=SimpleNamespace(
+                    status_code=429, request=MagicMock(),
+                    headers={} if header is None else {"retry-after": header},
+                ),
+                body=None,
+            )
+
+    streams = [
+        RejectedStream([_tool_chunk([_tool_delta('{"proposals":')])]) for _ in range(2)
+    ]
+    recovered = _FakeStream([_tool_chunk(finish="stop")])
+    recovered._chunks[0].choices[0].delta.content = "Recovered."
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock(side_effect=[*streams, recovered])
+    provider = GroqLLMProvider(model="synthetic", api_key=_SECRET, client=client)
+    request = _simple_request(tools=(LLMToolDefinition(name="propose_claim_fields"),))
+
+    for attempt in range(2):
+        emitted = []
+        with pytest.raises(ProviderError) as failure:
+            async for chunk in provider.stream(request, cancel=EventCancellationToken()):
+                emitted.append(chunk)
+        assert failure.value.code == ProviderErrorCode.RATE_LIMIT
+        assert failure.value.retryable is True
+        assert failure.value.status == 429
+        assert failure.value.retry_after_seconds == delay
+        assert not any(c.tool_calls for c in emitted)
+        assert client.chat.completions.create.await_count == attempt + 1
+        streams[attempt].close.assert_awaited_once()
+        if delay:
+            clock[0] += 2
+            with pytest.raises(ProviderError) as blocked:
+                _ = [c async for c in provider.stream(request, cancel=EventCancellationToken())]
+            assert blocked.value.retry_after_seconds == 3
+            assert client.chat.completions.create.await_count == attempt + 1
+            clock[0] += 3
+
+    result = [c async for c in provider.stream(request, cancel=EventCancellationToken())]
+    assert "".join(c.delta for c in result) == "Recovered."
+    assert not any(c.tool_calls for c in result)
+    assert client.chat.completions.create.await_count == 3

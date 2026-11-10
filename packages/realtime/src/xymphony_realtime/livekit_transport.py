@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
 from collections.abc import Awaitable, Callable
 from typing import cast
 from uuid import uuid4
@@ -45,6 +46,7 @@ class LiveKitMediaTransport:
         self._error_handlers: list[TransportErrorHandler] = []
         self._audio_frame_handlers: list[AudioFrameHandler] = []
         self._audio_input_handlers: list[AudioInputHandler] = []
+        self._has_active_turn: Callable[[], bool] = lambda: False
         self._disconnect_event = asyncio.Event()
         self._handlers_registered = False
         self._audio_tasks: dict[str, asyncio.Task[None]] = {}
@@ -58,6 +60,7 @@ class LiveKitMediaTransport:
         self._output_channels = 1
         self._expected_sip: tuple[str, str] | None = None
         self._expected_browser: str | None = None
+        self._playback_ack: tuple[dict[str, str], asyncio.Future[bool], int] | None = None
         self._ready_handler: Callable[[], Awaitable[None]] | None = None
 
     def require_sip_participant(self, identity: str, attempt_id: str) -> None:
@@ -104,6 +107,10 @@ class LiveKitMediaTransport:
 
     def on_audio_frame(self, handler: AudioFrameHandler) -> None:
         self._audio_frame_handlers.append(handler)
+
+    def set_active_turn_check(self, check: Callable[[], bool]) -> None:
+        """Let microphone onset detection account for in-flight assistant work."""
+        self._has_active_turn = check
 
     def on_audio_input(self, handler: AudioInputHandler) -> None:
         self._audio_input_handlers.append(handler)
@@ -183,6 +190,7 @@ class LiveKitMediaTransport:
         )
         previous_turn = self._output_turn_id
         if previous_turn != frame.turn_id:
+            self._invalidate_playback_ack()
             self._output_epoch += 1
         epoch = self._output_epoch
         self._output_turn_id = frame.turn_id
@@ -212,6 +220,7 @@ class LiveKitMediaTransport:
 
     def clear_audio_output(self) -> None:
         """Drop queued assistant audio immediately on a real user interruption."""
+        self._invalidate_playback_ack()
         self._output_epoch += 1
         self._output_turn_id = None
         if self._audio_source is not None:
@@ -224,6 +233,79 @@ class LiveKitMediaTransport:
         await self._room.local_participant.publish_data(
             json.dumps(payload), reliable=True, topic="xymphony.runtime"
         )
+
+    def _invalidate_playback_ack(self) -> None:
+        pending = self._playback_ack
+        self._playback_ack = None
+        if pending is not None and not pending[1].done():
+            pending[1].set_result(False)
+
+    async def request_browser_playback_ack(
+        self, scope: dict[str, str], *, timeout_seconds: float = 5.0
+    ) -> bool | None:
+        """Bounded browser observation; never evidence of acoustic audibility.
+
+        None means no explicitly bound browser. False means no valid report.
+        This evidence is separate from local queue drainage and turn receipts.
+        """
+        if self._expected_browser is None or self._expected_sip is not None:
+            return None
+        if self._state != TransportConnectionState.CONNECTED or self._config is None:
+            return False
+        if scope.get("connection_id") != self._config.room_name:
+            return False
+        self._invalidate_playback_ack()
+        expected = {
+            **scope,
+            "participant_identity": self._expected_browser,
+            "ack_id": secrets.token_urlsafe(32),
+            "observation": "audio_element_playing",
+        }
+        future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        pending = (expected, future, self._output_epoch)
+        self._playback_ack = pending
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                await self._room.local_participant.publish_data(
+                    json.dumps({**expected, "type": "BrowserPlaybackAcknowledgementRequested"}),
+                    reliable=True,
+                    topic="xymphony.runtime",
+                    destination_identities=[self._expected_browser],
+                )
+                reported = await future
+                return bool(
+                    reported
+                    and self._playback_ack is pending
+                    and self._output_epoch == pending[2]
+                    and self._state == TransportConnectionState.CONNECTED
+                )
+        except TimeoutError:
+            return False
+        finally:
+            if self._playback_ack is pending:
+                self._playback_ack = None
+
+    def _receive_playback_ack(self, packet: rtc.DataPacket) -> None:
+        pending = self._playback_ack
+        if (
+            pending is None
+            or self._state != TransportConnectionState.CONNECTED
+            or packet.topic != "xymphony.playback"
+            or packet.participant is None
+            or packet.participant.identity != self._expected_browser
+            or not self.accepts_participant(packet.participant)
+            or len(packet.data) > 4096
+        ):
+            return
+        expected, future, epoch = pending
+        if epoch != self._output_epoch or future.done():
+            return
+        try:
+            payload = json.loads(packet.data)
+        except (ValueError, UnicodeError, RecursionError):
+            return
+        if payload == {**expected, "type": "BrowserPlaybackAcknowledged"}:
+            future.set_result(True)
 
     async def _setup_outgoing_audio(self, config: MediaTransportConfig) -> None:
         self._audio_source = rtc.AudioSource(
@@ -241,6 +323,7 @@ class LiveKitMediaTransport:
         )
 
     async def _teardown_outgoing_audio(self) -> None:
+        self._invalidate_playback_ack()
         self._output_epoch += 1
         self._output_turn_id = None
         source = self._audio_source
@@ -251,6 +334,7 @@ class LiveKitMediaTransport:
             await source.aclose()
 
     async def wait_for_audio_playout(self) -> None:
+        """Wait only for the worker source queue, not browser playback."""
         source = self._audio_source
         epoch = self._output_epoch
         if source is not None:
@@ -266,6 +350,10 @@ class LiveKitMediaTransport:
         def current_room_name() -> str:
             return self._config.room_name if self._config else ""
 
+        @self._room.on("data_received")
+        def _on_data_received(packet: rtc.DataPacket) -> None:
+            self._receive_playback_ack(packet)
+
         @self._room.on("participant_connected")
         def _on_participant_connected(participant: rtc.RemoteParticipant) -> None:
             asyncio.create_task(
@@ -280,6 +368,8 @@ class LiveKitMediaTransport:
 
         @self._room.on("participant_disconnected")
         def _on_participant_disconnected(participant: rtc.RemoteParticipant) -> None:
+            if participant.identity == self._expected_browser:
+                self._invalidate_playback_ack()
             asyncio.create_task(
                 self._emit_participant(
                     TransportParticipantEvent(
@@ -341,7 +431,9 @@ class LiveKitMediaTransport:
     ) -> None:
         room_name = self._config.room_name if self._config else ""
         identity = participant.identity
-        detector = AudioActivityDetector()
+        detector = AudioActivityDetector(
+            speech_start_ms=120, interruption_start_ms=240, silence_end_ms=1000
+        )
         pending_frames: list[TransportAudioFrame] = []
         utterance_id: str | None = None
         stream = None
@@ -353,7 +445,9 @@ class LiveKitMediaTransport:
                     break
                 if not self.accepts_participant(participant):
                     pending_frames.clear()
-                    detector = AudioActivityDetector()
+                    detector = AudioActivityDetector(
+                        speech_start_ms=120, interruption_start_ms=240, silence_end_ms=1000
+                    )
                     continue
                 frame = frame_event.frame
                 sample_rate = frame.sample_rate or 16_000
@@ -376,7 +470,10 @@ class LiveKitMediaTransport:
                 )
                 was_pending = detector.onset_pending
                 started, ended = detector.observe(
-                    audio_frame.data, duration_ms=duration_ms, output_playing=output_playing
+                    audio_frame.data,
+                    duration_ms=duration_ms,
+                    output_playing=output_playing,
+                    interrupting=self._has_active_turn(),
                 )
                 if not was_pending and detector.onset_pending:
                     logger.info(
@@ -514,6 +611,8 @@ class LiveKitMediaTransport:
         self._disconnect_event.set()
 
     async def _set_state(self, state: TransportConnectionState) -> None:
+        if state != TransportConnectionState.CONNECTED:
+            self._invalidate_playback_ack()
         self._state = state
         for handler in self._state_handlers:
             await _maybe_await(handler(state))

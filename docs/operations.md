@@ -1,5 +1,120 @@
 # Operations
 
+## Complete application stack
+
+For local HTTP use, copy `.env.local.example` to ignored `.env.local`. Supply a
+strong signing secret and the existing database credentials (do not rotate a
+volume's password by changing a file). Set `DATABASE_URL` to
+`postgresql+psycopg://USER:URL_ENCODED_PASSWORD@postgres:5432/DATABASE`.
+This profile keeps normal authentication enabled, development routes disabled,
+and all provider/voice/messaging execution disabled. It uses localhost3000/8000.
+The wrapper prefers `.env.local` when present and prints the selected file.
+It never edits either private file or generates credentials on startup.
+To deploy production explicitly, pass `-EnvironmentFile .env.production` to
+each command; local HTTP configuration does not relax production validation.
+
+For production, configure ignored `.env.production` from `.env.production.example`.
+Use real deployment secrets, PostgreSQL service hostname `postgres`, and the
+browser-facing API/dashboard origins. Do not copy acceptance campaign files,
+test credentials or synthetic grants into a normal deployment.
+
+Configuration boundaries: reuse compatible provider credentials under their
+canonical `GROQ_API_KEY`, `ASSEMBLYAI_API_KEY`, `SARVAM_API_KEY`, `LIVEKIT_*` and
+`TWILIO_*` names only when authorized; never copy a development database URL,
+customer-agent mapping, test limits, or feature-enablement flags blindly.
+Compose's database URL uses `postgres:5432`; browser-facing origins must be
+reachable from the browser. Production requires real HTTPS API/dashboard origins
+and secure customer cookies; `.example.test` values are placeholders, not a
+working deployment. The dashboard customer proxy uses internal `http://api:8000`.
+All Python services consume the selected private environment file; the dashboard
+receives only its API origins, not provider credentials. Twilio outbound delivery
+also requires `TWILIO_API_KEY_SID`, `TWILIO_API_KEY_SECRET`, an HTTPS callback,
+encryption key, destination policy and budget. Keep delivery disabled until these
+are deliberately configured. Possessing credentials does not authorize calls.
+
+Native dashboard development tooling now requires Node22.22 or newer. The pinned
+Docker image supplies Node22.23.3, verified during this integration. Do not force
+an ESLint major-version downgrade to hide development-only audit findings.
+
+From the repository root (PowerShell):
+
+```powershell
+.\scripts\application.ps1 check
+.\scripts\application.ps1 start
+.\scripts\application.ps1 status
+.\scripts\application.ps1 stop
+```
+
+`start` builds and starts the existing production Compose stack: persistent
+PostgreSQL, the serialized one-shot migration runner, API, continuous voice
+worker, real ClamAV scanner, background worker and dashboard. Migration failure blocks the API;
+database/schema readiness blocks the workers; worker health blocks dashboard
+startup. `check` validates both Compose and actual API Settings using an ephemeral
+container (requires the built Python image), without database/provider requests.
+`start` builds images, validates Settings, then starts services without rebuilding.
+Missing application configuration fails before application services start. `stop` retains
+containers, database and model-cache volumes; never use `down --volumes` on data
+you need. A dedicated `xymphony-app` Compose project avoids commandeering the
+acceptance services. Inspect existing listeners before starting (defaults3000/8000).
+`API_PORT` and `DASHBOARD_PORT` can select other loopback host ports; update the
+public API/customer/CORS origins consistently. The migration service builds the
+shared Python image once; API and workers reuse it instead of racing concurrent
+builds of the same tag. The first locked ML dependency/image build can be large;
+ordinary unchanged restarts reuse the image and persistent data/signature caches.
+
+The same commands without the wrapper are:
+
+```powershell
+$env:XYMPHONY_ENV_FILE = '.env.production'
+docker compose --project-name xymphony-app --env-file .env.production -f docker-compose.production.yml up --build --detach --wait --wait-timeout 600
+docker compose --project-name xymphony-app --env-file .env.production -f docker-compose.production.yml stop
+```
+
+LiveKit is an independently configured deployment, not provisioned by this
+Compose file. Use the existing local server for native development or a secured
+reachable LiveKit deployment for containers. Its networking, credentials and
+browser WebRTC reachability must be configured before live voice testing.
+`LIVEKIT_URL` is used by servers/workers; optional `LIVEKIT_PUBLIC_URL` is the
+browser-reachable WebSocket origin (WSS required in production). Neither setting
+causes an availability/provider request during configuration validation.
+Do not use a container's `localhost` as the address of another container.
+
+Redis is not used by the Python session/job/lease implementation, which uses
+PostgreSQL. It is needed only if the chosen LiveKit deployment itself uses Redis;
+do not add a second unused application queue. Malware scanning uses the managed
+`scanner` service with `CLAIM_SCANNER_HOST=scanner` and port3310. It retains vendor
+definitions in a volume and exposes no host port. First startup can take several
+minutes to download/load definitions; the background worker waits for its real
+daemon probe. Evidence remains quarantined if scanning fails. The limited
+acceptance scanner is NOT used. Model-cache preparation, LiveKit provisioning and
+scanner signature availability are deployment prerequisites, not features proved
+by an API200.
+
+The dashboard image preserves the monorepo shared voice catalogue and standalone
+server layout. Its public API origin remains fixed at build time; the server-only
+`CUSTOMER_API_INTERNAL_BASE_URL=http://api:8000` reaches that API over Compose's
+private network. Cookies, Origin, CSRF, claim context and SSE cursors retain their
+existing forwarding rules; staff bearer credentials never cross this proxy.
+
+Staff use **Claims** (`/claim-management`) under the existing dashboard shell and
+project JWT/RBAC. Search by reference/customer name and status filters operate on
+the whole authorized project before pagination. Staff registration, agent
+configuration, revisions, call/link management, documents and lifecycle controls
+reuse existing services. Customers use only `/claims/access` and `/claims/current`
+with claim-scoped cookie/CSRF authorization. Configure `CUSTOMER_VOICE_VERSIONS`
+to an existing published claims-agent version per project; no acceptance arming
+or fixture route belongs in normal startup. Publication/provider calls remain
+operator-authorized operations. Customer confirmation, staff completion and
+insurer submission remain different actions.
+
+Normal `--serve` workers remain running between customers. Renewable leases,
+idle-participant timeout and authorization checks remain; there is no acceptance
+campaign or one-session/five-minute fixture limit in these entrypoints. A new
+intake after a completed conversation uses the supported customer preparation
+action, never resets a terminal runtime, and preserves saved messages/form data.
+Live multi-turn audibility still requires separately authorized device/provider
+acceptance; Compose validation and unit tests do not establish it.
+
 ## Configuration and startup
 
 Settings load from injected environment variables, with repository `.env` for local

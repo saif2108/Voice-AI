@@ -4,6 +4,7 @@ Create one uniquely named database on the verified local Docker test port. Keep
 it after execution for inspection: cleanup/destructive commands are not run.
 """
 
+import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -64,6 +65,15 @@ def test_engine():
 @pytest.fixture(scope="session")
 def test_settings(test_engine):
     return Settings(
+        # Offline fixtures must not inherit a developer's local safety/provider profile.
+        _env_file=None,
+        voice_enabled=True,
+        cors_origins=[
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:3001",
+            "http://127.0.0.1:3001",
+        ],
         database_url=test_engine.url.render_as_string(hide_password=False),
         auth_jwt_secret="isolated-claims-test-signing-key-not-for-production",
     )
@@ -80,6 +90,7 @@ def db_session(test_engine):
 def client(test_settings, identity, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", test_settings.database_url)
     monkeypatch.setenv("AUTH_JWT_SECRET", test_settings.auth_jwt_secret)
+    monkeypatch.setenv("CORS_ORIGINS", json.dumps(test_settings.cors_origins))
     get_settings.cache_clear()
     reset_engine()
     app = create_app()

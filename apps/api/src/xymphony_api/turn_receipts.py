@@ -150,7 +150,9 @@ class PostgresTurnBoundary:
         sql.flush()
         enqueue_extraction(sql, assistant.turn_id)
 
-    def finish_failure(self, turn_id: UUID, *, cancelled: bool) -> None:
+    def finish_failure(
+        self, turn_id: UUID, *, cancelled: bool, error_code: str | None = None
+    ) -> None:
         with self.factory.begin() as sql:
             if self.cleanup_guard:
                 self.cleanup_guard(sql)
@@ -167,5 +169,6 @@ class PostgresTurnBoundary:
                     if row.status == "running"
                     else ("cancelled" if cancelled else "failed")
                 )
-                row.error_category = "interrupted_execution"
+                # Preserve the runtime-owned reason, without changing uncertain/no-replay semantics.
+                row.error_category = error_code[:64] if error_code else "interrupted_execution"
                 row.updated_at = sql.execute(select(func.clock_timestamp())).scalar_one()

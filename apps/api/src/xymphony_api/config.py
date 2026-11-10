@@ -16,6 +16,9 @@ class Settings(BaseSettings):
     xymphony_env: Literal["development", "test", "production"] = "development"
     log_level: str = "INFO"
     livekit_url: str | None = None
+    # Optional browser-reachable address for container deployments. Server-side
+    # room management and workers continue using the private livekit_url.
+    livekit_public_url: str | None = None
     livekit_api_key: str | None = Field(default=None, repr=False)
     livekit_api_secret: str | None = Field(default=None, repr=False)
     auth_jwt_secret: str = Field(default="", repr=False)
@@ -79,6 +82,21 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production(self) -> "Settings":
+        if self.livekit_public_url:
+            public = urlsplit(self.livekit_public_url)
+            if (
+                public.scheme not in {"ws", "wss"}
+                or not public.hostname
+                or public.username
+                or public.password
+                or public.query
+                or public.fragment
+                or public.path not in {"", "/"}
+                or (self.xymphony_env == "production" and public.scheme != "wss")
+            ):
+                raise ValueError(
+                    "LIVEKIT_PUBLIC_URL must be a WebSocket origin (WSS in production)"
+                )
         if any(value < 1 or value > 100 for value in self.provider_concurrency.values()):
             raise ValueError("provider concurrency must be between 1 and 100")
         if len(self.embedding_revision) != 40 or any(

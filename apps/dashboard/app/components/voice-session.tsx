@@ -5,7 +5,7 @@ import { AlertCircle, Loader2, Mic, MicOff, Volume2 } from "lucide-react";
 import type { Room as LiveKitRoom, RemoteTrack } from "livekit-client";
 import { API_BASE_URL, getProjectId, responseError } from "../lib/api";
 import { armVoiceTurnWatchdog } from "../lib/voice-watchdog";
-import { claimResponse } from "../lib/claims";
+import { ClaimError, claimResponse } from "../lib/claims";
 
 type VoicePhase = "idle" | "connecting" | "listening" | "transcribing" | "processing" | "speaking" | "disconnecting" | "error";
 type VoiceToken = { url: string; room_name: string; identity: string; token: string; session_id?: string };
@@ -14,7 +14,7 @@ type CaptureProcessing = { echoCancellation?: boolean; noiseSuppression?: boolea
 function processingLabel(value: boolean | undefined): string {
   return value === true ? "on" : value === false ? "off" : "not reported";
 }
-type RuntimeNotice = { type: string; session_id: string; turn_id?: string; sequence?: string; assignment_generation?: string; text?: string; code?: string; retryable?: boolean; failure_category?: string; retry_after_seconds?: number };
+type RuntimeNotice = { type: string; session_id: string; turn_id?: string; sequence?: string; assignment_generation?: string; text?: string; code?: string; retryable?: boolean; failure_category?: string; retry_after_seconds?: number; output_generation?: string; connection_id?: string; participant_identity?: string; ack_id?: string; observation?: string };
 
 const labels: Record<VoicePhase, string> = {
   idle: "Microphone off",
@@ -46,12 +46,19 @@ function microphoneError(error: unknown): string {
 }
 
 function runtimeError(code: string | undefined, retryable?: boolean, retryAfter?: number): string {
+  if (code === "paused") return "The conversation is paused. Your saved information is available; resume only while the test window remains open.";
+  if (code === "connection_replaced") return "This conversation moved to another connection. This microphone has stopped.";
+  if (code === "access_revoked") return "Customer access ended. Request a fresh secure link from your claims operator.";
+  if (code === "ended" || code === "disabled") return "This voice session has ended. Your saved claim remains available.";
+  if (code === "tool_use_failed" || code === "invalid_tool_call") return "The agent could not generate a valid claim update. Voice has stopped; your saved claim and conversation remain available.";
   const category = code?.replace(/^(llm|stt|tts|turn)_/, "");
+  if (category === "output_limit") return "The agent reached its response limit before completing an answer. Voice has stopped. Ask your claims operator to review the agent's output budget; your saved information is unchanged.";
+  if (category === "empty_response" || category === "incomplete_stream") return "The agent did not return a complete answer. Voice has stopped; your saved claim and conversation remain available. Ask your claims operator to review the session.";
   if (category === "session_start_rate") return `Speech session start limit reached. That input was not transcribed. Wait ${typeof retryAfter === "number" && Number.isFinite(retryAfter) ? Math.max(1, Math.ceil(retryAfter)) + " seconds" : "at least a minute"} before speaking again.`;
   if (category === "concurrent_capacity") return "Speech provider concurrent capacity reached. Stop other voice sessions and wait before reconnecting.";
   if (category === "cleanup_unknown") return "The previous speech connection has not finished closing. Stop voice and wait before reconnecting.";
   if (category === "auth") return "The agent provider could not authenticate. Check its configuration.";
-  if (category === "rate_limit") return "The agent provider is busy. Wait before trying another turn.";
+  if (category === "rate_limit") return `The agent provider is rate limited. ${typeof retryAfter === "number" && Number.isFinite(retryAfter) ? `Wait ${Math.max(1, Math.ceil(retryAfter))} seconds` : "Wait for the provider limit to reset"} before another answer. Your conversation remains connected; no answer is automatically replayed.`;
   if (category === "timeout") return "The agent provider timed out. Try again.";
   if (category === "invalid_request" || category === "invalid_configuration") return "The provider rejected the voice configuration. Check the published version before trying again.";
   if (category === "network") return "The provider connection failed. Check network connectivity, then reconnect voice.";
@@ -87,6 +94,7 @@ export default function VoiceSession({
   const connectionRef = useRef<{ base: string; room: string } | null>(null);
   const [started, setStarted] = useState(!!sessionId);
   const [ended, setEnded] = useState(false);
+  const [voiceUnavailable, setVoiceUnavailable] = useState(false);
   const voiceFetch = useCallback((url: string, init?: RequestInit) => {
     if (!customerClaimId) return fetch(url, init);
     return claimResponse(url, { ...init, headers: { ...init?.headers, "X-Claim-Context": customerClaimId } }, true);
@@ -97,6 +105,7 @@ export default function VoiceSession({
   const [endingPending, setEndingPending] = useState(false);
   const roomRef = useRef<LiveKitRoom | null>(null);
   const audioElements = useRef<Set<HTMLMediaElement>>(new Set());
+  const playbackReady = useRef(false);
   const generation = useRef(0);
   const workerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mounted = useRef(true);
@@ -104,6 +113,16 @@ export default function VoiceSession({
   const onSessionChangedRef = useRef(onSessionChanged);
   const sessionStatusTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const turnTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  async function playAttachedAudio(element: HTMLMediaElement, room: LiveKitRoom, attempt: number) {
+    await element.play();
+    if (generation.current === attempt && roomRef.current === room && mounted.current && audioElements.current.has(element)) {
+      playbackReady.current = true;
+    } else {
+      element.pause();
+      element.remove();
+    }
+  }
 
   const active = phase !== "idle" && phase !== "error";
   useEffect(() => { onActiveChanged?.(active); }, [active, onActiveChanged]);
@@ -156,6 +175,7 @@ export default function VoiceSession({
       element.remove();
     }
     audioElements.current.clear();
+    playbackReady.current = false;
     if (connection && stopServer) {
       pendingConnectionId.current = null;
       // This is connection-scoped: an old cleanup cannot stop a newer attempt.
@@ -224,7 +244,7 @@ export default function VoiceSession({
   }
 
   async function start() {
-    if ((!sessionId && !customerClaimId) || ended || endingPending || starting.current || roomRef.current || phase === "connecting" || phase === "disconnecting") return;
+    if ((!sessionId && !customerClaimId) || ended || voiceUnavailable || endingPending || starting.current || roomRef.current || phase === "connecting" || phase === "disconnecting") return;
     starting.current = true;
     setPhase("connecting");
     setError("");
@@ -253,6 +273,15 @@ export default function VoiceSession({
       if (!response.ok) {
         const issue = await response.clone().json().catch(() => null);
         if (issue?.code === "voice_connection_expired") pendingConnectionId.current = null;
+        if (issue?.code === "approval_closed") {
+          setVoiceUnavailable(true);
+          const reason = issue.reason;
+          throw new Error(reason === "provider_or_worker_error"
+            ? "The voice test stopped after a worker or provider failure. Your saved conversation is available below; another attempt requires authorization."
+            : reason === "expired" ? "The five-minute voice test window has ended. Your saved conversation is available below."
+            : reason === "unarmed" ? "This voice test has not been authorized. Ask your operator to arm it before starting."
+            : "This voice test is closed. Your saved conversation is available below.");
+        }
         throw await responseError(response);
       }
       const credentials: VoiceToken = await response.json();
@@ -273,6 +302,7 @@ export default function VoiceSession({
       const room = new Room();
       roomRef.current = room;
       let workerPresent = false;
+      let admissionError = "";
       let microphoneReady = false;
       let currentTurn = "";
       let lastSequence = 0;
@@ -292,7 +322,7 @@ export default function VoiceSession({
       };
       const handleWorker = (identity: string) => {
         if (identity.startsWith("xymphony-worker-")) {
-          if (!workerPresent) { lastSequence = 0; currentTurn = ""; }
+          if (!workerPresent) { lastSequence = 0; currentTurn = ""; admissionError = ""; }
           workerPresent = true;
           ready();
         }
@@ -305,7 +335,7 @@ export default function VoiceSession({
           clearWorkerTimer();
           workerTimer.current = setTimeout(() => {
             if (generation.current !== attempt || workerPresent) return;
-            setError("The voice worker did not reconnect. Start voice again.");
+            setError(admissionError || "The voice worker did not reconnect. Start voice again.");
             void disconnect().then(() => { if (mounted.current) setPhase("error"); });
           }, 10_000);
         }
@@ -320,7 +350,7 @@ export default function VoiceSession({
         element.className = "sr-only";
         document.body.appendChild(element);
         audioElements.current.add(element);
-        void element.play().catch(() => {
+        void playAttachedAudio(element, room, attempt).catch(() => {
           if (generation.current === attempt) setPlaybackBlocked(true);
         });
       });
@@ -329,6 +359,7 @@ export default function VoiceSession({
           audioElements.current.delete(element as HTMLMediaElement);
           element.remove();
         }
+        if (audioElements.current.size === 0) playbackReady.current = false;
       });
       room.on(RoomEvent.DataReceived, (data, participant, _kind, topic) => {
         if (topic !== "xymphony.runtime" || generation.current !== attempt || !participant?.identity.startsWith("xymphony-worker-")) return;
@@ -345,12 +376,21 @@ export default function VoiceSession({
           if (Number.isFinite(sequence)) lastSequence = sequence;
           if (notice.type === "UserSpeechStarted") currentTurn = notice.turn_id ?? "";
           if (notice.turn_id && currentTurn && notice.turn_id !== currentTurn) return;
-          if (notice.type === "AudioPlayoutComplete") { clearTurnTimer(); setPhase("listening"); onConversationChangedRef.current(); }
+          if (notice.type === "WorkerAudioQueueDrained") { admissionError = ""; clearTurnTimer(); setPhase("listening"); onConversationChangedRef.current(); }
+          if (notice.type === "BrowserPlaybackAcknowledgementRequested") {
+            if (data.byteLength > 4096 || !Number.isFinite(assignment) || assignment !== lastAssignment || notice.connection_id !== credentials.room_name || notice.participant_identity !== credentials.identity
+              || !notice.turn_id || notice.turn_id !== currentTurn || notice.output_generation !== currentTurn
+              || !notice.ack_id || notice.observation !== "audio_element_playing" || !playbackReady.current || !room.canPlaybackAudio) return;
+            const playing = [...audioElements.current].some(element => !element.paused && !element.muted && element.volume > 0 && element.readyState >= 2);
+            if (playing) void room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify({ ...notice, type: "BrowserPlaybackAcknowledged" })), {
+              reliable: true, topic: "xymphony.playback", destinationIdentities: [participant.identity],
+            }).catch(() => { /* Evidence delivery failure never implies playback success. */ });
+          }
           if (notice.type === "UserSpeechEnded") { setPhase("processing"); watchTurn("response", 90_000); }
           if (notice.type === "UserSpeechStarted") { setError(""); setListeningHint(""); setPhase("transcribing"); watchTurn("transcription", 80_000); }
           if (notice.type === "TranscriptFrame" && notice.text) setTranscript(notice.text);
           if (notice.type === "LLMResponse" && !customerClaimId) onConversationChangedRef.current();
-          if (notice.type === "TTSChunk") { setPhase("speaking"); watchTurn("playback", 120_000); }
+          if (notice.type === "TTSChunk") { setPhase(current => current === "speaking" && playbackReady.current && room.canPlaybackAudio ? current : "processing"); watchTurn("playback", 120_000); }
           if (notice.type === "Error") {
             if (customerClaimId) onConversationChangedRef.current();
             clearTurnTimer();
@@ -363,7 +403,27 @@ export default function VoiceSession({
               });
               return;
             }
-            setError(runtimeError(notice.failure_category ?? notice.code, notice.retryable, notice.retry_after_seconds));
+            const category = notice.failure_category ?? notice.code;
+            const message = runtimeError(category, notice.retryable, notice.retry_after_seconds);
+            if (notice.code === "voice_session_stopped" && category === "paused") {
+              setPhase("disconnecting");
+              void disconnect().then(() => {
+                if (mounted.current) { setError(message); setPhase("idle"); }
+              });
+              return;
+            }
+            if (category === "session_start_rate" || category === "concurrent_capacity") {
+              admissionError = message;
+            }
+            setError(message);
+            if (notice.retryable === false) {
+              setVoiceUnavailable(true);
+              setPhase("disconnecting");
+              void disconnect().then(() => {
+                if (mounted.current) { setError(message); setPhase("error"); }
+              });
+              return;
+            }
             setPhase("listening");
           }
         } catch {
@@ -372,7 +432,7 @@ export default function VoiceSession({
       });
       room.on(RoomEvent.ActiveSpeakersChanged, (speakers) => {
         if (generation.current !== attempt || !microphoneReady || !workerPresent) return;
-        if (speakers.some((speaker) => speaker.identity.startsWith("xymphony-worker-"))) {
+        if (playbackReady.current && room.canPlaybackAudio && speakers.some((speaker) => speaker.identity.startsWith("xymphony-worker-"))) {
           setPhase("speaking");
         } else if (speakers.length === 0) {
           setPhase((current) => current === "speaking" ? "listening" : current);
@@ -436,7 +496,7 @@ export default function VoiceSession({
               setError(session.status === "failed"
                 ? "The voice worker could not start. Check the published agent's provider credentials and model settings."
                 : session.error_code === "voice_worker_failed" ? "The voice worker failed to start. Check the worker logs and provider configuration."
-                : session.status === "paused" ? "This session is paused. Start voice again to resume it." : "This session has ended. Create a new session to continue.");
+                : session.status === "paused" ? admissionError || "This session is paused. Start voice again to resume it." : "This session has ended. Create a new session to continue.");
               setPhase("error");
             }
           })
@@ -486,8 +546,17 @@ export default function VoiceSession({
       ready();
     } catch (caught) {
       if (generation.current !== attempt) return;
+      if (caught instanceof ClaimError && (caught.code === "approval_closed" || caught.status === 401 || caught.retryable === false)) setVoiceUnavailable(true);
       if (typeof caught === "object" && caught !== null && "code" in caught && caught.code === "voice_connection_expired") pendingConnectionId.current = null;
-      const message = stage === "microphone"
+      const message = caught instanceof ClaimError && caught.code === "approval_closed"
+        ? caught.reason === "provider_or_worker_error"
+          ? "The voice test stopped after a worker or provider failure. Your saved conversation is available; another attempt requires authorization."
+          : caught.reason === "unarmed" ? "Voice is not armed. Your claim remains available; ask your operator to authorize voice."
+          : caught.reason === "expired" ? "The authorized voice window has ended. Your saved conversation remains available."
+          : "This voice test is closed. Your saved conversation remains available."
+        : caught instanceof ClaimError && caught.status === 401
+          ? "Customer access is unavailable. Open the authorized customer access page in this browser; voice has not started."
+        : stage === "microphone"
         ? microphoneError(caught)
         : caught instanceof Error ? caught.message : "Voice could not connect.";
       await disconnect();
@@ -520,18 +589,20 @@ export default function VoiceSession({
       </details>}
       {error && <p role="alert" className="flex max-w-lg items-center gap-2 text-sm text-red-700"><AlertCircle className="h-4 w-4 shrink-0" />{error}</p>}
       {playbackBlocked && active && <button type="button" className="rounded-lg border bg-white px-4 py-2" onClick={() => {
-        void roomRef.current?.startAudio().then(async () => {
-          await Promise.all([...audioElements.current].map((element) => element.play()));
-          setPlaybackBlocked(false);
-        }).catch(() => setError("Playback is still blocked. Allow audio in your browser and retry."));
+        const room = roomRef.current, attempt = generation.current;
+        if (!room) return;
+        void room.startAudio().then(async () => {
+          await Promise.all([...audioElements.current].map((element) => playAttachedAudio(element, room, attempt)));
+          if (generation.current === attempt && roomRef.current === room && mounted.current) setPlaybackBlocked(false);
+        }).catch(() => { if (generation.current === attempt && roomRef.current === room && mounted.current) setError("Playback is still blocked. Allow audio in your browser and retry."); });
       }}>Enable audio playback</button>}
       {active ? (
         <button type="button" onClick={() => void stop()} disabled={phase === "disconnecting"} className="flex h-11 items-center gap-2 rounded-lg border border-neutral-300 bg-white px-5 text-sm font-medium text-neutral-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900 disabled:opacity-50">
           {phase === "disconnecting" ? <Loader2 className="h-4 w-4 animate-spin" /> : <MicOff className="h-4 w-4" />}{customerClaimId ? "Pause conversation" : "Stop voice"}
         </button>
       ) : (
-        <button type="button" onClick={() => void start()} disabled={ended || endingPending || (!sessionId && !customerClaimId)} className="flex h-11 items-center gap-2 rounded-lg bg-neutral-950 px-5 text-sm font-medium text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900 disabled:opacity-50">
-          <Mic className="h-4 w-4" />{ended ? "Conversation ended" : phase === "error" ? "Try voice again" : customerClaimId ? started ? "Resume conversation" : "Start Claim" : "Start voice"}
+        <button type="button" onClick={() => void start()} disabled={ended || voiceUnavailable || endingPending || (!sessionId && !customerClaimId)} className="flex h-11 items-center gap-2 rounded-lg bg-neutral-950 px-5 text-sm font-medium text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900 disabled:opacity-50">
+          <Mic className="h-4 w-4" />{ended ? "Conversation ended" : voiceUnavailable ? "Voice unavailable" : phase === "error" ? "Try voice again" : customerClaimId ? started ? "Resume conversation" : "Start Claim" : "Start voice"}
         </button>
       )}
       {customerClaimId && !ended && <button type="button" disabled={phase === "connecting" || phase === "disconnecting"} className="min-h-11 rounded border px-4 disabled:opacity-50" onClick={() => void endIntake()}>End conversation and review</button>}

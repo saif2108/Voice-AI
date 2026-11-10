@@ -55,6 +55,16 @@ ORIGIN = "http://localhost:3002"
 
 @pytest.fixture
 def delivery(client, project_id, identity, test_engine, monkeypatch):
+    # A configured developer account must never become the mock transport's
+    # provider identity or authorize live sending in an offline fixture.
+    for name in (
+        "TWILIO_ACCOUNT_SID",
+        "TWILIO_AUTH_TOKEN",
+        "TWILIO_API_KEY_SID",
+        "TWILIO_API_KEY_SECRET",
+    ):
+        monkeypatch.setenv(name, "")
+    monkeypatch.setenv("MESSAGING_ENABLED", "false")
     phone = "+1415" + str(uuid4().int % 10000000).zfill(7)
     monkeypatch.setenv("CUSTOMER_PUBLIC_ORIGIN", ORIGIN)
     monkeypatch.setenv("CUSTOMER_COOKIE_SECURE", "false")
@@ -108,6 +118,15 @@ def delivery(client, project_id, identity, test_engine, monkeypatch):
         notification=notification_id,
         settings=config,
     )
+
+
+def test_mock_fixture_has_no_operator_provider_authority(delivery):
+    settings = delivery["settings"]
+    assert not settings.messaging_enabled
+    assert not settings.twilio_account_sid
+    assert not settings.twilio_auth_token
+    assert not settings.twilio_api_key_sid
+    assert not settings.twilio_api_key_secret
 
 
 def login(d):
@@ -455,9 +474,7 @@ def test_customer_snapshot_reads_are_rate_limited_per_session_and_recover(delive
         limited = isolated_client.get("/v1/customer/claim")
         assert limited.status_code == 429
         with d["factory"].begin() as sql:
-            session = authenticate(
-                sql, isolated_client.cookies.get("xymphony_claim_session")
-            )
+            session = authenticate(sql, isolated_client.cookies.get("xymphony_claim_session"))
             bucket = secret_digest("customer-read-principal:" + str(session.id))
             sql.execute(
                 update(CustomerRateRow)
@@ -611,16 +628,22 @@ def test_link_creation_idempotency_replays_after_claim_revision_changes(delivery
     replay = d["client"].post(base + "/access-links", headers={"Idempotency-Key": key}, json=body)
     assert replay.status_code == 201 and replay.json()["grant_id"] == original_grant
     with d["factory"]() as sql:
-        assert sql.scalar(
-            select(func.count()).select_from(AccessGrantRow).where(
-                AccessGrantRow.claim_id == d["claim"]
+        assert (
+            sql.scalar(
+                select(func.count())
+                .select_from(AccessGrantRow)
+                .where(AccessGrantRow.claim_id == d["claim"])
             )
-        ) == 2
-        assert sql.scalar(
-            select(func.count()).select_from(NotificationRow).where(
-                NotificationRow.claim_id == d["claim"]
+            == 2
+        )
+        assert (
+            sql.scalar(
+                select(func.count())
+                .select_from(NotificationRow)
+                .where(NotificationRow.claim_id == d["claim"])
             )
-        ) == 2
+            == 2
+        )
     with d["factory"].begin() as sql:
         latest = sql.scalar(
             select(NotificationRow)
@@ -1082,3 +1105,55 @@ async def test_signed_callback_http_and_account_binding(delivery, monkeypatch):
             )
             == 1
         )
+
+
+@pytest.mark.parametrize("cookie_present", [False, True])
+@pytest.mark.parametrize("valid_origin", [False, True])
+def test_resume_rejection_correlates_request_without_exposing_credentials(
+    delivery, caplog, cookie_present, valid_origin
+):
+    import logging
+
+    from sqlalchemy import func, select
+
+    from xymphony_api.models import SessionRow
+
+    d = delivery
+    request_id = str(uuid4())
+    headers = {"X-Request-ID": request_id, "X-Claim-Context": str(d["claim"])}
+    if valid_origin:
+        headers["Origin"] = ORIGIN
+    invalid_secret = "synthetic-invalid-session-do-not-log"
+    if cookie_present:
+        headers["Cookie"] = "xymphony_claim_session=" + invalid_secret
+    with d["factory"]() as sql:
+        before = sql.scalar(
+            select(func.count())
+            .select_from(SessionRow)
+            .where(SessionRow.project_id == d["project"])
+        )
+    with caplog.at_level(logging.WARNING):
+        response = d["client"].post(
+            "/v1/customer/claim/voice-token",
+            json={"connection_id": str(uuid4())},
+            headers=headers,
+        )
+    assert response.status_code == (401 if valid_origin else 403)
+    assert response.json()["code"] == (
+        "customer_access_invalid" if valid_origin else "customer_origin_invalid"
+    )
+    assert response.json()["request_id"] == request_id
+    assert response.headers["x-request-id"] == request_id
+    record = next(
+        record for record in caplog.records
+        if record.getMessage() == "app_error" and getattr(record, "request_id", None) == request_id
+    )
+    assert record.route_template == "/v1/customer/claim/voice-token"
+    assert record.method == "POST" and record.customer_cookie_present is cookie_present
+    assert invalid_secret not in caplog.text
+    with d["factory"]() as sql:
+        assert sql.scalar(
+            select(func.count())
+            .select_from(SessionRow)
+            .where(SessionRow.project_id == d["project"])
+        ) == before

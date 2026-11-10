@@ -11,6 +11,7 @@ from sqlalchemy import select
 from xymphony_api.config import Settings
 from xymphony_api.models import ConversationMessageRow, SessionRow, TurnReceiptRow
 from xymphony_api.services import SessionService
+from xymphony_contracts.enums import EventType, TurnStatus
 from xymphony_contracts.media_transport import TransportConnectionState
 from xymphony_contracts.provider import ProviderError, ProviderErrorCode
 from xymphony_providers.fake_llm import FakeLLMProvider
@@ -21,8 +22,9 @@ from xymphony_runtime import RuntimeInput
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize("shutdown", ["bridge", "customer_pause"])
 async def test_real_worker_uses_audio_grant_persists_and_survives_provider_failure(
-    factory, seeded, monkeypatch, interrupted
+    factory, seeded, monkeypatch, interrupted, shutdown
 ):
     main = import_module("xymphony_runtime_worker.main")
     bootstrap = import_module("xymphony_runtime_worker.bootstrap")
@@ -134,15 +136,65 @@ async def test_real_worker_uses_audio_grant_persists_and_survives_provider_failu
             retryable=False,
         )
         await runtime.handle_input(RuntimeInput.text_input("synthetic failing input"))
-        assert runtime.turns[-1].error_code == "rate_limit"
+        failed = runtime.turns[-1]
+        assert failed.error_code == "llm_rate_limit"
+        assert failed.state.to_turn_status() == TurnStatus.FAILED
+        errors = [
+            event.payload
+            for event in runtime.admitted_events
+            if event.type == EventType.ERROR and event.turn_id == failed.id
+        ]
+        assert len(errors) == 1
+        assert errors[0].code == "rate_limit"
+        assert errors[0].stage == "llm"
+        assert errors[0].failure_category == "rate_limit"
+        assert errors[0].provider_key == "fake" and errors[0].retryable is False
+        with factory() as sql:
+            receipt = sql.get(TurnReceiptRow, failed.id)
+            assert receipt.status == "uncertain"  # Never automatically replay provider effects.
+            assert receipt.error_category == "llm_rate_limit"
+            assert not sql.scalar(
+                select(ConversationMessageRow.id).where(
+                    ConversationMessageRow.turn_id == failed.id,
+                    ConversationMessageRow.role == "assistant",
+                    ConversationMessageRow.status == "committed",
+                )
+            )
         assert not task.done(), (
             "Browser provider errors must not trigger telephone fatal-call teardown"
         )
+        # A transient rejected turn must not kill the next customer turn or
+        # replay the failed request. Prior committed/interrupted rows remain intact.
+        llm.fail_with = None
+        finish.set()
+        await runtime.handle_input(RuntimeInput.text_input("synthetic recovery answer"))
+        if runtime._settlement_tasks:
+            await asyncio.gather(*tuple(runtime._settlement_tasks))
+        assert runtime.running and not task.done()
+        with factory() as sql:
+            recovered = sql.get(TurnReceiptRow, runtime.turns[-1].id)
+            assert recovered.status == "completed" and recovered.error_category is None
+            retained = list(sql.scalars(select(ConversationMessageRow).where(
+                ConversationMessageRow.session_id == seeded.id
+            )))
+            assert len(retained) == 4
+            assert sum(m.role == "assistant" and m.status == "committed" for m in retained) == (
+                1 if interrupted else 2
+            )
     finally:
         if components:
-            await components[0].bridge.shutdown()
-        await asyncio.wait_for(task, 5)
+            if shutdown == "customer_pause":
+                # Browser microphone timeout follows the same voice-stop service path.
+                # The assignment watcher must then settle without a fatal worker error.
+                with factory.begin() as sql:
+                    SessionService(sql).stop_session(
+                        seeded.project_id, seeded.id, expected_room=room
+                    )
+            else:
+                await components[0].bridge.shutdown()
+        await asyncio.wait_for(task, 8)
         assert await asyncio.to_thread(flush)
     with factory() as sql:
         row = sql.get(SessionRow, seeded.id)
         assert row.status == "paused" and row.livekit_room is None
+        assert row.error_code != "voice_worker_failed"

@@ -8,12 +8,12 @@ import pytest
 from tests.unit.runtime.bridge_helpers import bridge_transport_config, make_bridge
 from tests.unit.runtime.voice_helpers import make_voice_bridge, make_voice_runtime
 
-from xymphony_contracts.stt import STTTranscriptChunk
 from xymphony_contracts.media_transport import TransportAudioOutputFrame
+from xymphony_contracts.stt import STTTranscriptChunk
 from xymphony_providers.fake_tts import FakeTTSProvider
 from xymphony_realtime import FakeMediaTransport
 from xymphony_runtime import RuntimeInput
-from xymphony_runtime.dispatch import tts_chunk_event
+from xymphony_runtime.dispatch import error_event, tts_chunk_event
 from xymphony_runtime.turn import RuntimeTurnLifecycleState
 
 
@@ -31,6 +31,37 @@ class DelayedFirstFrameTransport(FakeMediaTransport):
         if frame.chunk_index == 0:
             await asyncio.sleep(0.02)
         await super().publish_audio_output(frame)
+
+
+@pytest.mark.asyncio
+async def test_local_stt_denial_suppresses_new_starts_until_retry_window(monkeypatch):
+    clock = 100.0
+    monkeypatch.setattr("xymphony_runtime.bridge.monotonic", lambda: clock)
+    transport = EventTransport()
+    bridge = make_bridge(transport=transport, runtime=make_voice_runtime())
+    run = asyncio.create_task(bridge.run(bridge_transport_config()))
+    await asyncio.sleep(0)
+    try:
+        bridge.runtime.admit_event(
+            error_event(
+                bridge.runtime.context,
+                code="rate_limit",
+                message="Wait",
+                stage="stt",
+                failure_category="session_start_rate",
+                retry_after_seconds=23,
+            )
+        )
+        for _ in range(5):
+            await transport.simulate_audio_input_started("browser-user")
+        assert not bridge.runtime.turns
+        clock = 123.0
+        await transport.simulate_audio_input_started("browser-user")
+        assert len(bridge.runtime.turns) == 1
+        assert any(event["type"] == "Error" for event in transport.client_events)
+    finally:
+        await bridge.shutdown()
+        await run
 
 
 @pytest.mark.asyncio

@@ -191,6 +191,52 @@ async def test_correction_after_context_load_wins(bound):
         )
 
 
+async def test_current_manual_correction_survives_a_later_turn_with_fresh_revision(bound):
+    factory, actor, project, claim, _, adapter = bound
+    with factory.begin() as sql:
+        ClaimService(sql, project, actor).mutate_field(
+            claim,
+            "incidentLocation",
+            FieldUpdate(
+                expected_form_revision=1,
+                expected_field_revision=1,
+                action="corrected",
+                value="Manual corrected location",
+            ),
+            uuid4().hex,
+            "corrected",
+        )
+    _, _, context = await admitted(bound)
+    result = await adapter.propose(
+        [
+            {"field_id": "incidentLocation", "value": "Stale model suggestion"},
+            {"field_id": "incidentDescription", "value": "Fictional rear bumper damage"},
+        ],
+        context=context,
+        cancel=EventCancellationToken(),
+    )
+    assert result["fields"]["incidentLocation"]["value"] == "Manual corrected location"
+    with factory() as sql:
+        snapshot = ClaimService(sql, project, actor).get(claim)
+        assert snapshot.form.fields["incidentLocation"].value == "Manual corrected location"
+        assert snapshot.form.fields["incidentDescription"].value == "Fictional rear bumper damage"
+        assert snapshot.form.form_revision == 3
+
+
+async def test_failed_provider_receipt_preserves_reason_without_enabling_replay(bound):
+    factory, _, project, _, row, _ = bound
+    boundary = PostgresTurnBoundary(factory, session_id=row.id, project_id=project)
+    turn = uuid4()
+    boundary.begin(turn)
+    boundary.running(turn, "Synthetic input")
+    boundary.finish_failure(turn, cancelled=False, error_code="llm_output_limit")
+    with factory() as sql:
+        receipt = sql.get(TurnReceiptRow, turn)
+        assert receipt.status == "uncertain"
+        assert receipt.error_category == "llm_output_limit"
+        assert receipt.response is None
+
+
 @pytest.mark.asyncio
 async def test_interruption_before_write_blocks_and_after_commit_preserves(bound):
     factory, actor, project, claim, _, adapter = bound
@@ -314,6 +360,29 @@ async def test_simulated_conversation_runs_real_runtime_tool_and_persists(bound)
 def test_model_contract_does_not_accept_authority():
     with pytest.raises(ValidationError):
         ProposalBatch.model_validate({"proposals": answers(), "claim_id": str(uuid4())})
+
+
+@pytest.mark.asyncio
+async def test_invalid_proposal_diagnostics_preserve_paths_without_customer_values(bound, caplog):
+    import logging
+
+    from xymphony_api.logging import JsonFormatter
+
+    _, _, context = await admitted(bound)
+    adapter = bound[-1]
+    private = "private-customer-diagnostic-sentinel"
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(ValidationError):
+            await adapter.propose(
+                [{"field_id": "incidentDescription", "value": {private: private}}],
+                context=context,
+                cancel=EventCancellationToken(),
+            )
+    record = next(r for r in caplog.records if r.message == "claim_proposal_validation_failed")
+    rendered = JsonFormatter().format(record)
+    assert private not in rendered
+    assert "proposals" in rendered and "value" in rendered
+    assert record.runtime_dispatch_began is True
 
 
 @pytest.mark.asyncio
@@ -514,7 +583,16 @@ async def test_worker_bootstrap_composes_claim_tools(bound, test_settings, monke
             FakeLLMResponse(chunks=["Saved for review."]),
         ]
     )
-    monkeypatch.setattr(bootstrap, "get_settings", lambda: test_settings)
+    # The execution gate still applies with fake media/providers. Supply a
+    # non-routable synthetic transport configuration, never local credentials.
+    offline_settings = test_settings.model_copy(
+        update={
+            "livekit_url": "wss://example.invalid",
+            "livekit_api_key": "test-key",
+            "livekit_api_secret": "test-signing-secret-32-characters-minimum",
+        }
+    )
+    monkeypatch.setattr(bootstrap, "get_settings", lambda: offline_settings)
     monkeypatch.setattr(bootstrap, "get_session_factory", lambda _: factory)
     with factory() as sql:
         components = bootstrap.build_voice_worker_from_db(

@@ -346,6 +346,9 @@ class AgentService:
         self._session.flush()
         return version_to_contract(row)
 
+    def _validate_groq_model(self, *, model: str, api_key: str, version: AgentVersion) -> bool:
+        return groq_model_available(model=model, api_key=api_key)
+
     def publish_version(self, project_id: UUID, agent_id: UUID, version_id: UUID) -> AgentVersion:
         project = self.require_project(project_id)
         row = self._versions.get_for_agent(
@@ -396,8 +399,8 @@ class AgentService:
             self._session.commit()
             for model in sorted(groq_models):
                 try:
-                    available = groq_model_available(
-                        model=model, api_key=os.getenv("GROQ_API_KEY", "")
+                    available = self._validate_groq_model(
+                        model=model, api_key=os.getenv("GROQ_API_KEY", ""), version=snapshot
                     )
                 except APIError as exc:
                     raise AppError(

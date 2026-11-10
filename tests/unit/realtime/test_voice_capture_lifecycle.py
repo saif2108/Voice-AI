@@ -18,8 +18,8 @@ async def test_slow_response_does_not_block_live_audio_reader(monkeypatch):
     entered = asyncio.Event()
     never = asyncio.Event()
     drained = []
-    voice = struct.pack("<h", 1000) * 320
-    frames = [voice, voice] + [bytes(640)] * 55
+    voice = struct.pack("<hh", 1000, -1000) * 160
+    frames = [voice] * 6 + [bytes(640)] * 55
 
     async def source(*_args, **_kwargs):
         for i, data in enumerate(frames):
@@ -70,8 +70,8 @@ async def test_disconnect_does_not_start_a_final_response(monkeypatch):
             frame=SimpleNamespace(
                 sample_rate=16000,
                 num_channels=1,
-                samples_per_channel=640,
-                data=struct.pack("<h", 1000) * 640,
+                samples_per_channel=1920,
+                data=struct.pack("<hh", 1000, -1000) * 960,
             )
         )
         await asyncio.Event().wait()
