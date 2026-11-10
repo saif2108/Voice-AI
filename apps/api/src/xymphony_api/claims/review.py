@@ -156,8 +156,12 @@ class ReviewService:
         return data, blockers
 
     def review(self, claim_id: UUID) -> dict[str, Any]:
+        from xymphony_api.claims.intake import submission, voice_settling
+
         self.lock(claim_id, write=self.principal().startswith("customer:"))
         data, blockers = self._snapshot(claim_id)
+        if voice_settling(self.sql, claim_id):
+            blockers.append(dict(code="claim_voice_settling", requirement_id="conversation"))
         fingerprint = digest(data)
         latest = self.sql.scalar(
             select(FinalSnapshotRow)
@@ -167,7 +171,9 @@ class ReviewService:
         )
         _, role = self.repo.authorize()
         terminal = self.repo.claim(claim_id).status in {"completed", "cancelled"}
+        submitted = submission(self.sql, claim_id)
         result = dict(
+            submission=submitted,
             snapshot=data,
             snapshot_digest=fingerprint,
             blockers=blockers,
@@ -182,8 +188,10 @@ class ReviewService:
             if latest
             else None,
             permissions=dict(
-                can_confirm=role == "customer" and not blockers,
-                can_upload=not terminal and role in {"customer", "owner", "admin", "developer"},
+                can_confirm=role == "customer" and not blockers and submitted is None,
+                can_upload=not terminal
+                and role in {"customer", "owner", "admin", "developer"}
+                and not (role == "customer" and submitted is not None),
                 can_export=role in {"customer", "owner", "admin", "developer"},
                 can_review=role in {"owner", "admin"} and not terminal,
             ),
@@ -302,6 +310,10 @@ class ReviewService:
         )
         if previous is not None:
             return previous
+        from xymphony_api.claims.intake import submission
+
+        if self.principal().startswith("customer:") and submission(self.sql, claim_id):
+            raise ConflictError("intake_submitted", "Submitted intake is read-only")
         self.claims._editable(claim)
         if claim.revision != body.expected_claim_revision:
             raise ConflictError("claim_revision_conflict", "Claim changed; review before uploading")

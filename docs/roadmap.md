@@ -1,5 +1,31 @@
 # Roadmap
 
+## Verified status — 2026-11-02
+
+The September schedule below is historical planning, not a statement that
+the repository is still empty. The `ac97b37` acceptance baseline implements
+agent/version management, tools, hybrid RAG, sessions, auth/RBAC, workflows,
+deployments, evaluations, PostgreSQL durable jobs and the customer claims
+workflow. These capabilities have different acceptance levels; implemented
+does not mean production or live-provider accepted.
+
+Current priorities:
+
+1. Preserve the isolated acceptance environment and finish local regression
+   and synthetic customer/staff browser acceptance.
+2. Configure an approved published claims-agent mapping and securely supply
+   LiveKit, AssemblyAI, Groq and Sarvam credentials to that environment.
+3. After explicit bounded approval, verify real browser mic/playback,
+   interruption, pronunciation, pause/resume and remote cleanup.
+4. Separately approve any exact Twilio recipient/message and one durable
+   synthetic intake submission. Offline submission tests do not authorize
+   those operational actions.
+5. Resolve remaining acceptance findings before declaring production ready.
+
+Evidence and remaining gates: [local acceptance report](manual-acceptance/local-acceptance-20261102.md).
+
+## Historical planning schedule — 2026-09-07
+
 Times are **planning assumptions** for two engineers with heavy AI assistance — **not guarantees**.
 
 | Horizon | Clock (approx) | Outcome |

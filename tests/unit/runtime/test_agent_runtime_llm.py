@@ -38,6 +38,27 @@ def llm_config() -> LLMRuntimeConfig:
 
 
 @pytest.mark.asyncio
+async def test_rate_limited_followup_keeps_runtime_alive_for_the_next_turn():
+    provider = FakeLLMProvider(chunks=["First response."])
+    runtime = AgentRuntime(runtime_context(), llm_provider=provider, llm_config=llm_config())
+    await runtime.start()
+    await runtime.handle_input(RuntimeInput.text_input("First synthetic answer"))
+    provider.fail_with = ProviderError(
+        code=ProviderErrorCode.RATE_LIMIT, message="Provider busy", provider_key="fake",
+        retryable=True, status=429, retry_after_seconds=23,
+    )
+    await runtime.handle_input(RuntimeInput.text_input("Second synthetic answer"))
+    error = next(e.payload for e in reversed(runtime.admitted_events) if e.type == EventType.ERROR)
+    assert error.retryable and error.retry_after_seconds == 23
+    assert runtime.running and runtime.current_turn_id is None
+    provider.fail_with = None
+    await runtime.handle_input(RuntimeInput.text_input("Third synthetic answer"))
+    assert runtime.turns[-1].state == RuntimeTurnLifecycleState.COMPLETED
+    assert len(provider.requests) == 3  # No implicit replay of the failed turn.
+    await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_fake_provider_streams_llm_token_events() -> None:
     provider = FakeLLMProvider(chunks=["hello", " world"])
     runtime = AgentRuntime(

@@ -6,7 +6,7 @@ from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from xymphony_api.claims.contracts import (
@@ -126,12 +126,33 @@ class ClaimService:
         # cannot combine a new form with an old claim revision across separate SELECTs.
         return self._snapshot(self.repo.claim(claim_id, lock=True))
 
-    def list_claims(self, limit: int, offset: int) -> list[ClaimView]:
+    def list_claims(
+        self,
+        limit: int,
+        offset: int,
+        *,
+        q: str | None = None,
+        status: ClaimStatus | None = None,
+        claim_type: str | None = None,
+    ) -> list[ClaimView]:
         self.repo.authorize()
+        query = select(ClaimRequestRow).where(ClaimRequestRow.project_id == self.repo.project_id)
+        if q and q.strip():
+            # Escape LIKE metacharacters so user input is always a literal substring.
+            literal = q.strip().replace("/", "//").replace("%", "/%").replace("_", "/_")
+            pattern = f"%{literal}%"
+            query = query.where(
+                or_(
+                    ClaimRequestRow.requester_name.ilike(pattern, escape="/"),
+                    ClaimRequestRow.reference.ilike(pattern, escape="/"),
+                )
+            )
+        if status is not None:
+            query = query.where(ClaimRequestRow.status == status)
+        if claim_type is not None:
+            query = query.where(ClaimRequestRow.claim_type == claim_type)
         rows = self.sql.scalars(
-            select(ClaimRequestRow)
-            .where(ClaimRequestRow.project_id == self.repo.project_id)
-            .order_by(ClaimRequestRow.created_at.desc(), ClaimRequestRow.id)
+            query.order_by(ClaimRequestRow.created_at.desc(), ClaimRequestRow.id)
             .offset(offset)
             .limit(limit)
         ).all()
@@ -415,10 +436,40 @@ class ClaimService:
             return 0 if condition is None else 1 + depth(condition.field_id)
 
         updated = dict(states)
+        # A current human correction/review is authoritative across later turns,
+        # not only against concurrent writes. Use existing immutable provenance;
+        # do not add model-writable authority flags to the proposal contract.
+        protected = set()
+        audit = self.sql.execute(
+            select(ClaimOperationRow.result["operation"]["change"]).where(
+                ClaimOperationRow.claim_id == claim_id,
+                ClaimOperationRow.project_id == self.repo.project_id,
+                ClaimOperationRow.action.in_(
+                    ["corrected", "proposed", "confirmed", "marked_not_applicable"]
+                ),
+            )
+        )
+        for (change,) in audit:
+            if change.get("actor_kind") not in {"operator", "customer"}:
+                continue
+            for field in change.get("fields", []):
+                field_id = field["field_id"]
+                current = states.get(field_id)
+                if (
+                    current
+                    and current.revision == field["field_revision"]
+                    and (current.value is not None or current.status == "not_applicable")
+                ):
+                    protected.add(field_id)
         # Parents first: a controlling answer may invalidate dependent evidence.
         for key_id in sorted(proposed, key=lambda key_id: (depth(key_id), key_id)):
+            if key_id in protected:
+                continue
             if updated[key_id].value != proposed[key_id]:
-                updated = update_fields(definition, updated, key_id, proposed[key_id])
+                candidate = update_fields(definition, updated, key_id, proposed[key_id])
+                if any(candidate[field_id] != states[field_id] for field_id in protected):
+                    continue
+                updated = candidate
         changed = tuple(k for k in states if states[k] != updated[k])
         if changed:
             form.fields = {k: v.model_dump(mode="json") for k, v in updated.items()}

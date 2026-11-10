@@ -236,11 +236,20 @@ async def serve() -> None:
 def main() -> None:
     load_dotenv()
     configure_logging(get_settings().log_level)
+    exit_reason = "drained"
     try:
         asyncio.run(serve())
+    except BaseException as exc:
+        exit_reason = type(exc).__name__
+        if isinstance(exc, Exception):
+            logger.error("background_dispatcher_exit", extra={"exception_type": exit_reason})
+            raise SystemExit(1) from None
+        raise
     finally:
         from xymphony_api.telemetry import shutdown
+        from xymphony_runtime_worker.health import record_current_exit
 
+        record_current_exit("background", exit_reason)
         shutdown()
         reset_engine()
 

@@ -1,6 +1,7 @@
 """Customer access is separate from staff JWTs and disabled without an origin."""
 
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -14,6 +15,8 @@ class AccessSettings(BaseSettings):
     customer_link_seconds: int = Field(default=3600, ge=60, le=86400)
     customer_session_seconds: int = Field(default=3600, ge=60, le=86400)
     customer_cookie_secure: bool = True
+    # Operator-selected immutable published version per project; never client selected.
+    customer_voice_versions: dict[str, UUID] = Field(default_factory=dict)
     claim_event_retention_seconds: int = Field(default=604800, ge=60, le=2592000)
     claim_stream_poll_seconds: float = Field(default=2, ge=0.1, le=30)
     claim_stream_seconds: int = Field(default=300, ge=1, le=900)

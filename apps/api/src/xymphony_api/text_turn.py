@@ -231,7 +231,9 @@ async def run_text_turn(
         )
 
     version = version_to_contract(version_row)
-    if idempotency_key is not None and not 1 <= len(idempotency_key) <= 128:
+    if idempotency_key is not None and (
+        not 1 <= len(idempotency_key) <= 128 or idempotency_key.startswith("voice:")
+    ):
         raise AppError(
             code="invalid_idempotency_key", message="Invalid request key", status_code=422
         )

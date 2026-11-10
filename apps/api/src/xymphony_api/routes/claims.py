@@ -12,6 +12,7 @@ from xymphony_api.claims.contracts import (
     AttemptTransition,
     AttemptView,
     ClaimSnapshot,
+    ClaimStatus,
     ClaimTransition,
     ClaimView,
     ExpectedClaim,
@@ -55,8 +56,11 @@ def list_claims(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     store: ClaimService = Depends(service),
+    q: str | None = Query(default=None, max_length=200),
+    status: ClaimStatus | None = Query(default=None),
+    claim_type: str | None = Query(default=None, min_length=1, max_length=64),
 ) -> list[ClaimView]:
-    return store.list_claims(limit, offset)
+    return store.list_claims(limit, offset, q=q, status=status, claim_type=claim_type)
 
 
 @router.get("/claims/{claim_id}", response_model=ClaimSnapshot)

@@ -167,6 +167,62 @@ async def test_multiple_sequential_speech_turns_with_stt() -> None:
 
 
 @pytest.mark.asyncio
+async def test_stt_finalize_timeout_logs_retryability_and_allows_next_turn(
+    monkeypatch, caplog, tmp_path,
+) -> None:
+    from tests.manual.approved_voice_fixture import ApprovalWindow, worker_error_closes_window
+
+    class MissingSecondFinal(FakeSTTProvider):
+        attempts = 0
+        cancelled = False
+
+        async def transcribe(self, request, audio, *, cancel):
+            self.attempts += 1
+            if self.attempts == 2:
+                try:
+                    async for _ in audio:
+                        pass
+                    await asyncio.Event().wait()
+                finally:
+                    self.cancelled = True
+            else:
+                async for chunk in super().transcribe(request, audio, cancel=cancel):
+                    yield chunk
+
+    monkeypatch.setattr("xymphony_runtime.runtime._STT_FINALIZE_TIMEOUT_SECONDS", 0.02)
+    provider = MissingSecondFinal(chunks=[STTTranscriptChunk(text="synthetic", is_final=True)])
+    runtime = AgentRuntime(runtime_context(), stt_provider=provider, stt_config=stt_config())
+    state = {"status": "running", "started_at": 1000, "started_monotonic": 1000}
+    window = ApprovalWindow(tmp_path / "window.json", state, clock=lambda: 1241)
+    await runtime.start()
+    try:
+        await asyncio.wait_for(_speech_with_audio(runtime), 1)
+        await asyncio.wait_for(_speech_with_audio(runtime), 1)
+        failed = runtime.turns[1]
+        assert failed.state == RuntimeTurnLifecycleState.FAILED
+        assert provider.cancelled and provider.attempts == 2
+        error = next(e.payload for e in reversed(runtime.admitted_events)
+                     if e.type == EventType.ERROR)
+        assert error.code == "stt_timeout" and error.retryable is True
+        record = next(r for r in caplog.records if r.msg == "voice_turn_failed")
+        assert record.stage == "stt" and record.failure_category == "timeout"
+        assert getattr(record, "retryable", None) is error.retryable
+        if worker_error_closes_window({"msg": record.msg, **record.__dict__}):
+            window.close("provider_or_worker_error")
+        assert window.reserve() and state["status"] == "running"
+        assert runtime.running and runtime.current_turn_id is None
+        await asyncio.wait_for(_speech_with_audio(runtime), 1)
+        assert [t.state for t in runtime.turns] == [
+            RuntimeTurnLifecycleState.COMPLETED,
+            RuntimeTurnLifecycleState.FAILED,
+            RuntimeTurnLifecycleState.COMPLETED,
+        ]
+        assert provider.attempts == 3  # One request per supplied turn; no automatic retry.
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_speech_without_stt_provider_preserves_immediate_completion() -> None:
     runtime = AgentRuntime(runtime_context())
     await runtime.start()

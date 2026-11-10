@@ -69,7 +69,12 @@ def db_session(test_engine):
 
 @pytest.fixture
 def test_settings(test_engine):
-    return Settings(database_url=test_engine.engine.url.render_as_string(hide_password=False))
+    return Settings(
+        _env_file=None,
+        voice_enabled=True,  # Calls below use only the synthetic SIP adapter.
+        auth_jwt_secret="isolated-claims-test-signing-key-not-for-production",
+        database_url=test_engine.engine.url.render_as_string(hide_password=False),
+    )
 
 
 class SyntheticRecorder:

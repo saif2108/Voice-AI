@@ -103,3 +103,45 @@ test("expired or revoked customer access remains denied without retrying with st
     assert.deepEqual(await response.json(), { code: "customer_access_invalid", message: "Access is unavailable or has expired" });
   } finally { globalThis.fetch = original; }
 });
+
+for (const cookiePresent of [true, false]) test(`proxy auth diagnostics correlate safely (cookie ${cookiePresent})`, async () => {
+  const originalFetch = globalThis.fetch, originalWarn = console.warn;
+  const logs = []; let forwardedId;
+  const secret = "synthetic-value-never-log";
+  console.warn = value => logs.push(JSON.parse(value));
+  globalThis.fetch = async (_url, init) => {
+    forwardedId = init.headers.get("x-request-id");
+    assert.match(forwardedId, /^[0-9a-f-]{36}$/);
+    assert.notEqual(forwardedId, secret);
+    assert.equal(init.headers.has("cookie"), cookiePresent);
+    return Response.json({ code: "customer_access_invalid", request_id: forwardedId }, { status: 401 });
+  };
+  try {
+    const headers = { "x-request-id": secret, "x-csrf-token": secret, origin: "http://localhost:3002" };
+    if (cookiePresent) headers.cookie = `xymphony_claim_session=${secret}`;
+    const response = await POST(new Request(`http://localhost:3002/v1/customer/claim/voice-token?token=${secret}`, { method: "POST", headers, body: "{}" }), { params: Promise.resolve({ path: ["claim", "voice-token"] }) });
+    assert.equal(response.status, 401);
+    assert.equal(response.headers.get("x-request-id"), forwardedId);
+    assert.equal((await response.json()).request_id, forwardedId);
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].request_id, forwardedId);
+    assert.equal(logs[0].route_template, "/v1/customer/claim/voice-token");
+    assert.equal(logs[0].customer_cookie_present, cookiePresent);
+    assert.equal(logs[0].forwarded_customer_cookie_present, cookiePresent);
+    assert.equal(JSON.stringify(logs).includes(secret), false);
+  } finally { globalThis.fetch = originalFetch; console.warn = originalWarn; }
+});
+
+test("proxy redacts dynamic route segments and sanitizes transport errors", async () => {
+  const originalFetch = globalThis.fetch, originalWarn = console.warn;
+  const logs = [], secret = "synthetic-private-id";
+  console.warn = value => logs.push(JSON.parse(value));
+  globalThis.fetch = async () => { throw new Error(secret); };
+  try {
+    const response = await GET(new Request(`http://localhost:3002/v1/customer/claim/evidence/${secret}/download`), { params: Promise.resolve({ path: ["claim", "evidence", secret, "download"] }) });
+    assert.equal(response.status, 503);
+    assert.equal(logs[0].route_template, "/v1/customer/claim/evidence/:id/download");
+    assert.equal(JSON.stringify(logs).includes(secret), false);
+    assert.equal((await response.json()).request_id, response.headers.get("x-request-id"));
+  } finally { globalThis.fetch = originalFetch; console.warn = originalWarn; }
+});

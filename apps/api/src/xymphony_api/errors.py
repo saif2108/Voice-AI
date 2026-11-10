@@ -57,7 +57,15 @@ def register_exception_handlers(app: FastAPI) -> None:
         request_id = getattr(request.state, "request_id", "unknown")
         logger.warning(
             "app_error",
-            extra={"code": exc.code, "request_id": request_id, "status": exc.status_code},
+            extra={
+                "code": exc.code,
+                "request_id": request_id,
+                "status": exc.status_code,
+                # Route templates contain no opaque token, query or cookie values.
+                "route_template": getattr(request.scope.get("route"), "path", "unmatched"),
+                "method": request.method,
+                "customer_cookie_present": bool(request.cookies.get("xymphony_claim_session")),
+            },
         )
         return JSONResponse(
             status_code=exc.status_code,

@@ -57,7 +57,10 @@ def create_stt_provider(provider_key: str, *, model: str) -> STTProvider:
         )
     if provider_key == "assemblyai":
         api_key = os.getenv("ASSEMBLYAI_API_KEY", "")
-        return AssemblyAISTTProvider(api_key=api_key, model=model)
+        return AssemblyAISTTProvider(
+            api_key=api_key, model=model,
+            session_starts_per_minute=int(os.getenv("ASSEMBLYAI_SESSION_STARTS_PER_MINUTE", "5")),
+        )
     raise ProviderError(
         code=ProviderErrorCode.INVALID_REQUEST,
         message=f"unsupported stt provider_key: {provider_key}",
@@ -75,7 +78,12 @@ def create_tts_provider(provider_key: str, *, voice_ref: str) -> TTSProvider:
             retryable=False,
         )
     if provider_key == "sarvam":
-        return SarvamTTSProvider(api_key=os.getenv("SARVAM_API_KEY", ""))
+        raw_pace = os.getenv("SARVAM_TTS_PACE")
+        try:
+            pace = float(raw_pace) if raw_pace is not None else None
+        except ValueError:
+            raise ValueError("SARVAM_TTS_PACE must be between 0.5 and 2.0") from None
+        return SarvamTTSProvider(api_key=os.getenv("SARVAM_API_KEY", ""), pace_override=pace)
     if provider_key == "elevenlabs":
         api_key = os.getenv("ELEVENLABS_API_KEY", "")
         configured_voice = os.getenv("ELEVENLABS_VOICE_ID", voice_ref)

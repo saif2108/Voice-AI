@@ -1,0 +1,27 @@
+# Standalone local protocol fixture, NOT a production malware scanner.
+# Mirrors xymphony-acceptance-scanner-limited; only one test signature is loaded.
+# Do not merge into docker-compose.production.yml or point claim workers at it.
+services:
+  scanner:
+    image: clamav/clamav@sha256:6d87c712e3391e13c1ba6e05dfb074d4b1ddb5a6834b23bb9da990d2a4ef042a
+    container_name: xymphony-acceptance-scanner-limited
+    network_mode: bridge
+    ports:
+      - "127.0.0.1:3310:3310"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,size=32m
+    mem_limit: 128m
+    memswap_limit: 256m
+    cpus: 0.5
+    restart: "no"
+    entrypoint: ["/bin/sh"]
+    command:
+      - -c
+      - |-
+        printf '%s\n' '44d88612fea8a8f36de82e1278abb02f:68:Acceptance-EICAR-Only' > /tmp/acceptance.hdb
+        printf '%s\n' 'DatabaseDirectory /tmp' 'LocalSocket /tmp/clamd.sock' 'TCPSocket 3310' 'TCPAddr 0.0.0.0' 'Foreground yes' 'LogTime yes' 'PidFile /tmp/clamd.pid' 'TemporaryDirectory /tmp' 'MaxThreads 1' 'ConcurrentDatabaseReload no' > /tmp/clamd.conf
+        exec clamd --config-file=/tmp/clamd.conf
+    healthcheck:
+      test: ["CMD-SHELL", "printf 'nPING\\n' | nc -w 2 127.0.0.1 3310 | grep -qx PONG"]
+      start_period: 360s

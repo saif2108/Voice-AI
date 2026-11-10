@@ -16,6 +16,9 @@ class Settings(BaseSettings):
     xymphony_env: Literal["development", "test", "production"] = "development"
     log_level: str = "INFO"
     livekit_url: str | None = None
+    # Optional browser-reachable address for container deployments. Server-side
+    # room management and workers continue using the private livekit_url.
+    livekit_public_url: str | None = None
     livekit_api_key: str | None = Field(default=None, repr=False)
     livekit_api_secret: str | None = Field(default=None, repr=False)
     auth_jwt_secret: str = Field(default="", repr=False)
@@ -56,6 +59,10 @@ class Settings(BaseSettings):
     )
     provider_deadline_seconds: float = Field(default=60, ge=1, le=120)
     provider_cooldown_seconds: int = Field(default=30, ge=1, le=300)
+    assemblyai_session_starts_per_minute: int = Field(default=5, ge=1, le=1000)
+    assemblyai_session_start_scope: str = Field(
+        default="server", pattern=r"^[A-Za-z0-9_.:-]{1,64}$"
+    )
     evaluation_deadline_seconds: int = Field(default=1200, ge=30, le=3600)
     project_document_limit: int = Field(default=1000, ge=1, le=100000)
     project_knowledge_bytes: int = Field(default=50000000, ge=1000, le=1000000000)
@@ -75,6 +82,21 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production(self) -> "Settings":
+        if self.livekit_public_url:
+            public = urlsplit(self.livekit_public_url)
+            if (
+                public.scheme not in {"ws", "wss"}
+                or not public.hostname
+                or public.username
+                or public.password
+                or public.query
+                or public.fragment
+                or public.path not in {"", "/"}
+                or (self.xymphony_env == "production" and public.scheme != "wss")
+            ):
+                raise ValueError(
+                    "LIVEKIT_PUBLIC_URL must be a WebSocket origin (WSS in production)"
+                )
         if any(value < 1 or value > 100 for value in self.provider_concurrency.values()):
             raise ValueError("provider concurrency must be between 1 and 100")
         if len(self.embedding_revision) != 40 or any(

@@ -38,8 +38,18 @@ def validate_sarvam(
         "language_code",
         "temperature",
         "streaming",
+        "dict_id",
     }:
         raise ValueError("Unsupported Sarvam TTS parameter")
+    dictionary = params.get("dict_id")
+    # Opaque vendor resource ID, not an inline pronunciation map. This local
+    # bound validates configuration only; existence/ownership requires the vendor.
+    if dictionary is not None and (
+        not isinstance(dictionary, str)
+        or not 1 <= len(dictionary) <= 256
+        or any(not 33 <= ord(character) <= 126 for character in dictionary)
+    ):
+        raise ValueError("Sarvam dict_id must be a nonempty opaque ID without whitespace")
     if not isinstance(params.get("streaming", True), bool):
         raise ValueError("Sarvam streaming must be a boolean")
     model = params.get("model_id", DEFAULT_MODEL)

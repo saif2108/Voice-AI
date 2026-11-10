@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import os
 from datetime import UTC, datetime
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 from openai import APIError
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -346,6 +346,9 @@ class AgentService:
         self._session.flush()
         return version_to_contract(row)
 
+    def _validate_groq_model(self, *, model: str, api_key: str, version: AgentVersion) -> bool:
+        return groq_model_available(model=model, api_key=api_key)
+
     def publish_version(self, project_id: UUID, agent_id: UUID, version_id: UUID) -> AgentVersion:
         project = self.require_project(project_id)
         row = self._versions.get_for_agent(
@@ -396,8 +399,8 @@ class AgentService:
             self._session.commit()
             for model in sorted(groq_models):
                 try:
-                    available = groq_model_available(
-                        model=model, api_key=os.getenv("GROQ_API_KEY", "")
+                    available = self._validate_groq_model(
+                        model=model, api_key=os.getenv("GROQ_API_KEY", ""), version=snapshot
                     )
                 except APIError as exc:
                     raise AppError(
@@ -507,10 +510,36 @@ class SessionService:
         created_by: UUID | None = None,
     ) -> SessionContract:
         project = self.require_project(project_id)
-        if (
-            (body.channel == Channel.TELEPHONY and created_by is not None)
-            or (body.livekit_room and body.livekit_room.startswith("claim-call-")
-                and body.channel != Channel.TELEPHONY)
+        session_identity = uuid4()
+        if body.client_request_id is not None:
+            session_identity = uuid5(project_id, f"{created_by}:{body.client_request_id}")
+            self._session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": "session-create:" + session_identity.hex},
+            )
+            existing = self._sessions.get(
+                session_identity, organization_id=project.organization_id, project_id=project_id
+            )
+            if existing is not None:
+                if (
+                    existing.created_by != created_by
+                    or existing.channel != body.channel.value
+                    or (body.agent_id is not None and existing.agent_id != body.agent_id)
+                    or (
+                        body.agent_version_id is not None
+                        and existing.agent_version_id != body.agent_version_id
+                    )
+                    or existing.workflow_version_id != body.workflow_version_id
+                    or existing.deployment_id != body.deployment_id
+                ):
+                    raise ConflictError(
+                        "idempotency_conflict", "Request key was used for another configuration"
+                    )
+                return session_to_contract(existing)
+        if (body.channel == Channel.TELEPHONY and created_by is not None) or (
+            body.livekit_room
+            and body.livekit_room.startswith("claim-call-")
+            and body.channel != Channel.TELEPHONY
         ):
             raise ConflictError("telephone_room_private", "Use the authorized claim call API")
         deployment = None
@@ -659,7 +688,7 @@ class SessionService:
         row = SessionRow(
             subject_id=subject_id,
             identity_authority=identity_authority,
-            id=uuid4(),
+            id=session_identity,
             organization_id=project.organization_id,
             project_id=project.id,
             agent_id=agent.id,
@@ -708,8 +737,13 @@ class SessionService:
             raise NotFoundError("Session not found")
         return row
 
-    def stop_session(self, project_id: UUID, session_id: UUID) -> SessionContract:
+    def stop_session(
+        self, project_id: UUID, session_id: UUID, *, expected_room: str | None = None
+    ) -> SessionContract:
         row = self._locked_session(project_id, session_id)
+        if expected_room is not None and row.livekit_room != expected_room:
+            # Idempotent stale Stop must never pause a newer browser attempt.
+            return session_to_contract(row)
         if row.status in {
             SessionStatus.COMPLETED.value,
             SessionStatus.FAILED.value,
@@ -765,7 +799,9 @@ class SessionService:
             )
         return session_to_contract(row)
 
-    def prepare_voice_session(self, project_id: UUID, session_id: UUID) -> str:
+    def prepare_voice_session(
+        self, project_id: UUID, session_id: UUID, *, connection_id: UUID | None = None
+    ) -> str:
         """Assign a room scoped to an authorized, live session."""
         row = self._locked_session(project_id, session_id)
         if row.channel == "telephony" or (row.livekit_room or "").startswith("claim-call-"):
@@ -782,8 +818,34 @@ class SessionService:
             row.status = SessionStatus.INITIALIZING.value
             row.livekit_room = None
             row.error_code = None
-        if row.livekit_room is None:
-            row.livekit_room = f"xymphony-session-{row.id.hex}-{uuid4().hex[:8]}"
+        from xymphony_api.voice_policy import browser_identity, pending_expired
+
+        server_now = float(
+            self._session.execute(
+                select(func.extract("epoch", func.clock_timestamp()))
+            ).scalar_one()
+        )
+        connection_id = connection_id or uuid4()
+        identity = f"browser-{connection_id.hex}"
+        if row.livekit_room is not None:
+            if browser_identity(row.livekit_room) == identity:
+                if row.status == SessionStatus.INITIALIZING.value and pending_expired(
+                    row.livekit_room, server_now
+                ):
+                    raise ConflictError(
+                        "voice_connection_expired", "Voice startup expired; try again"
+                    )
+                return row.livekit_room
+            if not (
+                row.status == SessionStatus.INITIALIZING.value
+                and pending_expired(row.livekit_room, server_now)
+            ):
+                raise ConflictError(
+                    "voice_connection_owned", "Voice is active in another connection; stop it first"
+                )
+        if row.livekit_room is None or browser_identity(row.livekit_room) != identity:
+            stamp = int(server_now)
+            row.livekit_room = f"xymphony-voice-{row.id.hex}-{connection_id.hex}-{stamp}"
             row.updated_at = datetime.now(tz=UTC)
             self._sessions.update(row)
         return row.livekit_room

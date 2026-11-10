@@ -22,10 +22,15 @@ from xymphony_api.errors import AppError
 def test_customer_origin_and_production_cookie_policy(
     monkeypatch, origin, secure, environment, allowed
 ):
+    monkeypatch.delenv("CUSTOMER_VOICE_VERSIONS", raising=False)
     monkeypatch.setattr(
         "xymphony_api.config.get_settings", lambda: SimpleNamespace(xymphony_env=environment)
     )
-    settings = AccessSettings(customer_public_origin=origin, customer_cookie_secure=secure)
+    # The project .env is intentionally operator-configured; policy unit cases
+    # must exercise only the values supplied by this parametrized test.
+    settings = AccessSettings(
+        customer_public_origin=origin, customer_cookie_secure=secure, _env_file=None
+    )
     if allowed:
         settings.require()
     else:

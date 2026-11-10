@@ -11,9 +11,12 @@ import asyncio
 import base64
 import io
 import json
+import math
+import re
 import wave
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
+from hashlib import sha256
 from uuid import uuid4
 
 import httpx
@@ -35,10 +38,23 @@ async def _next_frame(source: AsyncIterator[bytes]) -> bytes:
 
 
 class SarvamTTSProvider:
-    def __init__(self, *, api_key: str, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        pace_override: float | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         if not api_key.strip():
             raise ValueError("SARVAM_API_KEY is required for Sarvam TTS provider")
+        if pace_override is not None and (
+            isinstance(pace_override, bool)
+            or not math.isfinite(pace_override)
+            or not 0.5 <= pace_override <= 2.0
+        ):
+            raise ValueError("SARVAM_TTS_PACE must be between 0.5 and 2.0")
         self._api_key = api_key
+        self._pace_override = pace_override
         self._transport = transport
         self._audio: dict[str, bytes] = {}
         self._audio_bytes = 0
@@ -46,6 +62,32 @@ class SarvamTTSProvider:
     @property
     def provider_key(self) -> str:
         return "sarvam"
+
+    async def aclose(self) -> None:
+        self._audio.clear()
+        self._audio_bytes = 0
+
+    def speech_profile(self, request: TTSRequest) -> dict[str, str | float | int]:
+        """Immutable effective configuration fingerprint; contains no text or key."""
+        profile: dict[str, str | float | int] = {
+            "provider": "sarvam",
+            "adapter": "sarvam-pcm-v2",
+            "model": str(request.params.get("model_id", DEFAULT_MODEL)),
+            "voice": request.voice_ref,
+            "language": str(request.params.get("language_code", "en-IN")),
+            "pace": self._pace_override
+            if self._pace_override is not None
+            else float(str(request.params.get("speed", 1.0))),
+            "sample_rate": 16000,
+            "format": "linear16",
+            "temperature": float(str(request.params.get("temperature", 0.6))),
+            "streaming": str(request.params.get("streaming", True)),
+        }
+        dictionary = request.params.get("dict_id")
+        if isinstance(dictionary, str):
+            profile["dictionary_id_sha256"] = sha256(dictionary.encode()).hexdigest()
+        profile["digest"] = sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
+        return profile
 
     def resolve_output_audio(self, audio_ref: str) -> TTSOutputAudioFrame | None:
         data = self._audio.pop(audio_ref, None)
@@ -62,8 +104,6 @@ class SarvamTTSProvider:
     async def stream(
         self, request: TTSRequest, *, cancel: CancellationToken
     ) -> AsyncIterator[TTSStreamChunk]:
-        self._audio.clear()
-        self._audio_bytes = 0
         if cancel.cancelled:
             return
         try:
@@ -86,7 +126,16 @@ class SarvamTTSProvider:
                         return
                     end = min(len(remaining), 2500)
                     if end < len(remaining):
-                        boundary = remaining.rfind(" ", 0, end)
+                        # Keep concise replies together. For oversized replies prefer a
+                        # complete sentence, preserving punctuation and every character.
+                        sentences = [
+                            match
+                            for match in re.finditer(r"[.!?।](?=\s)", remaining[:end])
+                            if match.end() >= end // 2
+                        ]
+                        boundary = (
+                            sentences[-1].end() - 1 if sentences else remaining.rfind(" ", 0, end)
+                        )
                         if boundary > 0:
                             end = boundary + 1
                     text, remaining = remaining[:end], remaining[end:]
@@ -137,8 +186,10 @@ class SarvamTTSProvider:
             raise _error(ProviderErrorCode.PROVIDER, "Sarvam speech service unavailable") from None
         finally:
             if not succeeded:
-                self._audio.clear()
-                self._audio_bytes = 0
+                # An older stream's delayed finalizer must not erase a newer stream.
+                for ref in tuple(self._audio):
+                    if ref.startswith(prefix + ":"):
+                        self._audio_bytes -= len(self._audio.pop(ref))
 
     async def _rest_pcm(
         self, client: httpx.AsyncClient, request: TTSRequest, text: str
@@ -154,11 +205,15 @@ class SarvamTTSProvider:
             "model": params.get("model_id", DEFAULT_MODEL),
             "speaker": request.voice_ref,
             "language_code": params.get("language_code", "en-IN"),
-            "pace": params.get("speed", 1.0),
+            "pace": (
+                self._pace_override if self._pace_override is not None else params.get("speed", 1.0)
+            ),
             "temperature": params.get("temperature", 0.6),
             "speech_sample_rate": 16000,
             "output_audio_codec": "linear16",
         }
+        if params.get("dict_id") is not None:
+            body["dict_id"] = params["dict_id"]
         async with client.stream(
             "POST",
             "https://api.sarvam.ai/text-to-speech/stream",
@@ -214,11 +269,15 @@ class SarvamTTSProvider:
             "model": params.get("model_id", DEFAULT_MODEL),
             "speaker": request.voice_ref,
             "language_code": params.get("language_code", "en-IN"),
-            "pace": params.get("speed", 1.0),
+            "pace": (
+                self._pace_override if self._pace_override is not None else params.get("speed", 1.0)
+            ),
             "temperature": params.get("temperature", 0.6),
             "speech_sample_rate": 16000,
             "output_audio_codec": "wav",
         }
+        if params.get("dict_id") is not None:
+            body["dict_id"] = params["dict_id"]
         async with client.stream(
             "POST",
             "https://api.sarvam.ai/text-to-speech",

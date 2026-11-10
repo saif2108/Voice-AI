@@ -19,7 +19,7 @@ from xymphony_realtime.livekit_transport import LiveKitMediaTransport
 
 
 def _pcm(value: int, samples: int = 320) -> bytes:
-    return struct.pack(f"<{samples}h", *([value] * samples))
+    return struct.pack(f"<{samples}h", *([value, -value] * (samples // 2)))
 
 
 def test_silence_does_not_start_speech() -> None:
@@ -86,12 +86,16 @@ def test_new_speech_after_silence_starts_another_interval() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("active_turn", [False, True])
 async def test_livekit_transport_emits_vad_boundaries_and_only_forwards_speech_interval(
     monkeypatch: pytest.MonkeyPatch,
+    active_turn: bool,
 ) -> None:
     voice = _pcm(1200)
     silence = _pcm(0)
-    frames = [voice, voice, *([silence] * 35), voice, voice]
+    brief_activity = [voice, voice, silence] * 5
+    speech = [voice] * (12 if active_turn else 6)
+    frames = brief_activity + speech + [silence] * 40 + speech + [silence] * 50 + speech
 
     async def audio_stream(*_args: object, **_kwargs: object) -> AsyncIterator[object]:
         for data in frames:
@@ -109,6 +113,7 @@ async def test_livekit_transport_emits_vad_boundaries_and_only_forwards_speech_i
         lambda *_args, **_kwargs: audio_stream(),
     )
     transport = LiveKitMediaTransport()
+    transport.set_active_turn_check(lambda: active_turn)
     transport._state = TransportConnectionState.CONNECTED  # noqa: SLF001
     transport._config = MediaTransportConfig(  # noqa: SLF001
         url="wss://example.livekit.cloud",
@@ -132,6 +137,6 @@ async def test_livekit_transport_emits_vad_boundaries_and_only_forwards_speech_i
         TransportAudioInputKind.STARTED.value,
         TransportAudioInputKind.ENDED.value,
     ]
-    assert len(received) == len(frames)
+    assert len(received) == len(frames) - len(brief_activity)
     assert received[0].data == voice
     assert received[-1].data == voice

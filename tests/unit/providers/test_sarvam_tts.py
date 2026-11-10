@@ -18,6 +18,36 @@ SECRET = "synthetic-test-key"
 PCM = b"\x01\x02" * 20000
 
 
+async def test_old_stream_cleanup_cannot_erase_new_stream_audio():
+    provider = SarvamTTSProvider(
+        api_key=SECRET,
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(
+                200, content=b"\x01\x02" * 640, headers={"content-type": "audio/pcm"}
+            )
+        ),
+    )
+    old = provider.stream(request(params={"streaming": True}), cancel=EventCancellationToken())
+    new = provider.stream(request(params={"streaming": True}), cancel=EventCancellationToken())
+    old_chunk = await anext(old)
+    new_chunk = await anext(new)
+    await old.aclose()
+    assert provider.resolve_output_audio(old_chunk.audio_ref) is None
+    assert provider.resolve_output_audio(new_chunk.audio_ref).data == b"\x01\x02" * 320
+    await new.aclose()
+    assert provider._audio_bytes == 0 and provider._audio == {}
+
+
+def test_effective_profile_records_override_without_text_or_credentials():
+    default = SarvamTTSProvider(api_key=SECRET)
+    overridden = SarvamTTSProvider(api_key=SECRET, pace_override=0.95)
+    req = request(text="private synthetic text")
+    profile = overridden.speech_profile(req)
+    assert profile["pace"] == 0.95
+    assert profile["digest"] != default.speech_profile(req)["digest"]
+    assert SECRET not in str(profile) and req.text not in str(profile)
+
+
 def wav_bytes(pcm=PCM, *, rate=16000, channels=1, width=2):
     output = io.BytesIO()
     with wave.open(output, "wb") as writer:
@@ -55,6 +85,65 @@ async def collect(provider, req=None, cancel=None):
             req or request(), cancel=cancel or EventCancellationToken()
         )
     ]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_operator_pace_preserves_pinned_request_and_audio(streaming):
+    seen = []
+
+    def handler(req):
+        seen.append(json.loads(req.content))
+        return (
+            httpx.Response(200, content=PCM, headers={"content-type": "audio/pcm"})
+            if streaming
+            else response()
+        )
+
+    provider = SarvamTTSProvider(
+        api_key=SECRET, pace_override=0.95, transport=httpx.MockTransport(handler)
+    )
+    req = request(params={"streaming": streaming, "speed": 1.0})
+    original = req.model_dump()
+    recovered = []
+    async for chunk in provider.stream(req, cancel=EventCancellationToken()):
+        if not chunk.is_final:
+            recovered.append(provider.resolve_output_audio(chunk.audio_ref).data)
+    assert b"".join(recovered) == PCM
+    assert len(seen) == 1 and seen[0]["pace"] == 0.95
+    assert seen[0]["speaker"] == "simran_en_customer"
+    assert seen[0]["model"] == "bulbul:v4-flash"
+    assert req.model_dump() == original
+
+
+@pytest.mark.parametrize("pace", [True, 0.49, 2.01, float("nan"), float("inf")])
+def test_invalid_operator_pace_rejected(pace):
+    with pytest.raises(ValueError, match="SARVAM_TTS_PACE"):
+        SarvamTTSProvider(api_key=SECRET, pace_override=pace)
+
+
+@pytest.mark.parametrize("short_opener", [False, True])
+async def test_long_text_prefers_sentence_boundary_without_losing_claim_details(short_opener):
+    seen = []
+
+    def handler(req):
+        seen.append(json.loads(req.content)["text"])
+        return httpx.Response(200, content=b"\x01\x02", headers={"content-type": "audio/pcm"})
+
+    first = "The incident happened at Synthetic Orchard Road. " * 45
+    text = first + "The reference is CLAIM-4827 and the amount is 1234.50. " * 20
+    if short_opener:
+        text = "Hello. " + "claim details " * 220
+    provider = SarvamTTSProvider(api_key=SECRET, transport=httpx.MockTransport(handler))
+    async for chunk in provider.stream(
+        request(text=text, params={"streaming": True}), cancel=EventCancellationToken()
+    ):
+        if not chunk.is_final:
+            provider.resolve_output_audio(chunk.audio_ref)
+    assert "".join(seen) == text
+    assert len(seen) == 2 and all(len(part) <= 2500 for part in seen)
+    assert len(seen[0]) >= 1250
+    if not short_opener:
+        assert seen[0].endswith(".")
 
 
 @pytest.mark.parametrize(
@@ -282,3 +371,107 @@ def test_registry_missing_key_and_server_only(monkeypatch):
     assert isinstance(
         create_tts_provider("sarvam", voice_ref="simran_en_customer"), SarvamTTSProvider
     )
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "model,speaker", [("bulbul:v3", "shubh"), ("bulbul:v4-flash", "simran_en_customer")]
+)
+async def test_optional_dictionary_forwarded_without_rewriting_vehicle(streaming, model, speaker):
+    # Documented upload-file shape; candidate pronunciation, NOT listening evidence.
+    dictionary = {"pronunciations": {"en-IN": {"vehicle": "vee uh kuhl"}}}
+    assert dictionary["pronunciations"]["en-IN"]["vehicle"] == "vee uh kuhl"
+    seen = []
+
+    def handler(req):
+        seen.append(json.loads(req.content))
+        assert req.url.path == ("/text-to-speech/stream" if streaming else "/text-to-speech")
+        return (
+            httpx.Response(200, content=PCM, headers={"content-type": "audio/pcm"})
+            if streaming
+            else response()
+        )
+
+    provider = SarvamTTSProvider(
+        api_key=SECRET, pace_override=0.95, transport=httpx.MockTransport(handler)
+    )
+    req = request(
+        text="The vehicle is parked safely.",
+        voice_ref=speaker,
+        params={"model_id": model, "streaming": streaming, "dict_id": "p_synthetic_vehicle"},
+    )
+    original = req.model_dump()
+    await collect(provider, req)
+    assert seen[0]["dict_id"] == "p_synthetic_vehicle"
+    assert seen[0]["text"] == req.text and seen[0]["speaker"] == speaker
+    assert seen[0]["pace"] == 0.95 and req.model_dump() == original
+    profile = provider.speech_profile(req)
+    assert "dictionary_id_sha256" in profile
+    assert "p_synthetic_vehicle" not in json.dumps(profile)
+    assert (
+        provider.speech_profile(
+            request(voice_ref=speaker, params={"model_id": model, "streaming": streaming})
+        )["digest"]
+        != profile["digest"]
+    )
+
+
+@pytest.mark.parametrize("dictionary", [None, ""])
+async def test_dictionary_null_omitted_empty_rejected(dictionary):
+    seen = []
+
+    def handler(req):
+        seen.append(json.loads(req.content))
+        return response()
+
+    provider = SarvamTTSProvider(api_key=SECRET, transport=httpx.MockTransport(handler))
+    if dictionary is None:
+        await collect(provider, request(params={"dict_id": None}))
+        assert "dict_id" not in seen[0]
+    else:
+        with pytest.raises(ProviderError) as caught:
+            await collect(provider, request(params={"dict_id": dictionary}))
+        assert caught.value.code == ProviderErrorCode.INVALID_REQUEST and not seen
+
+
+@pytest.mark.parametrize(
+    "dictionary", [True, 7, [], {}, " p_id", "p_id ", "p\nid", "p\0id", "x" * 257]
+)
+async def test_invalid_dictionary_never_reaches_http(dictionary):
+    def handler(_):
+        pytest.fail("Invalid pronunciation configuration reached HTTP")
+
+    provider = SarvamTTSProvider(api_key=SECRET, transport=httpx.MockTransport(handler))
+    with pytest.raises(ProviderError) as caught:
+        await collect(provider, request(params={"dict_id": dictionary}))
+    assert caught.value.code == ProviderErrorCode.INVALID_REQUEST
+
+
+def test_dictionary_survives_agent_snapshot_validation_and_changes_config_hash():
+    from tests.helpers import make_agent_version
+
+    tts = {
+        "provider_key": "sarvam",
+        "voice_ref": "simran_en_customer",
+        "params": {"model_id": "bulbul:v4-flash", "dict_id": "p_synthetic_vehicle"},
+    }
+    version = make_agent_version(tts=tts)
+    assert version.tts.params["dict_id"] == "p_synthetic_vehicle"
+    without = make_agent_version(tts={**tts, "params": {"model_id": "bulbul:v4-flash"}})
+    assert version.config_hash != without.config_hash
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_vendor_rejected_dictionary_is_not_retried_without_it(streaming):
+    calls = []
+
+    def handler(req):
+        calls.append(json.loads(req.content))
+        return httpx.Response(422, text="synthetic private rejection")
+
+    provider = SarvamTTSProvider(api_key=SECRET, transport=httpx.MockTransport(handler))
+    with pytest.raises(ProviderError) as caught:
+        await collect(provider, request(params={"streaming": streaming, "dict_id": "p_missing"}))
+    assert caught.value.code == ProviderErrorCode.INVALID_REQUEST
+    assert len(calls) == 1 and calls[0]["dict_id"] == "p_missing"
+    assert "private" not in str(caught.value)

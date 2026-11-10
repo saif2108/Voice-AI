@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session as SqlSession
 from sqlalchemy.orm import sessionmaker
 
 from xymphony_api.mapping import message_to_contract
-from xymphony_api.models import ConversationMessageRow
+from xymphony_api.models import ConversationMessageRow, SessionRow
 from xymphony_api.persistence.postgres import (
     PostgresConversationRepository,
     PostgresConversationSummaryRepository,
@@ -29,10 +29,12 @@ class ScopedConversationRepository:
         factory: sessionmaker[SqlSession],
         guard: Guard | None = None,
         complete: Callable[[SqlSession, Message], None] | None = None,
+        interrupted_guard: Guard | None = None,
     ) -> None:
         self.factory = factory
         self.guard = guard
         self.complete = complete
+        self.interrupted_guard = interrupted_guard or guard
 
     def append_exchange(self, messages: tuple[Message, ...]) -> None:
         with self.factory.begin() as sql:
@@ -47,6 +49,16 @@ class ScopedConversationRepository:
     def append_message(self, message: Message) -> Message:
         self.append_exchange((message,))
         return message
+
+    def append_interrupted_exchange(self, messages: tuple[Message, ...]) -> None:
+        # Do not call complete(): delivery uncertainty is not business uncertainty,
+        # nor a completed conversational turn. Existing transactional fences apply.
+        with self.factory.begin() as sql:
+            if self.interrupted_guard:
+                self.interrupted_guard(sql)
+            repository = PostgresConversationRepository(ConversationRepository(sql))
+            for message in messages:
+                repository.append_message(message)
 
     def list_messages(
         self, session_id: UUID, *, organization_id: UUID | None = None
@@ -69,9 +81,16 @@ class ScopedConversationRepository:
 
 
 class ScopedSessionRepository:
-    def __init__(self, factory: sessionmaker[SqlSession], guard: Guard | None = None) -> None:
+    def __init__(
+        self,
+        factory: sessionmaker[SqlSession],
+        guard: Guard | None = None,
+        *,
+        expected_room: str | None = None,
+    ) -> None:
         self.factory = factory
         self.guard = guard
+        self.expected_room = expected_room
 
     def create_session(self, request: CreateSessionRequest) -> Session:
         with self.factory.begin() as sql:
@@ -95,6 +114,18 @@ class ScopedSessionRepository:
         with self.factory.begin() as sql:
             if self.guard:
                 self.guard(sql)
+            if self.expected_room is not None:
+                row = sql.scalar(
+                    select(SessionRow)
+                    .where(
+                        SessionRow.id == session.id,
+                        SessionRow.organization_id == session.organization_id,
+                        SessionRow.project_id == session.project_id,
+                    )
+                    .with_for_update()
+                )
+                if row is None or row.livekit_room != self.expected_room:
+                    raise PermissionError("stale_voice_connection")
             return PostgresSessionRepository(SqlSessionRepository(sql)).update_session(session)
 
 

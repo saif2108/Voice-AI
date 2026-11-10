@@ -21,6 +21,7 @@ from xymphony_api.schemas import (
 )
 from xymphony_api.services import SessionService
 from xymphony_api.text_turn import run_text_turn
+from xymphony_api.voice_policy import VoicePolicy, browser_identity
 from xymphony_api.workflow_store import run_contract
 from xymphony_contracts.intelligence import ContextManifest
 from xymphony_contracts.session import Session
@@ -48,6 +49,24 @@ class ContextSnapshotView(BaseModel):
 class ContextSnapshotList(BaseModel):
     items: list[ContextSnapshotView]
     next_offset: int | None = None
+
+
+class VoiceConnectionRequest(BaseModel):
+    connection_id: UUID
+
+
+class VoiceStopRequest(BaseModel):
+    room_name: str
+
+
+@router.post("/sessions/{session_id}/voice-stop", response_model=Session)
+def stop_voice_connection(
+    project_id: UUID,
+    session_id: UUID,
+    body: VoiceStopRequest,
+    service: SessionService = Depends(get_session_service),
+) -> Session:
+    return service.stop_session(project_id, session_id, expected_room=body.room_name)
 
 
 @router.get("/sessions/{session_id}/context", response_model=ContextSnapshotList)
@@ -96,6 +115,10 @@ def create_session(
     service: SessionService = Depends(get_session_service),
     user_id: UUID = Depends(current_user_id),
 ) -> Session:
+    if body.livekit_room is not None:
+        raise AppError(
+            code="room_server_owned", message="Voice rooms are server assigned", status_code=422
+        )
     return service.create_session(project_id, body, created_by=user_id)
 
 
@@ -148,24 +171,41 @@ def start_session_voice(
     session_id: UUID,
     service: SessionService = Depends(get_session_service),
     settings: Settings = Depends(get_settings),
+    body: VoiceConnectionRequest | None = None,
 ) -> LiveKitTokenResponse:
-    if not settings.voice_enabled or not settings.livekit_configured:
+    if not VoicePolicy(settings.voice_enabled, settings.livekit_configured).allowed:
         raise AppError(
             code="livekit_not_configured",
-            message="Voice is not configured on the server",
+            message=(
+                "Browser voice is disabled by the server safety profile."
+                if not settings.voice_enabled
+                else "LiveKit is not configured on the server"
+            ),
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            details={
+                "stage": "voice_admission",
+                "failure_category": "disabled"
+                if not settings.voice_enabled
+                else "transport_not_configured",
+            },
         )
-    room = service.prepare_voice_session(project_id, session_id)
+    room = (
+        service.prepare_voice_session(project_id, session_id, connection_id=body.connection_id)
+        if body is not None
+        else service.prepare_voice_session(project_id, session_id)
+    )
     participant = mint_participant_token(
         LiveKitCredentials(
-            url=settings.livekit_url,  # type: ignore[arg-type]
+            url=settings.livekit_public_url or settings.livekit_url,  # type: ignore[arg-type]
             api_key=settings.livekit_api_key,  # type: ignore[arg-type]
             api_secret=settings.livekit_api_secret,  # type: ignore[arg-type]
         ),
         room_name=room,
-        identity=f"browser-{uuid4().hex}",
+        identity=browser_identity(room) or f"browser-{uuid4().hex}",
         ttl_seconds=600,
-        can_publish_data=False,
+        # The room-scoped browser sends nonce/generation-bound playback observations.
+        # Worker transport accepts only that protocol, not client runtime/claim events.
+        can_publish_data=True,
         can_publish_sources=["microphone"],
     )
     return LiveKitTokenResponse(

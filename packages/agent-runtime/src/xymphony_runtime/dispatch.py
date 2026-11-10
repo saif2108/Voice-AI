@@ -120,11 +120,23 @@ def error_event(
     message: str,
     turn_id: UUID | None = None,
     retryable: bool = False,
+    stage: str | None = None,
+    provider_key: str | None = None,
+    failure_category: str | None = None,
+    retry_after_seconds: float | None = None,
 ) -> Event:
     return build_event(
         context,
         event_type=EventType.ERROR,
-        payload=ErrorPayload(code=code, message=message, retryable=retryable),
+        payload=ErrorPayload(
+            code=code,
+            message=message,
+            retryable=retryable,
+            stage=stage,
+            provider_key=provider_key,
+            failure_category=failure_category or code,
+            retry_after_seconds=retry_after_seconds,
+        ),
         turn_id=turn_id,
         source=EventSource.RUNTIME,
     )
@@ -188,11 +200,12 @@ def tts_chunk_event(
     turn_id: UUID,
     audio_ref: str,
     text_range: TextRange | None = None,
+    is_final: bool = False,
 ) -> Event:
     return build_event(
         context,
         event_type=EventType.TTS_CHUNK,
-        payload=TTSChunkPayload(audio_ref=audio_ref, text_range=text_range),
+        payload=TTSChunkPayload(audio_ref=audio_ref, text_range=text_range, is_final=is_final),
         turn_id=turn_id,
         source=EventSource.TTS,
     )

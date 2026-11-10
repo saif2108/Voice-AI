@@ -23,14 +23,16 @@ export async function responseError(response: Response): Promise<Error> {
 export async function projectRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
-  const response = await fetch(`${API_BASE_URL}${projectApiPath(path)}`, { ...init, headers });
+  const signal = init?.signal
+    ? AbortSignal.any([init.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000);
+  const response = await fetch(`${API_BASE_URL}${projectApiPath(path)}`, { ...init, headers, signal });
   if (!response.ok) throw await responseError(response);
   return await response.json() as T;
 }
 
 
 /** Read successive bounded API pages for configuration selectors. */
-export async function pagedItems<T>(url: string): Promise<T[]> {
+export async function pagedItems<T>(url: string, signal?: AbortSignal): Promise<T[]> {
   const items: T[] = [];
   let offset: number | null = 0;
   let cursor: string | null = null;
@@ -39,7 +41,8 @@ export async function pagedItems<T>(url: string): Promise<T[]> {
     endpoint.searchParams.set("limit", "100");
     endpoint.searchParams.set("offset", String(offset));
     if (cursor !== null) endpoint.searchParams.set("cursor", cursor);
-    const response = await fetch(endpoint.toString());
+    const response = await fetch(endpoint.toString(), { signal: signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000) });
     if (!response.ok) throw await responseError(response);
     const data = await response.json() as { items: T[]; next_offset?: number | null; next_cursor?: string | null };
     if (!Array.isArray(data.items)) throw new Error("Invalid list response.");

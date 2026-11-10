@@ -3,13 +3,12 @@
 import TtsSettings from "../../../components/tts-settings";
 import { changeTtsProvider, ttsError, type TtsSelection } from "../../../lib/tts-config";
 
-import { getProjectId, pagedItems, responseError } from "../../../lib/api";
+import { API_BASE_URL, getProjectId, pagedItems, responseError } from "../../../lib/api";
 
 import { useParams } from "next/navigation";
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import { CheckCircle2, Loader2, Volume2, Mic } from "lucide-react";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 type AgentVersion = {
   id: string;

@@ -7,6 +7,7 @@ import { API_BASE_URL, projectApiPath } from "../../lib/api";
 import LinkManagement from "./link-management";
 import CallHistoryPanel from "./call-history";
 import CallRequests from "./call-requests";
+import ClaimConversation from "./claim-conversation";
 import type { ClaimSection } from "../../lib/claim-workflow";
 
 export default function ClaimWorkspace({ claimId, initialSection }: { claimId: string; initialSection?: ClaimSection }) {
@@ -21,7 +22,10 @@ export default function ClaimWorkspace({ claimId, initialSection }: { claimId: s
     return () => abort.abort();
   }, []);
   return <>
-    <ClaimForm claimId={claimId} onSnapshot={setSnapshot} initialSection={initialSection} />
+    <div className="mx-auto grid w-full max-w-[100rem] min-w-0 gap-4 p-4 sm:p-6 xl:grid-cols-[minmax(0,1.35fr)_minmax(22rem,1fr)]">
+      <ClaimForm claimId={claimId} onSnapshot={setSnapshot} initialSection={initialSection} />
+      <ClaimConversation key={claimId} claimId={claimId} snapshot={snapshot} />
+    </div>
     <CallRequests claimId={claimId} snapshot={snapshot} />
     {roleError && <p role="alert" className="mx-auto max-w-4xl px-4 text-sm text-red-700">Link-management permissions could not be loaded: {roleError}. Reload to retry.</p>}
     <LinkManagement claimId={claimId} canManage={!!snapshot && canManageLinks} recipient={snapshot?.claim.contact_phone} />

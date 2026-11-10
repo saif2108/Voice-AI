@@ -10,7 +10,13 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session as SqlSession
 from sqlalchemy.orm import sessionmaker
 
-from xymphony_api.models import SessionRow, WorkerAssignmentRow, WorkerProcessRow, WorkerRow
+from xymphony_api.models import (
+    SessionRow,
+    TurnReceiptRow,
+    WorkerAssignmentRow,
+    WorkerProcessRow,
+    WorkerRow,
+)
 
 LEASE_SECONDS = 15
 
@@ -186,7 +192,26 @@ class WorkerCoordinator:
                 },
                 where=WorkerAssignmentRow.lease_expires_at <= now,
             ).returning(WorkerAssignmentRow.session_id)
-            return bool(sql.scalar(upsert) == session_id)
+            claimed = sql.scalar(upsert) == session_id
+            if claimed:
+                # The assignment fence is held in this transaction. Recover only
+                # reserved voice receipts; never expire an unrelated text turn or
+                # replay an uncertain business invocation after worker loss.
+                abandoned = sql.scalars(
+                    select(TurnReceiptRow)
+                    .where(
+                        TurnReceiptRow.session_id == session_id,
+                        TurnReceiptRow.project_id == worker.project_id,
+                        TurnReceiptRow.request_key.startswith("voice:"),
+                        TurnReceiptRow.status.in_(["accepted", "running"]),
+                    )
+                    .with_for_update()
+                )
+                for receipt in abandoned:
+                    receipt.status = "uncertain" if receipt.status == "running" else "cancelled"
+                    receipt.error_category = "voice_owner_replaced"
+                    receipt.updated_at = now
+            return bool(claimed)
 
     def heartbeat(self, worker_id: UUID, session_id: UUID, generation: int | None = None) -> bool:
         with self.factory.begin() as sql:

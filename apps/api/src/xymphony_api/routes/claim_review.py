@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from xymphony_api.claims.contracts import ExpectedClaim
 from xymphony_api.claims.evidence_files import MAX_BYTES, validate_file
+from xymphony_api.claims.intake import SubmitIntake
 from xymphony_api.claims.review import (
     ConfirmReview,
     EvidenceDecision,
@@ -208,6 +209,19 @@ def customer_export(
     body: ReviewExpected, key: Key, store: ClaimService = Depends(customer_service)
 ) -> dict[str, Any]:
     return ReviewService(store).request_export(customer_id(store), body, key)
+
+
+@public.post("/submit")
+def customer_submit(
+    body: SubmitIntake,
+    key: Key,
+    store: ClaimService = Depends(customer_service),
+) -> dict[str, Any]:
+    from xymphony_api.claims.customer_access import CustomerClaimService
+    from xymphony_api.claims.intake import CustomerIntake
+
+    assert isinstance(store, CustomerClaimService)
+    return CustomerIntake(store).submit(body, key)
 
 
 @staff.get("/exports/{export_id}")

@@ -16,6 +16,7 @@ from tests.unit.runtime.voice_helpers import make_voice_bridge, make_voice_runti
 
 from xymphony_contracts import CreateSessionRequest, EventType, MessageRole, SessionStatus
 from xymphony_contracts.llm import LLMRole
+from xymphony_contracts.session import Session
 from xymphony_contracts.stt import STTTranscriptChunk
 from xymphony_providers.fake_llm import FakeLLMProvider
 from xymphony_providers.fake_tts import FakeTTSProvider
@@ -28,6 +29,7 @@ from xymphony_runtime import (
     RuntimeInput,
 )
 from xymphony_runtime.conversation import message_text
+from xymphony_runtime.errors import VoiceExecutionRevoked
 from xymphony_runtime.input import RuntimeInputKind
 
 
@@ -73,6 +75,44 @@ def make_conversation_runtime(
         conversation_repository=resolved_conversation,
     )
     return runtime, resolved_sessions, resolved_conversation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason", ["paused", "ended", "connection_replaced", "access_revoked", "disabled"]
+)
+async def test_shutdown_after_execution_revocation_settles_without_lifecycle_write(reason):
+    class FencedSessions(InMemorySessionRepository):
+        revoked_reason: str | None = None
+
+        def update_session(self, session: Session) -> Session:
+            if self.revoked_reason:
+                raise VoiceExecutionRevoked(self.revoked_reason)
+            return super().update_session(session)
+
+    sessions = FencedSessions()
+    runtime, _, conversation = make_conversation_runtime(sessions=sessions)
+    await runtime.start()
+    saved = sessions.get_session(runtime.context.session_id)
+    assert saved is not None
+    sessions.revoked_reason = reason
+    await runtime.stop(reason="connection_detached")
+    assert not runtime.running
+    assert runtime.current_turn_id is None
+    assert sessions.get_session(saved.id) == saved
+    assert not conversation.list_messages(saved.id)
+    await runtime.stop(reason="connection_detached")  # Teardown is idempotent.
+
+
+@pytest.mark.asyncio
+async def test_execution_revocation_still_rejects_runtime_start():
+    class FencedSessions(InMemorySessionRepository):
+        def update_session(self, session: Session) -> Session:
+            raise VoiceExecutionRevoked("access_revoked")
+
+    runtime, _, _ = make_conversation_runtime(sessions=FencedSessions())
+    with pytest.raises(VoiceExecutionRevoked, match="access_revoked"):
+        await runtime.start()
 
 
 @pytest.mark.asyncio

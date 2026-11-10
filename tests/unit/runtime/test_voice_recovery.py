@@ -35,7 +35,9 @@ async def test_unexpected_llm_failure_does_not_poison_next_turn():
     await runtime.handle_input(RuntimeInput.text_input("first"))
     assert runtime.turns[0].state == RuntimeTurnLifecycleState.FAILED
     assert runtime.current_turn_id is None
-    assert next(
+    # An unknown SDK failure is not safe for automatic replay. A deliberate
+    # new turn remains possible after the failed turn has settled.
+    assert not next(
         event for event in runtime.admitted_events if event.type == EventType.ERROR
     ).payload.retryable
     for text in [
@@ -150,6 +152,7 @@ async def test_cancel_wakes_stt_waiting_for_audio_and_releases_stream():
     await runtime.handle_input(RuntimeInput.user_speech_started())
     await asyncio.sleep(0)
     await runtime.handle_input(RuntimeInput.cancel_turn())
+    await asyncio.gather(*tuple(runtime._settlement_tasks))
     assert provider.closed
     assert runtime._stt_tasks == {} and runtime._stt_cancel_tokens == {}
     await runtime.handle_input(RuntimeInput.user_speech_started())

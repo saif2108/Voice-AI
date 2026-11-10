@@ -29,3 +29,13 @@ class ContextBudgetExceededError(RuntimeError):
 
 class KnowledgeUnavailableError(RuntimeError):
     """Required knowledge could not be retrieved; no ungrounded answer is allowed."""
+
+
+class VoiceExecutionRevoked(PermissionError):
+    """Canonical voice ownership ended; never permission to continue or retry work."""
+
+    def __init__(self, reason: str) -> None:
+        if reason not in {"paused", "ended", "connection_replaced", "access_revoked", "disabled"}:
+            raise ValueError("Invalid voice revocation reason")
+        self.reason = reason
+        super().__init__(reason)

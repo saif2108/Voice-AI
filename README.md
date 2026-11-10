@@ -6,6 +6,19 @@ Voice-first. Text complementary. Provider-agnostic. Runtime-centric.
 
 This repository is **not** an insurance-agent app and **not** a single-vendor voice demo.
 
+Claims is an integrated workspace feature of this platform: staff use the **Claims**
+navigation entry, while customers use claim-scoped secure links and the existing
+voice/form workflow. These share the main API and database, not an acceptance fixture.
+
+For local HTTP startup, configure ignored `.env.local` from `.env.local.example`.
+For production, use `.env.production` and explicitly pass `-EnvironmentFile .env.production`.
+The wrapper prefers `.env.local` when present; production validation remains strict.
+For supervised application startup,
+then run `./scripts/application.ps1 start` from PowerShell. Stop with
+`./scripts/application.ps1 stop` (data volumes are retained). See
+[complete stack configuration and prerequisites](docs/operations.md#complete-application-stack),
+including LiveKit networking, published agent mapping and customer origins.
+
 ---
 
 ## Current status

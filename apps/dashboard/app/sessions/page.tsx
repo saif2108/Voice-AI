@@ -1,13 +1,12 @@
 "use client";
 
-import { getProjectId, pagedItems } from "../lib/api";
+import { API_BASE_URL, getProjectId, pagedItems } from "../lib/api";
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { MessageSquare, Search, ArrowUpRight } from "lucide-react";
 import DashboardShell from "../components/dashboard-shell";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 
 interface SessionInfo {
   id: string;
@@ -25,6 +24,7 @@ interface SessionInfo {
 interface PersistedMessage {
   id: string;
   role: string;
+  status?: string;
   parts: { type: string; payload: Record<string, unknown>; metadata?: Record<string, unknown> }[];
 }
 
@@ -58,7 +58,7 @@ function textFromMessage(message: PersistedMessage): string {
 export default function SessionsPage() {
   const [sessionInput, setSessionInput] = useState("");
   const [selectedSession, setSelectedSession] = useState<SessionInfo | null>(null);
-  const [messages, setMessages] = useState<Array<{ id: string; role: string; content: string; tools: ToolExchange[] }>>([]);
+  const [messages, setMessages] = useState<Array<{ id: string; role: string; content: string; tools: ToolExchange[]; interrupted?: boolean }>>([]);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [workflowRuns, setWorkflowRuns] = useState<WorkflowRun[]>([]);
   const [listLoading, setListLoading] = useState(true);
@@ -108,6 +108,7 @@ export default function SessionsPage() {
           id: message.id,
           role: message.role,
           content: textFromMessage(message),
+          interrupted: message.status === "interrupted",
           tools: toolsFromMessage(message),
         })));
       }
@@ -273,6 +274,7 @@ export default function SessionsPage() {
                         {m.role}
                       </div>
                       <p className="leading-relaxed text-neutral-800 whitespace-pre-wrap">
+                        {m.interrupted && <span className="mb-2 block text-xs font-medium">Interrupted delivery — generated text may not have been heard.</span>}
                         {m.content}
                       </p>
                       {m.tools.map((tool, index) => (

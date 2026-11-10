@@ -29,20 +29,14 @@ const { default: ClaimForm } = await import("../claims/components/claim-form.tsx
 const { default: ClaimAccess } = await import("../claims/access/page.tsx");
 const claim = "11111111-1111-4111-8111-111111111111";
 
-test("production customer panel has a disabled Start Claim and honest controls with no microphone or request side effects", () => {
+test("customer panel waits for authenticated voice status and has no render-time microphone or request side effects", () => {
   const previous = globalThis.fetch;
   let requests = 0;
   globalThis.fetch = () => { requests++; throw new Error("Rendering cannot start voice"); };
   try {
     const html = renderToStaticMarkup(React.createElement(CustomerConversation, { claimId: claim, eligible: true, onReview() {}, onActiveChanged() {} }));
-    assert.match(html, /disabled=""[^>]*>Start Claim<\/button>/);
-    assert.match(html, /Browser voice assistance is not available for secure claim links yet/);
-    assert.match(html, /Microphone off/); assert.match(html, /Audio not playing/);
-    assert.match(html, /No transcript is available/);
-    assert.match(html, /disabled=""[^>]*>Interrupt response/);
-    assert.match(html, /disabled=""[^>]*>Pause/); assert.match(html, /disabled=""[^>]*>End session/);
-    assert.match(html, /Review saved claim/); assert.match(html, /privacy and controls/);
-    assert.doesNotMatch(html, /LiveKit|WebRTC|STT|TTS|synthetic detail|listening —/i);
+    assert.match(html, /Loading saved conversation/);
+    assert.doesNotMatch(html, /Start Claim|Resume conversation|voice-token|synthetic detail|listening —/i);
     assert.equal(requests, 0);
   } finally { globalThis.fetch = previous; }
 });
@@ -62,9 +56,8 @@ test("link entry cannot navigate to an unauthenticated claim before reading its 
   assert.match(html, /Checking your secure link/);
   assert.doesNotMatch(html, /href="\/claims\/current"|Resume my saved claim|How to request a new link/);
 });
-test("a read-only claim cannot start voice even if an adapter is supplied", () => {
-  let opened = 0;
-  const html = renderToStaticMarkup(React.createElement(CustomerConversation, { claimId: claim, eligible: false, onReview() {}, onActiveChanged() {}, adapter: { async open() { opened++; throw new Error("not eligible"); } } }));
-  assert.match(html, /currently read-only/); assert.match(html, /disabled=""[^>]*>Start Claim<\/button>/);
-  assert.equal(opened, 0);
+test("a read-only customer claim is clearly labelled before voice status resolves", () => {
+  const html = renderToStaticMarkup(React.createElement(CustomerConversation, { claimId: claim, eligible: false, onReview() {}, onActiveChanged() {} }));
+  assert.match(html, /currently read-only/);
+  assert.doesNotMatch(html, /Start Claim|Resume conversation|voice-token/);
 });

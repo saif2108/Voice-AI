@@ -135,6 +135,7 @@ async def test_sdk_callback_error_reaches_runtime_and_closes_stream(monkeypatch,
         def __init__(self, *args, **kwargs):
             self.handlers = {}
             self.closed = False
+            self._websocket = None
             clients.append(self)
 
         def on(self, event, callback):

@@ -357,7 +357,9 @@ def runtime_configs_from_version(
                 **version.tts.params,
                 "language_code": (
                     version.locale if "-" in version.locale else version.locale + "-IN"
-                ) if version.tts.provider_key == "sarvam" else version.locale.split("-")[0].lower(),
+                )
+                if version.tts.provider_key == "sarvam"
+                else version.locale.split("-")[0].lower(),
             },
         ),
     )
@@ -369,6 +371,7 @@ def create_providers_from_version(
     llm_provider: LLMProvider | None = None,
     stt_provider: STTProvider | None = None,
     tts_provider: TTSProvider | None = None,
+    provider_policy: Callable[[], None] | None = None,
 ) -> tuple[LLMProvider, STTProvider, TTSProvider]:
     llm_config, stt_config, tts_config = runtime_configs_from_version(version)
     resolved_llm = llm_provider or create_llm_provider(
@@ -394,7 +397,13 @@ def create_providers_from_version(
     )
     from xymphony_api.provider_admission import admitted
 
-    return admitted(resolved_llm), admitted(resolved_stt), admitted(resolved_tts)
+    if provider_policy is None:
+        return admitted(resolved_llm), admitted(resolved_stt), admitted(resolved_tts)
+    return (
+        admitted(resolved_llm, policy=provider_policy),
+        admitted(resolved_stt, policy=provider_policy),
+        admitted(resolved_tts, policy=provider_policy),
+    )
 
 
 def build_voice_worker(
@@ -413,11 +422,13 @@ def build_voice_worker(
     workflow_graph: WorkflowGraph | None = None,
     workflow_run_store: WorkflowRunStore | None = None,
     execution_guard: Callable[[], Awaitable[None]] | None = None,
+    audio_execution_guard: Callable[[], Awaitable[None]] | None = None,
     domain_context: Callable[[UUID], Awaitable[LLMMessage]] | None = None,
     turn_boundary: TurnBoundary | None = None,
     context_manifest_recorder: ContextManifestRecorder | None = None,
     memory_store: MemoryStore | None = None,
     execution_control: ExecutionControl | None = None,
+    provider_policy: Callable[[], None] | None = None,
 ) -> VoiceWorkerComponents:
     if session.agent_version_id != agent_version.id:
         msg = "session is not pinned to the supplied agent version"
@@ -433,6 +444,7 @@ def build_voice_worker(
         llm_provider=llm_provider,
         stt_provider=stt_provider,
         tts_provider=tts_provider,
+        provider_policy=provider_policy,
     )
 
     resolved_tool_registry: ToolRegistry | None
@@ -513,6 +525,7 @@ def build_voice_worker(
         workflow_run_store=workflow_run_store,
         operation_recorder=PostgresOperationRecorder(get_session_factory(get_settings())),
         execution_guard=execution_guard,
+        audio_execution_guard=audio_execution_guard,
         domain_context=domain_context,
         turn_boundary=turn_boundary,
         context_manifest_recorder=context_manifest_recorder,
@@ -562,8 +575,15 @@ def build_voice_worker_from_db(
     tool_registry: ToolRegistry | None = None,
     guard: Guard | None = None,
     execution_guard: Callable[[], Awaitable[None]] | None = None,
+    audio_execution_guard: Callable[[], Awaitable[None]] | None = None,
+    cleanup_guard: Guard | None = None,
 ) -> VoiceWorkerComponents:
     session, agent_version = load_session_bundle(sql, session_id)
+    from xymphony_api.voice_policy import VoicePolicy
+
+    settings = get_settings()
+    policy = VoicePolicy(settings.voice_enabled, settings.livekit_configured)
+    policy.require_execution()
     ownership_guard = guard
 
     def autonomous_guard(write_sql: SqlSession) -> None:
@@ -581,15 +601,25 @@ def build_voice_worker_from_db(
         session_id=session.id,
         project_id=session.project_id,
         guard=guard,
-        cleanup_guard=ownership_guard,
+        cleanup_guard=cleanup_guard or ownership_guard,
+        voice=True,
     )
     session_repo = cast(
         SessionRepository,
-        ScopedSessionRepository(get_session_factory(get_settings()), ownership_guard),
+        ScopedSessionRepository(
+            get_session_factory(get_settings()),
+            ownership_guard,
+            expected_room=session.livekit_room,
+        ),
     )
     conversation_repo = cast(
         ConversationRepository,
-        ScopedConversationRepository(get_session_factory(get_settings()), guard, boundary.complete),
+        ScopedConversationRepository(
+            get_session_factory(get_settings()),
+            guard,
+            boundary.complete,
+            interrupted_guard=cleanup_guard or ownership_guard,
+        ),
     )
     summary_repo = cast(
         ConversationSummaryRepository,
@@ -668,7 +698,9 @@ def build_voice_worker_from_db(
         workflow_graph=workflow_graph,
         workflow_run_store=workflow_store,
         execution_guard=execution_guard,
+        audio_execution_guard=audio_execution_guard,
         turn_boundary=boundary,
+        provider_policy=policy.require_execution,
         execution_control=PostgresExecutionControl(
             get_session_factory(get_settings()),
             runtime_context_from_session(session),

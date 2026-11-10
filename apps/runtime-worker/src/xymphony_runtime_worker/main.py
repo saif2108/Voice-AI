@@ -16,7 +16,13 @@ from sqlalchemy.orm import Session as SqlSession
 
 from xymphony_api.config import Settings
 from xymphony_api.db import get_session_factory
-from xymphony_api.models import SessionRow, WorkerAssignmentRow, WorkflowRunRow
+from xymphony_api.models import (
+    SessionRow,
+    WorkerAssignmentRow,
+    WorkerProcessRow,
+    WorkerRow,
+    WorkflowRunRow,
+)
 from xymphony_api.repositories import AgentVersionKnowledgeBaseRepository
 from xymphony_api.text_turn import _embedding_provider
 from xymphony_api.worker_coordination import WorkerCoordinator
@@ -102,6 +108,9 @@ async def run_worker(
     process_id: UUID | None = None,
 ) -> None:
     settings = Settings()
+    from xymphony_api.voice_policy import VoicePolicy, browser_identity
+
+    VoicePolicy(settings.voice_enabled, settings.livekit_configured).require_execution()
     factory = get_session_factory(settings)
     coordinator = WorkerCoordinator(factory)
     worker_id: UUID | None = None
@@ -111,6 +120,9 @@ async def run_worker(
         assigned_session = sql.get(SessionRow, session_id)
         if assigned_session is None:
             raise ValueError("Session not found")
+        expected_room = assigned_session.livekit_room
+        if expected_room is None or (room is not None and room != expected_room):
+            raise PermissionError("stale_voice_connection")
         has_knowledge = bool(
             AgentVersionKnowledgeBaseRepository(sql).list_for_version(
                 agent_version_id=assigned_session.agent_version_id
@@ -136,23 +148,67 @@ async def run_worker(
 
         def guard(write_sql: SqlSession) -> None:
             assert worker_id is not None and generation is not None
+            assert_voice_execution(
+                write_sql, settings, worker_id, session_id, generation, expected_room
+            )
+
+        def cleanup_guard(write_sql: SqlSession) -> None:
+            # Only old turn receipts/interrupted audit records, never lifecycle or business writes.
+            assert worker_id is not None and generation is not None
             coordinator.assert_owner(write_sql, worker_id, session_id, generation)
 
+        def verify(*, audio_lease: bool = False) -> float:
+            with factory.begin() as check_sql:
+                from xymphony_api.telephony.handoff import assert_ai_control
+                from xymphony_api.telephony.repository import lock_scope
+
+                lock_scope(check_sql, project_id)
+                guard(check_sql)
+                assert_ai_control(check_sql, session_id)
+                if audio_lease:
+                    expires, now = check_sql.execute(
+                        select(
+                            func.least(
+                                WorkerAssignmentRow.lease_expires_at,
+                                WorkerRow.lease_expires_at,
+                                func.coalesce(
+                                    WorkerProcessRow.lease_expires_at,
+                                    WorkerAssignmentRow.lease_expires_at,
+                                ),
+                            ),
+                            func.clock_timestamp(),
+                        )
+                        .join(WorkerRow, WorkerRow.id == WorkerAssignmentRow.worker_id)
+                        .outerjoin(WorkerProcessRow, WorkerProcessRow.id == WorkerRow.process_id)
+                        .where(WorkerAssignmentRow.session_id == session_id)
+                    ).one()
+                    return max(0.0, float((expires - now).total_seconds()))
+            return 0.0
+
         async def execution_guard() -> None:
-            def verify() -> None:
-                with factory.begin() as check_sql:
-                    from xymphony_api.telephony.handoff import assert_ai_control
-                    from xymphony_api.telephony.repository import lock_scope
-
-                    lock_scope(check_sql, project_id)
-                    guard(check_sql)
-                    assert_ai_control(check_sql, session_id)
-
             await asyncio.to_thread(verify)
 
+        async def verify_audio() -> float:
+            return await asyncio.to_thread(verify, audio_lease=True)
+
         transport = LiveKitMediaTransport()
+        from xymphony_runtime.audio_grant import AudioOwnershipGrant
+
+        # A room rotates on browser takeover. A grant never authorizes another
+        # room/generation, and is never used for claim writes or telephone audio.
+        audio_guard = (
+            execution_guard
+            if assigned_session.channel == "telephony"
+            else AudioOwnershipGrant(verify_audio)
+        )
         components = build_voice_worker_from_db(
-            sql, session_id, transport=transport, guard=guard, execution_guard=execution_guard
+            sql,
+            session_id,
+            transport=transport,
+            guard=guard,
+            execution_guard=execution_guard,
+            audio_execution_guard=audio_guard,
+            cleanup_guard=cleanup_guard,
         )
         # Bootstrap materializes contracts; runtime persistence uses scoped adapters.
         # Release its read transaction before connecting or waiting on media/providers.
@@ -186,13 +242,19 @@ async def run_worker(
                 await asyncio.to_thread(ready)
 
             transport.on_media_ready(media_ready)
+        else:
+            browser = browser_identity(resolved_room)
+            if browser is None:
+                raise PermissionError("browser_connection_unowned")
+            expected_identity = browser
+            transport.require_browser_participant(browser)
         sql.commit()
         worker = LiveKitVoiceChannelAdapter(components.bridge)
         idle_task: asyncio.Task[None] | None = None
         assignment_task: asyncio.Task[None] | None = None
         greeting_task: asyncio.Task[None] | None = None
         fatal_call_error = asyncio.Event()
-        if expected_identity is not None:
+        if binding is not None:
             components.runtime.on_event(
                 lambda event: fatal_call_error.set() if event.type == EventType.ERROR else None
             )
@@ -242,9 +304,20 @@ async def run_worker(
                 assert worker_id is not None
                 from xymphony_api.telephony.handoff_jobs import yield_requested
 
-                with factory() as handoff_sql:
-                    handing_off = yield_requested(handoff_sql, session_id)
-                if handing_off:
+                def connection_current() -> bool:
+                    from xymphony_api.claims.intake import customer_voice_valid
+
+                    with factory() as check_sql:
+                        assigned = check_sql.get(SessionRow, session_id)
+                        return bool(
+                            assigned is not None
+                            and assigned.livekit_room == resolved_room
+                            and assigned.status in {"initializing", "active"}
+                            and customer_voice_valid(check_sql, session_id)
+                            and not yield_requested(check_sql, session_id)
+                        )
+
+                if not await asyncio.to_thread(connection_current):
                     await worker.shutdown()
                     return
                 if fatal_call_error.is_set():
@@ -263,22 +336,12 @@ async def run_worker(
                 ):
                     await worker.shutdown()
                     return
-                with factory() as check_sql:
-                    assigned = check_sql.get(SessionRow, session_id)
-                    if (
-                        assigned is None
-                        or assigned.livekit_room != resolved_room
-                        or assigned.status
-                        in {
-                            SessionStatus.PAUSED.value,
-                            SessionStatus.COMPLETED.value,
-                            SessionStatus.FAILED.value,
-                            SessionStatus.TERMINATED.value,
-                        }
-                    ):
-                        await worker.shutdown()
-                        return
-                if expected_identity and greeting_task is None and not components.runtime.turns:
+                if (
+                    binding is not None
+                    and expected_identity
+                    and greeting_task is None
+                    and not components.runtime.turns
+                ):
                     participant = transport.room.remote_participants.get(expected_identity)
                     if participant and transport.accepts_participant(participant):
                         from xymphony_api.telephony.readiness import claim_greeting
@@ -343,7 +406,7 @@ async def run_worker(
                     acknowledge_yield(handoff_sql, session_id, worker_id, generation)
             sql.rollback()
             if coordinator.owns(worker_id, session_id, generation):
-                guard(sql)
+                cleanup_guard(sql)
             current = sql.get(SessionRow, session_id, populate_existing=True, with_for_update=True)
             if (
                 current is not None
@@ -351,7 +414,7 @@ async def run_worker(
                 and worker_id is not None
                 and coordinator.owns(worker_id, session_id, generation)
             ):
-                guard(sql)
+                cleanup_guard(sql)
                 current.livekit_room = None
                 if current.status in {SessionStatus.ACTIVE.value, SessionStatus.INITIALIZING.value}:
                     current.status = SessionStatus.PAUSED.value
@@ -370,9 +433,42 @@ async def run_worker(
     )
 
 
+def assert_voice_execution(
+    sql: SqlSession,
+    settings: Settings,
+    worker_id: UUID,
+    session_id: UUID,
+    generation: int,
+    expected_room: str,
+) -> None:
+    from xymphony_api.claims.intake import customer_voice_valid
+    from xymphony_api.voice_policy import VoicePolicy
+    from xymphony_runtime.errors import VoiceExecutionRevoked
+
+    WorkerCoordinator.assert_owner(sql, worker_id, session_id, generation)
+    if not VoicePolicy(settings.voice_enabled, settings.livekit_configured).allowed:
+        raise VoiceExecutionRevoked("disabled")
+    current = sql.get(SessionRow, session_id, with_for_update=True, populate_existing=True)
+    if current is None:
+        raise VoiceExecutionRevoked("ended")
+    if current.status == "paused":
+        raise VoiceExecutionRevoked("paused")
+    if current.status not in {"initializing", "active"}:
+        raise VoiceExecutionRevoked("ended")
+    if current.livekit_room != expected_room:
+        raise VoiceExecutionRevoked("connection_replaced")
+    if not customer_voice_valid(sql, session_id):
+        raise VoiceExecutionRevoked("access_revoked")
+
+
 def pending_voice_sessions(limit: int = 10) -> list[tuple[UUID, str]]:
-    factory = get_session_factory(Settings())
-    with factory() as sql:
+    settings = Settings()
+    from xymphony_api.voice_policy import VoicePolicy, pending_expired
+
+    if not VoicePolicy(settings.voice_enabled, settings.livekit_configured).allowed:
+        return []
+    factory = get_session_factory(settings)
+    with factory.begin() as sql:
         rows = sql.execute(
             select(SessionRow.id, SessionRow.livekit_room)
             .where(
@@ -390,7 +486,39 @@ def pending_voice_sessions(limit: int = 10) -> list[tuple[UUID, str]]:
             .order_by(SessionRow.updated_at, SessionRow.id)
             .limit(limit)
         ).all()
-    return [(session_id, room) for session_id, room in rows if room]
+        pending: list[tuple[UUID, str]] = []
+        server_now = float(
+            sql.execute(select(func.extract("epoch", func.clock_timestamp()))).scalar_one()
+        )
+        for session_id, room in rows:
+            if not room:
+                continue
+            if pending_expired(room, server_now):
+                # Use the assignment lock too: expiry cannot race a successful claim.
+                sql.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                    {"key": str(session_id)},
+                )
+                current = sql.get(SessionRow, session_id, with_for_update=True)
+                active = sql.scalar(
+                    select(WorkerAssignmentRow.session_id).where(
+                        WorkerAssignmentRow.session_id == session_id,
+                        WorkerAssignmentRow.lease_expires_at > func.clock_timestamp(),
+                    )
+                )
+                if (
+                    current
+                    and current.livekit_room == room
+                    and current.status == "initializing"
+                    and not active
+                ):
+                    current.livekit_room = None
+                    current.status = "paused"
+                    current.error_code = "voice_assignment_timeout"
+                    current.updated_at = datetime.now(UTC)
+                    continue
+            pending.append((session_id, room))
+    return pending
 
 
 def mark_worker_failed(session_id: UUID, room: str) -> None:
@@ -484,8 +612,8 @@ async def serve_voice_sessions(*, poll_seconds: float = 2.0, idle_seconds: float
                 try:
                     task.result()
                 except Exception:
-                    logger.exception("voice_worker_failed", extra={"session_id": str(session_id)})
                     await asyncio.to_thread(mark_worker_failed, session_id, room)
+                    logger.exception("voice_worker_failed", extra={"session_id": str(session_id)})
 
             available = settings.voice_worker_capacity - len(tasks)
             if available <= 0:
@@ -612,8 +740,18 @@ async def serve_single_session(*, room: str | None, identity: str, session_id: U
 def main() -> None:
     from xymphony_api.logging import configure_logging
 
-    configure_logging(Settings().log_level)
+    startup_settings = Settings()
+    configure_logging(startup_settings.log_level)
+    logger.info(
+        "worker_voice_policy",
+        extra={
+            "voice_enabled": startup_settings.voice_enabled,
+            "livekit_configured": startup_settings.livekit_configured,
+            "sarvam_key_present": bool(os.getenv("SARVAM_API_KEY")),
+        },
+    )
     args = build_parser().parse_args()
+    exit_reason = "drained"
     try:
         if args.serve:
             asyncio.run(serve_voice_sessions())
@@ -622,10 +760,18 @@ def main() -> None:
             asyncio.run(
                 serve_single_session(room=args.room, identity=args.identity, session_id=session_id)
             )
+    except BaseException as exc:
+        exit_reason = type(exc).__name__
+        if isinstance(exc, Exception):
+            logger.error("voice_dispatcher_exit", extra={"exception_type": exit_reason})
+            raise SystemExit(1) from None
+        raise
     finally:
         from xymphony_api.db import reset_engine
         from xymphony_api.telemetry import shutdown
+        from xymphony_runtime_worker.health import record_current_exit
 
+        record_current_exit("voice", exit_reason)
         shutdown()
         reset_engine()
 

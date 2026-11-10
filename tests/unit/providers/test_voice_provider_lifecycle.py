@@ -104,6 +104,8 @@ async def test_real_sdk_error_message_reaches_normalized_capacity_error(monkeypa
     closed = []
 
     class Client:
+        _websocket = None
+
         def on(self, event, callback):
             handlers[event] = callback
 

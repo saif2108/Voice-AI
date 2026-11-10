@@ -1,6 +1,12 @@
 # Architecture — Xymphony Voice
 
-**Status:** Phase 0 (documentation only). No runtime is implemented in this repository yet.  
+**Status (2026-11-02):** Implemented modular monolith; acceptance is partial.
+The published `ac97b37` checkpoint contains the API, dashboard, runtime, RAG,
+PostgreSQL job workers, and authorized customer claim intake. See the
+[current acceptance report](manual-acceptance/local-acceptance-20261102.md)
+for the distinction between implementation, offline tests, local browser
+checks, and live/device acceptance. Older phase descriptions below are
+historical planning context, not the current implementation status.
 **Canonical terms:** [glossary.md](glossary.md)  
 **Deeper docs:** [runtime-design.md](runtime-design.md) · [event-model.md](event-model.md) · [data-model.md](data-model.md) · [security.md](security.md) · [deployment.md](deployment.md)
 
@@ -38,11 +44,21 @@ The **product core** is the **Xymphony Agent Runtime**. LiveKit moves audio. Pro
 
 **Intentionally not built now:** Kubernetes, microservices mesh, custom WebRTC, custom STT/TTS/LLM, Temporal, 20 provider SDKs, empty package explosion.
 
-**Chosen shape:** modular monolith (FastAPI control plane + runtime worker + ARQ worker + Next.js dashboard) in a monorepo ([ADR-005](decisions/ADR-005-monorepo.md)).
+**Chosen shape:** modular monolith (FastAPI control plane + runtime worker + PostgreSQL background-job worker + Next.js dashboard) in a monorepo ([ADR-005](decisions/ADR-005-monorepo.md)). ARQ/Redis were planning options; the current durable queue and admission leases use PostgreSQL. See [production-architecture.md](production-architecture.md).
 
 ---
 
 ## 3. Current repository state vs target
+
+The table in this section records the original September planning baseline.
+It is preserved for context. It does not describe the November repository:
+`apps/api`, `apps/dashboard`, `apps/runtime-worker`, the shared packages and
+tests exist. The current schema head is `0037_claim_handoffs`. Insurance
+claims now have persisted forms, revisions, customer-scoped access, review,
+evidence, exports, explicit intake submission, and gated voice integration.
+Submission enters the platform's review workflow; it is not insurer filing,
+approval or settlement. Live provider and physical microphone acceptance
+remain separate requirements even when automated tests pass.
 
 | Horizon | State |
 | --- | --- |
@@ -51,7 +67,7 @@ The **product core** is the **Xymphony Agent Runtime**. LiveKit moves audio. Pro
 | **Prototype 1** | Create agent, configure, select LLM + voice, realtime playground with barge-in. See [prototype-1.md](prototype-1.md). |
 | **Prototype 2 / Beta / V1 / Vision** | [roadmap.md](roadmap.md) |
 
-There is **no existing insurance POC in this repository**. If a sibling POC exists outside this repo, treat it as **reference only**. Do not copy its application architecture into this platform.
+At the original September planning baseline there was **no existing insurance POC in this repository**. The current claims implementation is part of the platform. If a sibling POC exists outside this repo, treat it as **reference only**. Do not copy its application architecture into this platform.
 
 ---
 

@@ -1,70 +1,74 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { Mic, MicOff, Volume2, ShieldCheck } from "lucide-react";
-import { conversationIsActive, createClaimConversation, initialConversationState, type CustomerVoiceAdapter, type ConversationPhase } from "../../lib/claim-conversation";
+import { useCallback, useEffect, useRef, useState } from "react";
+import VoiceSession from "../../components/voice-session";
+import { ClaimError, claimRequest } from "../../lib/claims";
 
-const labels: Record<ConversationPhase, string> = {
-  ready: "Ready to begin", connecting: "Connecting to your assistant…", listening: "Listening — speak naturally",
-  thinking: "Your assistant is thinking…", speaking: "Your assistant is speaking", interrupting: "Stopping the current response…",
-  pausing: "Pausing your conversation…", paused: "Conversation paused", reconnecting: "Reconnecting to your assistant…",
-  ending: "Ending your conversation…", ended: "Conversation ended", error: "Voice needs your attention",
-};
-const button = "min-h-11 rounded-lg border border-neutral-300 px-4 py-2 text-sm font-medium focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-45";
+type VoiceStatus = { session_id: string | null; status: string; settled?: boolean };
+type Message = { role: "user" | "assistant"; content: string };
 
-/** No staff VoiceSession fallback. Supply an adapter only after the customer
- * authorization, readiness and server-control contracts are implemented. */
-export default function CustomerConversation({ claimId, eligible, onReview, onActiveChanged, adapter, pending = false, canBegin }: {
-  claimId: string; eligible: boolean; onReview: () => void;
-  onActiveChanged: (active: boolean) => void; adapter?: CustomerVoiceAdapter;
-  pending?: boolean; canBegin?: () => boolean;
+export default function CustomerConversation({ claimId, onChanged, onReview, eligible = true, pending = false, canBegin, onActiveChanged }: {
+  claimId: string; onChanged: () => void; onReview: () => void;
+  eligible?: boolean; pending?: boolean; canBegin?: () => boolean; onActiveChanged?: (active: boolean) => void;
 }) {
-  const [state, setState] = useState(initialConversationState);
-  const controller = useRef<ReturnType<typeof createClaimConversation> | null>(null);
+  const [status, setStatus] = useState<VoiceStatus | null>(null);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [error, setError] = useState("");
+  const [creating, setCreating] = useState(false);
+  const newConversation = useRef<{ request_id: string; previous_session_id: string; authorize_new_conversation: true } | null>(null);
+  const creatingRef = useRef(false);
+  const [retry, setRetry] = useState(0);
+  const mounted = useRef(true);
+  const refreshing = useRef<{ signal?: AbortSignal } | null>(null);
+  const requestSequence = useRef(0);
+  const changed = useRef(onChanged);
+  useEffect(() => { changed.current = onChanged; }, [onChanged]);
+  const refresh = useCallback(async (signal?: AbortSignal) => {
+    if (refreshing.current && !refreshing.current.signal?.aborted) return;
+    const operation = { signal };
+    refreshing.current = operation;
+    const request = ++requestSequence.current;
+    try {
+      const next = await claimRequest<VoiceStatus>("/v1/customer/claim/voice", { signal }, true);
+      const history = await claimRequest<{ items: Message[] }>("/v1/customer/claim/voice/messages", { signal }, true);
+      if (mounted.current && !signal?.aborted && request === requestSequence.current) { setStatus(next); setMessages(history.items); setError(""); }
+    } catch (caught) {
+      if (mounted.current && !signal?.aborted && request === requestSequence.current && caught instanceof ClaimError && [401, 403].includes(caught.status)) { setStatus(null); setMessages([]); }
+      throw caught;
+    } finally { if (refreshing.current === operation) refreshing.current = null; }
+  }, []);
   useEffect(() => {
-    const active = createClaimConversation(claimId, adapter);
-    controller.current = active;
-    const publish = () => {
-      const next = active.getSnapshot();
-      onActiveChanged(conversationIsActive(next));
-      setState(next);
-    };
-    const unsubscribe = active.subscribe(publish);
-    // A fresh effect instance handles StrictMode replay without retaining a
-    // disposed connection controller or acquiring a microphone on mount.
-    queueMicrotask(() => { if (controller.current === active) publish(); });
-    const visibility = () => {
-      if (!document.hidden) return;
-      const phase = active.getSnapshot().phase;
-      if (["listening", "thinking", "speaking"].includes(phase)) void active.pause();
-      else if (phase === "connecting" || phase === "reconnecting") void active.end();
-    };
-    document.addEventListener("visibilitychange", visibility);
-    return () => { unsubscribe(); document.removeEventListener("visibilitychange", visibility); active.dispose(); if (controller.current === active) { controller.current = null; onActiveChanged(false); } };
-  }, [claimId, adapter, onActiveChanged]);
-  const available = !!adapter && eligible;
-  const running = ["listening", "thinking", "speaking"].includes(state.phase);
-  const hasSession = !!state.sessionId && state.phase !== "ended";
-  const resume = hasSession && ["paused", "error"].includes(state.phase);
-  return <aside className="min-w-0 space-y-5 rounded-2xl border border-neutral-200 bg-neutral-50 p-4 sm:p-6 lg:sticky lg:top-4" aria-labelledby="claim-assistant-heading">
-    <div><p className="text-xs font-medium uppercase tracking-wide text-neutral-500">Virtual claims assistant</p><h2 id="claim-assistant-heading" className="mt-1 text-xl font-semibold">Let’s record your claim</h2><p className="mt-2 text-sm text-neutral-600">When voice is available, speak naturally while your saved claim details appear alongside the conversation.</p></div>
-    {!adapter && <p id="claim-voice-availability" role="status" className="rounded-lg border border-amber-200 bg-white p-3 text-sm">Browser voice assistance is not available for secure claim links yet. Your microphone will stay off. You can enter and save your information in the Claim Form, then review it.</p>}
-    {!eligible && <p role="status" className="text-sm">This claim is currently read-only. Your claims operator can explain the next step.</p>}
-    <div className="rounded-xl border bg-white p-4">
-      <div className="flex items-center gap-3">{state.playbackActive ? <Volume2 aria-hidden="true" className="h-6 w-6 shrink-0" /> : state.microphoneActive ? <Mic aria-hidden="true" className="h-6 w-6 shrink-0" /> : <MicOff aria-hidden="true" className="h-6 w-6 shrink-0" />}<div role="status" aria-live="polite"><p className="font-medium">{adapter ? labels[state.phase] : "Voice unavailable"}</p><p className="mt-1 text-sm text-neutral-600">Microphone {state.microphoneActive ? "on" : "off"} · Audio {state.playbackActive ? "playing" : "not playing"}</p></div></div>
-      <p className="mt-3 text-sm text-neutral-600">Microphone permission is required for voice and is requested only when you start. No recording or transcript availability is promised here.</p>
-    </div>
-    {state.error && <p role="alert" className="rounded-lg border border-red-200 bg-white p-3 text-sm text-red-700">{state.error}</p>}
-    {(state.phase === "ready" || state.retryStartAllowed) && <button type="button" aria-describedby={!adapter ? "claim-voice-availability" : undefined} disabled={!available || pending} onClick={() => { if (!canBegin || canBegin()) void controller.current?.start(); }} className={`${button} w-full bg-neutral-950 text-white`}>{state.retryStartAllowed ? "Try Start Claim again" : "Start Claim"}</button>}
-    <div className="grid grid-cols-2 gap-2">
-      <button type="button" disabled={!available || !["thinking", "speaking"].includes(state.phase)} onClick={() => void controller.current?.interrupt()} className={`${button} col-span-2`}>Interrupt response</button>
-      <button type="button" disabled={!available || (!running && !resume)} onClick={() => { if (resume) void controller.current?.resume(); else void controller.current?.pause(); }} className={button}>{resume ? state.phase === "paused" ? "Resume" : "Reconnect" : "Pause"}</button>
-      <button type="button" disabled={!adapter || (!hasSession && state.phase !== "connecting") || ["ending", "ended"].includes(state.phase)} onClick={() => void controller.current?.end()} className={`${button} text-red-700`}>{state.phase === "connecting" ? "Cancel connection" : "End session"}</button>
-    </div>
-    {state.phase === "paused" && <p role="status" className="text-sm">Your microphone and assistant audio are off. Saved claim progress is preserved. Select Resume when you are ready.</p>}
-    {state.phase === "ended" && <p role="status" className="text-sm">Your voice interaction has ended. Review your saved information before confirming. Ending voice does not submit a claim.</p>}
-    <button type="button" onClick={onReview} className={`${button} w-full bg-white`}>Review saved claim</button>
-    <section aria-labelledby="claim-transcript-heading"><h3 id="claim-transcript-heading" className="text-sm font-semibold">Conversation transcript</h3><p className="mt-1 text-xs text-neutral-500">Text appears only when supplied by the voice service. Assistant text alone does not confirm that audio was heard.</p><div role="log" aria-label="Conversation transcript" aria-live="polite" className="mt-3 max-h-72 space-y-3 overflow-y-auto overscroll-contain break-words">{state.transcript.length ? state.transcript.map((line) => <div key={line.id} className="rounded-lg border bg-white p-3 text-sm"><p className="font-medium">{line.speaker === "customer" ? "You" : "Assistant"}{!line.final && " · In progress"}</p><p className="mt-1 whitespace-pre-wrap">{line.text}</p></div>) : <p className="text-sm text-neutral-600">No transcript is available.</p>}</div></section>
-    <details className="text-sm"><summary className="min-h-11 cursor-pointer py-2 font-medium"><ShieldCheck aria-hidden="true" className="mr-2 inline h-4 w-4" />Your privacy and controls</summary><p className="mt-2 text-neutral-600">Keep your secure link private. Saved details and evidence are available to authorized claims staff. Microphone access is optional while voice is unavailable. Use the explicit controls when voice is supported; spoken pause, resume and end commands are not available yet.</p></details>
-  </aside>;
+    mounted.current = true;
+    const abort = new AbortController();
+    void refresh(abort.signal).catch((caught: Error) => { if (!abort.signal.aborted) setError(caught.message); });
+    return () => { mounted.current = false; abort.abort(); };
+  }, [claimId, refresh, retry]);
+  async function beginNextConversation() {
+    if (creatingRef.current || status?.status !== "completed" || status.settled === false || !status.session_id) return;
+    creatingRef.current = true; setCreating(true); setError("");
+    // Keep the same receipt after an uncertain response; never create a duplicate intake.
+    newConversation.current ??= { request_id: crypto.randomUUID(), previous_session_id: status.session_id, authorize_new_conversation: true };
+    try {
+      await claimRequest("/v1/customer/claim/voice-new", { method: "POST", headers: { "X-Claim-Context": claimId }, body: JSON.stringify(newConversation.current) }, true);
+      newConversation.current = null;
+      if (mounted.current) await refresh();
+    } catch (caught) {
+      if (caught instanceof ClaimError && caught.status < 500) newConversation.current = null;
+      if (mounted.current) setError(caught instanceof Error ? caught.message : "Could not prepare the next conversation. Your saved history is preserved.");
+    } finally { creatingRef.current = false; if (mounted.current) setCreating(false); }
+  }
+  const ended = status && ["completed", "failed", "terminated"].includes(status.status);
+  return <section aria-label="Claim conversation" className="space-y-4 rounded-xl border p-4">
+    <h2 className="text-xl font-semibold">Tell us what happened</h2>
+    <p className="text-sm">Speak naturally, interrupt to correct information, or edit the saved form below. Microphone permission is requested only when you start. Ending the conversation opens review and does not submit.</p>
+    {!eligible && <p role="status">This claim is currently read-only. Voice cannot be started for this claim; saved conversation history remains available.</p>}
+    {error && <p role="alert">{error} <button className="min-h-10 underline" onClick={() => setRetry((value) => value + 1)}>Reload saved conversation</button></p>}
+    {!status && !error && <p role="status">Loading saved conversation…</p>}
+    {status && (ended ? <div>{status.settled === false ? <><p role="status">The microphone is off. The voice worker is still stopping; please wait before review.</p><button className="min-h-11 underline" onClick={() => setRetry((value) => value + 1)}>Check conversation shutdown</button></> : <><p>Conversation ended. Your saved information is available for review.</p><button className="min-h-11 underline" onClick={onReview}>Review saved intake</button>{status.status === "completed" && <button disabled={creating} className="ml-3 min-h-11 underline disabled:opacity-40" onClick={() => void beginNextConversation()}>{creating ? "Preparing conversation…" : "Prepare another conversation"}</button>}<p className="text-sm">Preparing another conversation preserves history and does not start the microphone or submit your claim.</p></>}</div> :
+      <VoiceSession sessionId={status.session_id ?? ""} customerClaimId={claimId}
+        canStart={() => eligible && !pending && (!canBegin || canBegin())} onActiveChanged={onActiveChanged}
+        onEnded={() => { setStatus((old) => old ? { ...old, status: "completed" } : old); onReview(); }}
+        onConversationChanged={() => { changed.current(); void refresh().catch((caught: Error) => { if (mounted.current) setError(caught.message); }); }} />)}
+    {!!messages.length && <details open><summary>Saved conversation</summary><ol className="mt-3 space-y-3" aria-label="Saved conversation messages">{messages.map((message, index) => <li key={index} className="whitespace-pre-wrap break-words rounded border p-3"><strong>{message.role === "user" ? "You" : "Claims assistant"}: </strong>{message.content}</li>)}</ol></details>}
+  </section>;
 }

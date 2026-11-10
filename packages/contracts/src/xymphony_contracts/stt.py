@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from enum import StrEnum
 from typing import Protocol
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
@@ -31,6 +32,8 @@ class STTRequest(BaseModel):
     model: str = Field(min_length=1, max_length=256)
     language: str = Field(default="", max_length=32)
     params: dict[str, JsonValue] = Field(default_factory=dict)
+    session_id: UUID | None = None
+    turn_id: UUID | None = None
 
 
 class STTTranscriptChunk(BaseModel):

@@ -4,7 +4,6 @@ from collections.abc import Sequence
 
 from alembic import op
 
-
 revision: str = "0006_rag_embedding_dimension"
 down_revision: str | Sequence[str] | None = "0005_p4_knowledge_rag"
 branch_labels: str | Sequence[str] | None = None

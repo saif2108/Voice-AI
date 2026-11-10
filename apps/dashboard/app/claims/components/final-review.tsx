@@ -15,6 +15,7 @@ type Review = {
   evidence: Evidence[]; exports: Export[]; confirmation: { current: boolean; confirmed_at: string } | null;
   permissions: { can_confirm: boolean; can_upload: boolean; can_review: boolean; can_export: boolean };
   decision_history?: { evidence_id: string; revision: number; decision: string; rejection_code: string | null; actor: string; at: string }[];
+  submission?: { state: "submitted"; submitted_at: string; snapshot_digest: string; destination?: string } | null;
 };
 
 export default function FinalReview({ claimId, snapshot, dirty, operationGate, operationPending, onOperationPending, interactionActive = false, isInteractionActive, onReturnToForm }: { claimId?: string; snapshot: Snapshot; dirty: boolean; operationGate: ClaimOperationGate; operationPending: boolean; onOperationPending: (pending: boolean) => void; interactionActive?: boolean; isInteractionActive?: () => boolean; onReturnToForm?: () => void }) {
@@ -24,6 +25,7 @@ export default function FinalReview({ claimId, snapshot, dirty, operationGate, o
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
   const [attestedDigest, setAttestedDigest] = useState<string | null>(null);
   const requestSequence = useRef(0);
   const receipts = useRef(memoryOperationStorage());
@@ -45,12 +47,12 @@ export default function FinalReview({ claimId, snapshot, dirty, operationGate, o
   }, [load, snapshot.claim.revision, snapshot.watermark]);
 
   async function action(path: string, data: object) {
-    if ((interactionActive || isInteractionActive?.()) && ["/confirm", "/exports"].includes(path)) return;
+    if ((interactionActive || isInteractionActive?.()) && ["/confirm", "/exports", "/submit"].includes(path)) return;
     if (!review || !reviewMatchesCurrentSnapshot(review.snapshot, snapshot.claim, snapshot.form) || submitting.current || !operationGate.tryAcquire()) return;
     submitting.current = true;
     const abort = new AbortController(); mutation.current = abort;
     onOperationPending?.(true);
-    setBusy(true); setError(""); setNotice("");
+    setBusy(true); setBusyAction(path); setError(""); setNotice("");
     const storageKey = `claim-review:${snapshot.claim.claim_id}:${path}`;
     try {
       const pending = resolvePendingOperation(receipts.current, storageKey, JSON.stringify(data));
@@ -67,7 +69,7 @@ export default function FinalReview({ claimId, snapshot, dirty, operationGate, o
       if (caught instanceof ClaimError && caught.status >= 400 && caught.status < 500) clearPendingOperation(receipts.current, storageKey);
       setError((caught as Error).message);
       try { await load(abort.signal); } catch { if (mounted.current) setError(`${(caught as Error).message}. The saved review could not be refreshed; retry loading it before continuing.`); }
-    } finally { submitting.current = false; mutation.current = null; operationGate.release(); onOperationPending(false); if (mounted.current) setBusy(false); }
+    } finally { submitting.current = false; mutation.current = null; operationGate.release(); onOperationPending(false); if (mounted.current) { setBusy(false); setBusyAction(null); } }
   }
 
   async function upload(requirement: string, file: File | undefined, replaces?: Evidence) {
@@ -150,6 +152,12 @@ export default function FinalReview({ claimId, snapshot, dirty, operationGate, o
     {dirty && <p role="alert">You have unsaved field edits. Save or resolve them before confirming.</p>}
     {!review.ready && <div><p>Final confirmation is blocked:</p><ul>{review.blockers.map((b) => <li key={`${b.requirement_id}:${b.code}`}>{b.requirement_id}: {b.code}</li>)}</ul></div>}
     {review.confirmation && <p>{review.confirmation.current && matchesCurrentSnapshot ? "Current revision confirmed" : "Earlier confirmation is superseded or historical; review the current revision again"} · {review.confirmation.confirmed_at}</p>}
+    {customer && <section aria-label="Submit intake for review" className="space-y-3 rounded border p-4">
+      <h3 className="font-semibold">Submit your intake for claims review</h3>
+      <p>Submission sends the saved intake to your claims team. It does not file a claim with an insurer.</p>
+      {review.submission ? <p role="status">Intake submitted for claims review at {new Date(review.submission.submitted_at).toLocaleString()}. {review.submission.snapshot_digest !== review.snapshot_digest && "The submitted snapshot is preserved; the current record has since changed."}</p> :
+        <button type="button" className="min-h-11 rounded bg-neutral-900 px-4 text-white disabled:opacity-40" disabled={busy || operationPending || interactionActive || dirty || !matchesCurrentSnapshot || !review.ready || !review.confirmation?.current} onClick={() => void action("/submit", { ...revisions, snapshot_digest: review.snapshot_digest, text_version: "final-intake-accuracy-v1", authorize_submission: true })}>{busyAction === "/submit" ? "Submitting intake…" : "Submit intake for claims review"}</button>}
+    </section>}
     {customer && <><label className="block"><input type="checkbox" checked={attestedDigest === review.snapshot_digest} disabled={busy || operationPending || interactionActive || dirty || !matchesCurrentSnapshot || !review.permissions.can_confirm} onChange={(e) => setAttestedDigest(e.target.checked ? review.snapshot_digest : null)} /> I have reviewed this saved revision and confirm the intake information is accurate. This does not submit a claim to an insurer.</label><button className="rounded border p-2 disabled:opacity-40" disabled={busy || operationPending || interactionActive || dirty || !matchesCurrentSnapshot || attestedDigest !== review.snapshot_digest || !review.permissions.can_confirm} onClick={() => void action("/confirm", { ...revisions, snapshot_digest: review.snapshot_digest, text_version: "final-intake-accuracy-v1" })}>Confirm reviewed revision</button></>}
     <button className="rounded border p-2 disabled:opacity-40" disabled={busy || operationPending || interactionActive || dirty || !matchesCurrentSnapshot || !review.permissions.can_export || !review.confirmation?.current || !review.ready} onClick={() => void action("/exports", revisions)}>Generate intake summary PDF</button>
     {review.exports.map((item) => { const current = matchesCurrentSnapshot && item.current; return <div key={item.id}><p>PDF · Claim {item.claim_revision} / Form {item.form_revision} · {item.status} · {current ? "Current" : "Superseded or historical"}{item.error_code && ` · ${item.error_code}`}</p><button className="underline disabled:opacity-40" disabled={busy || operationPending || item.status !== "ready"} onClick={() => void download(`/exports/${item.id}/download`, `claim-summary-r${item.claim_revision}.pdf`)}>Download {current ? "current" : "historical"} PDF</button>{item.status === "failed" && current && <button className="ml-3 underline" disabled={busy || operationPending} onClick={() => void action("/exports", revisions)}>Retry PDF generation</button>}</div>; })}

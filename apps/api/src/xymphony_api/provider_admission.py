@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from hashlib import sha256
 from typing import Any, cast
 from uuid import uuid4
@@ -19,8 +19,9 @@ logger = logging.getLogger(__name__)
 
 
 class ProviderAdmission:
-    def __init__(self, provider: Any) -> None:
+    def __init__(self, provider: Any, policy: Callable[[], None] | None = None) -> None:
         self.provider = provider
+        self.policy = policy
         self.provider_key = provider.provider_key
         settings = get_settings()
         credential = os.getenv(self.provider_key.upper() + "_API_KEY", "")
@@ -29,6 +30,55 @@ class ProviderAdmission:
         self.deadline = settings.provider_deadline_seconds
         self.cooldown = settings.provider_cooldown_seconds
         self.factory = get_session_factory(settings)
+        self.session_start_limit = settings.assemblyai_session_starts_per_minute
+        self.session_start_account = (
+            "s"
+            + sha256(
+                ("assemblyai:session-starts:" + settings.assemblyai_session_start_scope).encode()
+            ).hexdigest()[:63]
+        )
+        if self.provider_key == "assemblyai" and hasattr(provider, "start_admission"):
+            provider.start_admission = self.admit_session_start
+            provider.cleanup_scope = settings.assemblyai_session_start_scope
+
+    def reserve_session_start(self) -> None:
+        """Rolling 60-second starts, shared across processes; never released on close."""
+        from xymphony_providers.assemblyai_stt import _event, _start_limit
+
+        # Non-hex prefix keeps start reservations distinguishable from concurrency leases.
+        account = getattr(self, "session_start_account", None) or (
+            "s" + sha256((self.account + ":session-starts").encode()).hexdigest()[:63]
+        )
+        retry_after = None
+        with self.factory.begin() as sql:
+            sql.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": account}
+            )
+            count, remaining = sql.execute(
+                text(
+                    "SELECT count(*), EXTRACT(EPOCH FROM min(expires_at)-clock_timestamp()) "
+                    "FROM provider_slots WHERE account=:key AND expires_at > clock_timestamp()"
+                ),
+                {"key": account},
+            ).one()
+            if count >= self.session_start_limit:
+                retry_after = float(remaining or 0)
+            else:
+                sql.execute(
+                    text(
+                        "INSERT INTO provider_slots (id, account, expires_at) "
+                        "VALUES (:id, :key, clock_timestamp() + interval '60 seconds')"
+                    ),
+                    {"id": str(uuid4()), "key": account},
+                )
+        _event("start_denied" if retry_after is not None else "start_admitted")
+        if retry_after is not None:
+            raise _start_limit(retry_after)
+
+    async def admit_session_start(self) -> None:
+        # A cancelled SQL thread can still reserve a slot. Conservatively keep it:
+        # the start may have reached the vendor; closing never refunds this budget.
+        await asyncio.to_thread(self.reserve_session_start)
 
     def acquire(self, token: str) -> None:
         with self.factory.begin() as sql:
@@ -93,17 +143,34 @@ class ProviderAdmission:
                 )
 
     async def _call(self, method: str, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        policy = getattr(self, "policy", None)
+        if policy is not None:
+            policy()
         token = str(uuid4())
-        await asyncio.to_thread(self.acquire, token)
+        acquisition = asyncio.create_task(asyncio.to_thread(self.acquire, token))
+        acquired = False
         limited = False
         iterator = None
         try:
+            try:
+                await asyncio.shield(acquisition)
+                acquired = True
+            except asyncio.CancelledError:
+                # A thread cannot be cancelled; wait for its bounded SQL operation
+                # before releasing, so a late INSERT cannot follow our DELETE.
+                await asyncio.shield(acquisition)
+                acquired = True
+                raise
             async with asyncio.timeout(self.deadline):
+                if policy is not None:
+                    policy()
                 iterator = getattr(self.provider, method)(*args, **kwargs)
                 async for chunk in iterator:
                     yield chunk
         except ProviderError as exc:
-            limited = exc.code == ProviderErrorCode.RATE_LIMIT
+            limited = exc.code == ProviderErrorCode.RATE_LIMIT and not (
+                exc.category == "session_start_rate" and exc.retry_after_seconds is not None
+            )
             if limited:
                 from xymphony_api.metrics_state import rejection
 
@@ -127,7 +194,16 @@ class ProviderAdmission:
             # A release failure is safe: the finite lease expires. It must
             # never replace the actual provider error or completed output.
             try:
-                await asyncio.to_thread(self.release, token, rate_limited=limited)
+                if acquired and getattr(
+                    getattr(self, "provider", None), "has_pending_cleanup", False
+                ):
+                    # Unknown socket closure is not a released concurrency resource.
+                    # Keep the conservative finite lease; process death cannot leak it forever.
+                    logger.warning(
+                        "provider_slot_quarantined", extra={"provider_key": self.provider_key}
+                    )
+                elif acquired:
+                    await asyncio.to_thread(self.release, token, rate_limited=limited)
             except Exception:
                 logger.warning(
                     "provider_slot_release_failed", extra={"provider_key": self.provider_key}
@@ -146,13 +222,17 @@ class ProviderAdmission:
             return None
         return cast(TTSOutputAudioFrame | None, resolver(audio_ref))
 
+    def speech_profile(self, request: Any) -> dict[str, str | float | int]:
+        profile = getattr(self.provider, "speech_profile", None)
+        return cast(dict[str, str | float | int], profile(request)) if callable(profile) else {}
+
     async def aclose(self) -> None:
         close = getattr(self.provider, "aclose", None)
         if close is not None:
             await close()
 
 
-def admitted(provider: Any) -> Any:
+def admitted(provider: Any, *, policy: Callable[[], None] | None = None) -> Any:
     # Test adapters are explicitly injected; production providers are always
     # admitted across HTTP, evaluations and voice processes.
     if provider.provider_key in {"groq", "openai", "assemblyai", "elevenlabs", "sarvam"}:
@@ -172,5 +252,5 @@ def admitted(provider: Any) -> Any:
                 provider_key=provider.provider_key,
                 retryable=False,
             )
-        return ProviderAdmission(provider)
+        return ProviderAdmission(provider, policy)
     return provider
