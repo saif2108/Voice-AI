@@ -14,6 +14,7 @@ from xymphony_contracts.llm import (
     ProviderError,
     ProviderErrorCode,
 )
+from xymphony_contracts.usage import Usage
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,7 @@ class FakeLLMResponse:
     finish_reason: str | None = None
     fail_with: ProviderError | None = None
     delay_seconds: float = 0.0
+    usage: Usage | None = None
 
 
 class FakeLLMProvider:
@@ -81,6 +83,7 @@ class FakeLLMProvider:
                     delta="",
                     finish_reason=terminal_finish_reason,
                     tool_calls=tool_calls,
+                    usage=resp.usage,
                 )
                 return
 
@@ -102,6 +105,7 @@ class FakeLLMProvider:
                     delta=delta,
                     finish_reason=chunk_finish_reason,
                     tool_calls=chunk_tool_calls,
+                    usage=resp.usage if is_last else None,
                 )
             return
 

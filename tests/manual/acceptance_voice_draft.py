@@ -26,6 +26,9 @@ def prepare_voice_draft(sql, project_id):
             {
                 "instructions": "Collect only fictional claim details, one question at a time. "
                 "Use propose_claim_fields for extracted values, never mark them confirmed. "
+                "Convert clear exact incident dates, including ordinal dates, to canonical "
+                "YYYY-MM-DD; ask about approximate or ambiguous dates instead of guessing. "
+                "The server validates dates independently. "
                 "Respect canonical saved answers and customer corrections. Ask only for "
                 "missing applicable information. Never submit or promise insurer coverage.",
                 "llm": {
@@ -47,6 +50,18 @@ def prepare_voice_draft(sql, project_id):
                     },
                 },
                 "tools": [{"tool_name": "propose_claim_fields", "enabled": True}],
+                "intelligence": {
+                    "context": {
+                        "context_window_tokens": 32768,
+                        "max_input_tokens": 24576,
+                        "output_reserve_tokens": 4096,
+                    },
+                    "execution": {
+                        "tools": [
+                            {"tool_name": "propose_claim_fields", "risk": "write"}
+                        ]
+                    }
+                },
             }
         ),
     )

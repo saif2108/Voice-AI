@@ -61,6 +61,7 @@ export default function CustomerConversation({ claimId, onChanged, onReview, eli
   return <section aria-label="Claim conversation" className="space-y-4 rounded-xl border p-4">
     <h2 className="text-xl font-semibold">Tell us what happened</h2>
     <p className="text-sm">Speak naturally, interrupt to correct information, or edit the saved form below. Microphone permission is requested only when you start. Ending the conversation opens review and does not submit.</p>
+    <p className="text-sm">Human assistance is not available through browser voice. You can stop and continue using the claim form.</p>
     {!eligible && <p role="status">This claim is currently read-only. Voice cannot be started for this claim; saved conversation history remains available.</p>}
     {error && <p role="alert">{error} <button className="min-h-10 underline" onClick={() => setRetry((value) => value + 1)}>Reload saved conversation</button></p>}
     {!status && !error && <p role="status">Loading saved conversation…</p>}

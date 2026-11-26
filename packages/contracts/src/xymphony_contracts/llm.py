@@ -64,6 +64,8 @@ class LLMRequest(BaseModel):
 
     provider_key: str = Field(min_length=1, max_length=64)
     model: str = Field(min_length=1, max_length=256)
+    # Local correlation metadata. Provider adapters must never serialize it upstream.
+    correlation_id: str | None = Field(default=None, max_length=128)
     messages: tuple[LLMMessage, ...]
     system: str = Field(default="", max_length=32_000)
     params: dict[str, JsonValue] = Field(default_factory=dict)
@@ -79,6 +81,8 @@ class LLMStreamChunk(BaseModel):
     delta: str
     finish_reason: str | None = Field(default=None, max_length=64)
     tool_calls: tuple[LLMToolCall, ...] = ()
+    # Present only when the provider reports final request usage metadata.
+    usage: Usage | None = None
 
 
 class LLMResponse(BaseModel):

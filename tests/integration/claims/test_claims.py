@@ -362,10 +362,7 @@ def test_future_preference_is_not_a_scheduled_call(client, project_id):
 def test_schema_immutability_and_upgrade_preservation(client, project_id, test_engine):
     result = register(client, project_id).json()
     with test_engine.connect() as sql:
-        assert (
-            sql.scalar(text("SELECT version_num FROM alembic_version"))
-            == "0037_claim_handoffs"
-        )
+        assert sql.scalar(text("SELECT version_num FROM alembic_version")) == "0038_local_access"
         assert (
             sql.scalar(
                 text("SELECT count(*) FROM organizations WHERE slug='claims-upgrade-baseline'")

@@ -40,6 +40,8 @@ services:
       postgres: {condition: service_healthy}
   api:
     <<: *python
+    environment:
+      LOCAL_CUSTOMER_LINK_ISSUANCE_ENABLED: ${LOCAL_CUSTOMER_LINK_ISSUANCE_ENABLED:-false}
     ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
     depends_on:
       migrate: {condition: service_completed_successfully}

@@ -37,6 +37,7 @@ _GROQ_PROVIDER_KEY = "groq"
 _GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 logger = logging.getLogger(__name__)
 _TOOL_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_SAFE_REQUEST_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _SEQUENTIAL_MODELS = {"openai/gpt-oss-20b", "openai/gpt-oss-120b", "openai/gpt-oss-safeguard-20b"}
 _REASONING_MODELS = {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}
 
@@ -175,12 +176,19 @@ class _ToolCallCollector:
     """Collects all tool-call accumulators across streamed chunks."""
 
     _accumulators: dict[int, _ToolCallAccumulator] = field(default_factory=dict)
+    delta_count: int = 0
 
     def feed_delta(self, tool_call_delta: Any) -> None:
         """Process one tool-call delta from a Groq streamed chunk."""
-        index: int = getattr(tool_call_delta, "index", 0)
-        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < 16:
+        raw_index = getattr(tool_call_delta, "index", None)
+        if (
+            isinstance(raw_index, bool)
+            or not isinstance(raw_index, int)
+            or not 0 <= raw_index < 16
+        ):
             raise _invalid_tool_call()
+        index = raw_index
+        self.delta_count += 1
         acc = self._accumulators.get(index)
         if acc is None:
             acc = _ToolCallAccumulator()
@@ -229,6 +237,8 @@ class _ToolCallCollector:
                     arguments=acc.arguments,
                 )
             )
+        if len({call.id for call in result}) != len(result):
+            raise _invalid_tool_call()
         return tuple(result)
 
     @property
@@ -335,6 +345,7 @@ class GroqLLMProvider:
                 extra={
                     "provider_key": _GROQ_PROVIDER_KEY,
                     "model": kwargs["model"],
+                    "correlation_id": request.correlation_id,
                     "state": "sequential_tools"
                     if kwargs.get("parallel_tool_calls") is False
                     else "model_default_tools",
@@ -352,6 +363,7 @@ class GroqLLMProvider:
         has_answer = False
         reasoning_chars = 0
         completion_tokens = None
+        reported_usage: Usage | None = None
         terminal_seen = False
         try:
             stream = await self._client.chat.completions.create(**kwargs)
@@ -366,6 +378,11 @@ class GroqLLMProvider:
                         if isinstance(extra, dict)
                         else getattr(extra, "usage", None)
                     )
+                candidate_usage = usage_from_groq(usage)
+                if candidate_usage is not None:
+                    # Groq streams usage in a terminal usage-only chunk. Retain
+                    # one snapshot and emit it once after the stream completes.
+                    reported_usage = candidate_usage
                 count = (
                     usage.get("completion_tokens")
                     if isinstance(usage, dict)
@@ -418,7 +435,11 @@ class GroqLLMProvider:
                             "groq_tool_calls_assembled",
                             extra={
                                 "provider_key": _GROQ_PROVIDER_KEY,
+                                "model": kwargs["model"],
+                                "correlation_id": request.correlation_id,
                                 "stream_finish_reason": finish_reason,
+                                "tool_call_delta_count": tool_collector.delta_count,
+                                "argument_parsing_completed": True,
                                 "runtime_dispatch_began": False,
                                 "tool_diagnostics": _tool_failure_diagnostics(
                                     request, tool_collector, None
@@ -435,6 +456,14 @@ class GroqLLMProvider:
                 elif delta_tool_calls and not delta and not finish_reason:
                     # Tool-call-only delta chunk (no text, no finish) — continue accumulating
                     continue
+            if not cancel.cancelled and not terminal_seen:
+                raise ProviderError(
+                    code=ProviderErrorCode.PROVIDER,
+                    provider_key=_GROQ_PROVIDER_KEY,
+                    category="incomplete_stream",
+                    message="The model stream ended before a complete response was received.",
+                    retryable=False,
+                )
             if tool_collector.has_tool_calls and not tool_calls_completed:
                 raise _invalid_tool_call()
             if not cancel.cancelled and (
@@ -447,6 +476,8 @@ class GroqLLMProvider:
                     message="The model did not return a complete answer or tool call.",
                     retryable=False,
                 )
+            if reported_usage is not None and not cancel.cancelled:
+                yield LLMStreamChunk(delta="", usage=reported_usage)
         except CancelledError:
             stream_cancelled = True
             raise
@@ -459,7 +490,7 @@ class GroqLLMProvider:
                 )
             diagnostics = _tool_failure_diagnostics(request, tool_collector, exc)
             vendor_code = getattr(exc, "code", None)
-            safe_code = (
+            safe_code: str | int | None = (
                 vendor_code
                 if isinstance(vendor_code, str)
                 and vendor_code
@@ -472,23 +503,50 @@ class GroqLLMProvider:
                     "context_length_exceeded",
                     "server_error",
                 }
-                else getattr(exc, "status_code", None)
+                else None
+            )
+            raw_status = getattr(exc, "status_code", None)
+            provider_status = (
+                raw_status if isinstance(raw_status, int) and 100 <= raw_status <= 599 else None
+            )
+            if safe_code is None:
+                safe_code = provider_status
+            raw_request_id = getattr(exc, "request_id", None)
+            provider_request_id = (
+                raw_request_id
+                if isinstance(raw_request_id, str) and _SAFE_REQUEST_ID.fullmatch(raw_request_id)
+                else None
+            )
+            raw_type = getattr(exc, "type", None)
+            provider_error_type = (
+                raw_type
+                if isinstance(raw_type, str)
+                and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", raw_type)
+                else type(exc).__name__
             )
             logger.warning(
                 "groq_stream_failed",
                 extra={
                     "provider_key": _GROQ_PROVIDER_KEY,
+                    "model": kwargs["model"],
+                    "correlation_id": request.correlation_id,
                     "code": normalized.code.value,
                     "exception_type": type(exc).__name__,
+                    "provider_error_type": provider_error_type,
                     "cause_code": safe_code,
                     "failure_category": normalized.category,
-                    "status": normalized.status,
+                    "status": normalized.status or provider_status,
+                    "provider_request_id": provider_request_id,
                     "retryable": normalized.retryable,
                     "retry_after_seconds": normalized.retry_after_seconds,
                     "stream_finish_reason": finish_reason
                     if finish_reason in {"stop", "length", "tool_calls", "content_filter"}
                     else None,
                     "runtime_dispatch_began": False,
+                    "tool_calls_present": tool_collector.has_tool_calls or bool(diagnostics),
+                    "tool_call_delta_count": tool_collector.delta_count,
+                    "argument_parsing_completed": bool(diagnostics)
+                    and all(item.get("argument_json_complete") is True for item in diagnostics),
                     "tool_diagnostics": diagnostics,
                 },
             )
@@ -499,6 +557,10 @@ class GroqLLMProvider:
                 extra={
                     "provider_key": _GROQ_PROVIDER_KEY,
                     "model": kwargs["model"],
+                    "correlation_id": request.correlation_id,
+                    "tool_calls_present": tool_collector.has_tool_calls,
+                    "tool_call_delta_count": tool_collector.delta_count,
+                    "argument_parsing_completed": tool_calls_completed,
                     "stream_finish_reason": finish_reason
                     if finish_reason in {"stop", "length", "tool_calls", "content_filter"}
                     else None,
@@ -637,8 +699,19 @@ def _normalize_groq_error(exc: Exception) -> ProviderError:
 def usage_from_groq(usage: Any) -> Usage | None:
     if usage is None:
         return None
-    prompt = getattr(usage, "prompt_tokens", None)
-    completion = getattr(usage, "completion_tokens", None)
-    if prompt is None or completion is None:
+    if isinstance(usage, dict):
+        prompt = usage.get("prompt_tokens")
+        completion = usage.get("completion_tokens")
+    else:
+        prompt = getattr(usage, "prompt_tokens", None)
+        completion = getattr(usage, "completion_tokens", None)
+    if (
+        isinstance(prompt, bool)
+        or not isinstance(prompt, int)
+        or isinstance(completion, bool)
+        or not isinstance(completion, int)
+        or prompt < 0
+        or completion < 0
+    ):
         return None
-    return Usage(input_units=int(prompt), output_units=int(completion), unit=UsageUnit.TOKENS)
+    return Usage(input_units=prompt, output_units=completion, unit=UsageUnit.TOKENS)

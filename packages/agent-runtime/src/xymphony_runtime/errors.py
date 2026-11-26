@@ -26,6 +26,11 @@ class StaleTurnEventError(RuntimeError):
 class ContextBudgetExceededError(RuntimeError):
     """System instructions or current user input exceed the context budget."""
 
+    def __init__(self, message: str, *, diagnostics: dict[str, int] | None = None) -> None:
+        super().__init__(message)
+        # Numeric-only diagnostics are safe to log and never contain prompt text.
+        self.diagnostics = dict(diagnostics or {})
+
 
 class KnowledgeUnavailableError(RuntimeError):
     """Required knowledge could not be retrieved; no ungrounded answer is allowed."""

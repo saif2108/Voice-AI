@@ -34,7 +34,7 @@ they contain no transcript, destination, SIP payload, token or generated summary
 ## Escalation and policies
 
 * Operator: connected attempt → Request human assistance in call history.
-* Customer/agent: attach published `request_human_assistance` alongside
+* Telephone customer/agent: attach published `request_human_assistance` alongside
   `propose_claim_fields` using existing tools configuration. Its server-bound
   handler requires a live admitted turn and fenced telephone claim binding. Tool
   arguments contain only a bounded reason (`customer_request`, `agent_request`,

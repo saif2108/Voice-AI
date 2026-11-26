@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { callCanCancel, callCanReschedule, claimCallBody, claimCallVersionEligible, callStateDetail, maskedClaimRecipient, claimConditionValue, claimRecordHref, claimSection, claimsAgentBindings, documentRequirementApplies, effectiveClaimModel, grantAvailability, nextBusinessTransition, reviewFieldDisplay, reviewMatchesCurrentSnapshot, scheduledInstant, statusLabel } from "./claim-workflow.ts";
+import { applyContextTokenLimits, callCanCancel, callCanReschedule, claimCallBody, claimCallVersionEligible, callStateDetail, maskedClaimRecipient, claimConditionValue, claimRecordHref, claimSection, claimsAgentBindings, documentRequirementApplies, effectiveClaimModel, grantAvailability, nextBusinessTransition, reviewFieldDisplay, reviewMatchesCurrentSnapshot, scheduledInstant, statusLabel } from "./claim-workflow.ts";
 import { memoryOperationStorage, resolvePendingOperation } from "./claim-operation.ts";
 import { claimEventSequence } from "./claims-state.ts";
 import { downloadClaimBlob } from "./claim-download.ts";
@@ -71,6 +71,17 @@ test("agent configuration preserves policy, parameters and unrelated tools while
   assert.equal(claimsAgentBindings(patch, "groq", "openai/gpt-oss-20b", false).tools[1].enabled, false);
   assert.equal("intelligence" in claimsAgentBindings({}, "groq", "openai/gpt-oss-20b", true), false);
   assert.deepEqual(claimsAgentBindings({ intelligence: { extraction: { enabled: true } } }, "groq", "openai/gpt-oss-20b", true).intelligence, { extraction: { enabled: true } });
+});
+
+test("context token limits update the base and primary bindings while preserving other params", () => {
+  const binding = { provider_key: "groq", model: "openai/gpt-oss-20b", params: { temperature: 0.2 } };
+  const models = { primary: { ...binding, params: { reasoning_effort: "low" } }, fallback: { model: "kept" } };
+  const result = applyContextTokenLimits(binding, models, 24576, 4096);
+  assert.deepEqual(result.binding.params, { temperature: 0.2, max_input_tokens: 24576, max_output_tokens: 4096 });
+  assert.deepEqual(result.models.primary.params, { reasoning_effort: "low", max_input_tokens: 24576, max_output_tokens: 4096 });
+  assert.deepEqual(result.models.fallback, { model: "kept" });
+  assert.throws(() => applyContextTokenLimits(binding, models, 64001, 4096), /128 to 64000/);
+  assert.throws(() => applyContextTokenLimits(binding, models, 24576, 8193), /1 to 8192/);
 });
 
 test("SSE rejects malformed versions, claim identities and revisions before invalidating", () => {

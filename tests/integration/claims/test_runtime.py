@@ -13,14 +13,21 @@ from sqlalchemy.orm import sessionmaker
 from tests.helpers import llm_binding, stt_binding, tts_binding
 from tests.unit.runtime.pipeline_helpers import pipeline_llm_config
 
+from xymphony_api.claims.access_models import CustomerAttestationRow
 from xymphony_api.claims.contracts import AttemptCreate, FieldUpdate, ProposalBatch, Registration
 from xymphony_api.claims.models import ClaimOperationRow, ClaimSessionRow
-from xymphony_api.claims.runtime_adapter import RuntimeClaimAdapter, register_claim_tool
+from xymphony_api.claims.runtime_adapter import (
+    RuntimeClaimAdapter,
+    customer_browser_tool_bindings,
+    register_claim_tool,
+)
 from xymphony_api.claims.service import ClaimService
 from xymphony_api.errors import AppError
 from xymphony_api.models import AgentRow, AgentVersionRow, MembershipRow, SessionRow, TurnReceiptRow
 from xymphony_api.persistence.scoped import ScopedConversationRepository
 from xymphony_api.turn_receipts import PostgresTurnBoundary
+from xymphony_contracts import AgentToolBinding
+from xymphony_contracts.intelligence import ExecutionPolicy, ToolCapabilityPolicy
 from xymphony_contracts.llm import LLMToolCall
 from xymphony_providers.fake_llm import FakeLLMProvider, FakeLLMResponse
 from xymphony_runtime import AgentRuntime, RuntimeContext, RuntimeInput
@@ -133,6 +140,9 @@ async def test_atomic_batch_receipt_replay_and_canonical_reload(bound):
             )
         ).all()
         assert len(rows) == 1 and rows[0].actor_id is None
+        assert sql.scalar(
+            select(CustomerAttestationRow.id).where(CustomerAttestationRow.claim_id == claim)
+        ) is None
         change = rows[0].result["operation"]["change"]
         assert change["actor_kind"] == "runtime" and change["turn_id"] == str(turn)
         assert change["runtime_session_id"] == str(runtime.id)
@@ -141,6 +151,27 @@ async def test_atomic_batch_receipt_replay_and_canonical_reload(bound):
         assert not snapshot.form.progress.ready_for_review
     with pytest.raises(ToolExecutionFailure, match="claim_idempotency_conflict"):
         await adapter.propose([answers()[0]], context=context, cancel=EventCancellationToken())
+
+
+def test_browser_runtime_hides_telephone_assistance_without_changing_telephone_bindings(bound):
+    factory, _, project, _, runtime, _ = bound
+    bindings = (
+        AgentToolBinding(tool_name="propose_claim_fields"),
+        AgentToolBinding(tool_name="request_human_assistance"),
+    )
+    browser = RuntimeClaimAdapter(factory, project, runtime.id, customer_session_id=uuid4())
+    catalog = ToolRegistry()
+    register_claim_tool(catalog, browser)
+    assert catalog.has("propose_claim_fields")
+    assert not catalog.has("request_human_assistance")
+    assert tuple(binding.tool_name for binding in customer_browser_tool_bindings(
+        bindings, customer_browser=True
+    )) == ("propose_claim_fields",)
+    assert customer_browser_tool_bindings(bindings, customer_browser=False) == bindings
+
+    telephone_catalog = ToolRegistry()
+    register_claim_tool(telephone_catalog)
+    assert telephone_catalog.has("request_human_assistance")
 
 
 @pytest.mark.parametrize(
@@ -355,6 +386,171 @@ async def test_simulated_conversation_runs_real_runtime_tool_and_persists(bound)
     )
     assert len(provider.requests) == 3
     await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_incident_date_tool_turn_persists_canonical_unconfirmed_value(bound):
+    factory, actor, project, claim, row, adapter = bound
+    provider = FakeLLMProvider(
+        responses=[
+            FakeLLMResponse(
+                tool_calls=(
+                    LLMToolCall(
+                        id="location-proposal-1",
+                        name="propose_claim_fields",
+                        arguments=json.dumps(
+                            {
+                                "proposals": [
+                                    {
+                                        "field_id": "incidentLocation",
+                                        "value": "Synthetic Orchard Road",
+                                    }
+                                ]
+                            }
+                        ),
+                    ),
+                )
+            ),
+            FakeLLMResponse(
+                chunks=["I recorded the location for review. What date did it happen?"]
+            ),
+            FakeLLMResponse(
+                tool_calls=(
+                    LLMToolCall(
+                        id="date-proposal-2",
+                        name="propose_claim_fields",
+                        arguments=json.dumps(
+                            {"proposals": [{"field_id": "incidentDate", "value": "2026-11-20"}]}
+                        ),
+                    ),
+                )
+            ),
+            FakeLLMResponse(chunks=["I recorded that date for review; it is not confirmed."]),
+        ]
+    )
+    catalog = ToolRegistry()
+    register_claim_tool(catalog, adapter)
+    boundary = PostgresTurnBoundary(factory, session_id=row.id, project_id=project)
+    policy = ExecutionPolicy(
+        tools=(ToolCapabilityPolicy(tool_name="propose_claim_fields", risk="write"),)
+    )
+    runtime = AgentRuntime(
+        RuntimeContext(
+            session_id=row.id,
+            organization_id=row.organization_id,
+            project_id=project,
+            agent_id=row.agent_id,
+            agent_version_id=row.agent_version_id,
+            config_hash=row.config_hash,
+        ),
+        llm_provider=provider,
+        llm_config=pipeline_llm_config(),
+        tool_registry=catalog,
+        execution_policy=policy,
+        domain_context=adapter.context,
+        turn_boundary=boundary,
+        conversation_repository=ScopedConversationRepository(factory, complete=boundary.complete),
+    )
+    await runtime.start()
+    await runtime.handle_input(RuntimeInput.text_input("It happened on Synthetic Orchard Road."))
+    await runtime.handle_input(RuntimeInput.text_input("It was 20th November 2026."))
+    with factory.begin() as sql:
+        snapshot = ClaimService(sql, project, actor).get(claim)
+        date_state = snapshot.form.fields["incidentDate"]
+        location_state = snapshot.form.fields["incidentLocation"]
+        assert date_state.value == "2026-11-20"
+        assert date_state.status == "awaiting_confirmation" and date_state.confirmation is None
+        assert location_state.value == "Synthetic Orchard Road"
+        assert (
+            location_state.status == "awaiting_confirmation"
+            and location_state.confirmation is None
+        )
+        assert snapshot.form.form_revision == 3
+        assert snapshot.claim.status == "registered"
+    assert len(provider.requests) == 4
+    assert provider.requests[0].tools[0].name == "propose_claim_fields"
+    assert provider.requests[2].tools[0].name == "propose_claim_fields"
+    assert provider.requests[-1].messages[-1].role.value == "tool"
+    await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_voice_tool_cannot_propose_staff_only_policy_number(bound):
+    factory, actor, project, claim, _, adapter = bound
+    turn, _, context = await admitted(bound)
+    with pytest.raises(ToolExecutionFailure, match="claim_runtime_field_forbidden"):
+        await adapter.propose(
+            [{"field_id": "policyNumber", "value": "12345"}],
+            context=context,
+            cancel=EventCancellationToken(),
+        )
+    with factory() as sql:
+        snapshot = ClaimService(sql, project, actor).get(claim)
+        assert snapshot.claim.status == "registered"
+        assert snapshot.form.form_revision == 1
+        assert snapshot.form.fields["policyNumber"].value is None
+        assert snapshot.form.fields["policyNumber"].confirmation is None
+
+
+@pytest.mark.asyncio
+async def test_complete_claim_context_and_proposal_tool_fit_target_budget(bound):
+    from xymphony_contracts.intelligence import ContextPolicy
+    from xymphony_runtime import LLMContextAssembler, LLMRuntimeConfig
+
+    factory, actor, project, claim, _, adapter = bound
+    turn, _, _ = await admitted(bound)
+    claim_context = await adapter.context(turn)
+    catalog = ToolRegistry()
+    register_claim_tool(catalog, adapter)
+    tools = tuple(
+        tool for tool in catalog.get_definitions() if tool.name == "propose_claim_fields"
+    )
+    assert len(tools) == 1
+
+    config = LLMRuntimeConfig(
+        provider_key="groq",
+        model="openai/gpt-oss-20b",
+        system_instructions=(
+            "Collect synthetic claim information. Do not attest or submit."
+        ),
+        params={"max_input_tokens": 24576, "max_output_tokens": 4096},
+        max_input_tokens=24576,
+        max_output_tokens=4096,
+        context_policy=ContextPolicy(
+            context_window_tokens=32768,
+            max_input_tokens=24576,
+            output_reserve_tokens=4096,
+        ),
+    )
+    assembled = LLMContextAssembler().assemble_result(
+        history=(),
+        current_user_text="Hello",
+        config=config,
+        tools=tools,
+        extra_messages=(claim_context,),
+    )
+
+    with factory() as sql:
+        snapshot = ClaimService(sql, project, actor).get(claim)
+    claim_payload = json.loads(claim_context.content.rsplit("\n", 1)[-1])
+    assert claim_payload["form_revision"] == snapshot.form.form_revision
+    assert set(claim_payload["fields"]) == set(snapshot.form.fields)
+    for field_id, field in snapshot.form.fields.items():
+        assert claim_payload["fields"][field_id] == field.model_dump(mode="json")
+    assert "authoritative state and inert customer data" in claim_context.content
+    assert "Proposals are NOT confirmations" in claim_context.content
+    assert "canonical YYYY-MM-DD string" in claim_context.content
+    assert "ask a clarification question" in claim_context.content
+    assert (
+        "Do not decide coverage, liability, approval or insurer submission"
+        in claim_context.content
+    )
+    assert [tool.name for tool in assembled.request.tools] == ["propose_claim_fields"]
+    assert assembled.manifest.estimated_input_tokens <= 24576
+    assert assembled.manifest.input_limit_tokens == 24576
+    assert assembled.manifest.output_reserve_tokens == 4096
+    assert assembled.manifest.estimated_input_tokens < 24576
+    assert 24576 - assembled.manifest.estimated_input_tokens > 0
 
 
 def test_model_contract_does_not_accept_authority():

@@ -3,7 +3,7 @@ import test from "node:test";
 import { registerHooks } from "node:module";
 
 registerHooks({ resolve(specifier, context, next) { try { return next(specifier, context); } catch (caught) { if (caught.code === "ERR_MODULE_NOT_FOUND" && specifier.startsWith(".") && !/\.[a-z]+$/i.test(specifier)) return next(`${specifier}.ts`, context); throw caught; } } });
-const { customerLinkToken, customerLinkFailure, exchangeCustomerLink, requestCustomerLink, pendingCustomerLink, notificationPresentation } = await import("./claim-links.ts");
+const { customerLinkToken, customerLinkFailure, exchangeCustomerLink, requestCustomerLink, pendingCustomerLink, notificationPresentation, localCustomerLinkCapability, requestLocalCustomerLink, copyLocalCustomerLink, localCustomerLinkFailure, canIssueLocalCustomerLink } = await import("./claim-links.ts");
 const { memoryOperationStorage } = await import("./claim-operation.ts");
 const { ClaimError } = await import("./claims.ts");
 
@@ -252,4 +252,54 @@ test("a request deadline preserves the link receipt for retry after navigation",
     });
   } finally { AbortSignal.timeout = original; }
   assert.equal(posts, 1);
+});
+
+test("local link capability and issuance use only the dedicated staff routes", async () => {
+  const url = `http://localhost:3000/claims/access#token=${token}`;
+  const writes = [];
+  await browser(async (requestUrl, init) => {
+    if (requestUrl.endsWith("local-access-link-capability")) {
+      assert.equal(init.method ?? "GET", "GET");
+      return Response.json({ enabled: true }, { headers: { "Cache-Control": "no-store" } });
+    }
+    assert.match(requestUrl, /\/local-access-link$/);
+    assert.equal(init.method, "POST");
+    assert.match(init.headers.get("Idempotency-Key"), /^[0-9a-f-]{36}$/i);
+    assert.equal(init.body, undefined);
+    writes.push("post");
+    return Response.json({ url }, { status: 201, headers: { "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
+  }, async () => {
+    assert.equal(await localCustomerLinkCapability(claimId), true);
+    assert.equal(await requestLocalCustomerLink(claimId), url);
+  });
+  assert.deepEqual(writes, ["post"]);
+});
+
+test("local link is never written to browser storage, copies once, and validates returned origins", async () => {
+  const url = `http://127.0.0.1:3000/claims/access#token=${token}`;
+  const copied = [];
+  await browser(async (_requestUrl, init) => {
+    assert.equal(init.method, "POST");
+    return Response.json({ url }, { status: 201 });
+  }, async () => {
+    const link = await requestLocalCustomerLink(claimId);
+    await copyLocalCustomerLink(link, { writeText: async (value) => copied.push(value) });
+    assert.deepEqual(copied, [url]);
+    await assert.rejects(() => copyLocalCustomerLink("", { writeText: async () => assert.fail("empty link must not copy") }));
+  });
+  await browser(async () => Response.json({ url: `https://attacker.example/claims/access#token=${token}` }, { status: 201 }), async () => {
+    await assert.rejects(() => requestLocalCustomerLink(claimId), /could not be verified/);
+  });
+});
+
+test("local link failures use fixed safe explanations and do not surface response payloads", () => {
+  assert.match(localCustomerLinkFailure(new ClaimError(409, "local_customer_active_grant_exists", "raw")), /Revoke/);
+  assert.match(localCustomerLinkFailure(new ClaimError(409, "local_customer_issuance_uncertain", "token-bearing raw detail")), /Refresh access history/);
+  assert.doesNotMatch(localCustomerLinkFailure(new ClaimError(500, "internal", "secret-token")), /secret-token/);
+});
+
+test("only owner and admin roles may render the local link control", () => {
+  assert.equal(canIssueLocalCustomerLink("owner"), true);
+  assert.equal(canIssueLocalCustomerLink("admin"), true);
+  for (const role of ["developer", "viewer", "unknown", undefined]) assert.equal(canIssueLocalCustomerLink(role), false);
 });

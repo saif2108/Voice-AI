@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from xymphony_api.errors import ConflictError, NotFoundError
 from xymphony_api.models import SessionRow, TurnReceiptRow
 from xymphony_api.persistence.scoped import Guard
+from xymphony_contracts.enums import SessionStatus
 from xymphony_contracts.session import Message
 
 
@@ -83,6 +84,21 @@ class PostgresTurnBoundary:
             session = sql.get(SessionRow, self.session_id, with_for_update=True)
             if session is None or session.project_id != self.project_id:
                 raise NotFoundError("Session not found")
+            if session.status == SessionStatus.PAUSED.value:
+                raise ConflictError(
+                    "session_paused", "Resume this session before sending a message"
+                )
+            if session.status in {
+                SessionStatus.COMPLETED.value,
+                SessionStatus.FAILED.value,
+                SessionStatus.TERMINATED.value,
+            }:
+                raise ConflictError("session_ended", "This session cannot accept messages")
+            if session.status not in {
+                SessionStatus.INITIALIZING.value,
+                SessionStatus.ACTIVE.value,
+            }:
+                raise ConflictError("session_unavailable", "This session cannot accept messages")
             now = sql.execute(select(func.clock_timestamp())).scalar_one()
             active = sql.scalar(
                 select(TurnReceiptRow)

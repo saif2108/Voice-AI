@@ -23,6 +23,7 @@ from xymphony_api.claims.contracts import (
     MutationResult,
     OperationView,
     Progress,
+    RecoverStaleAttempt,
     Registration,
 )
 from xymphony_api.claims.service import ClaimService
@@ -160,6 +161,21 @@ def transition_attempt(
     store: ClaimService = Depends(service),
 ) -> MutationResult:
     return store.transition_attempt(claim_id, claim_session_id, body, key)
+
+
+@router.post(
+    "/claims/{claim_id}/sessions/{claim_session_id}/recover-failed-runtime",
+    response_model=MutationResult,
+)
+def recover_failed_runtime(
+    claim_id: UUID,
+    claim_session_id: UUID,
+    body: RecoverStaleAttempt,
+    key: RequestKey,
+    store: ClaimService = Depends(service),
+) -> MutationResult:
+    """Resolve only a stale context-budget failure with persisted uncertain evidence."""
+    return store.recover_stale_failed_attempt(claim_id, claim_session_id, body, key)
 
 
 @router.get("/claims/{claim_id}/sessions/{claim_session_id}", response_model=AttemptView)

@@ -38,6 +38,7 @@ from xymphony_api.routes.grounding import router as grounding_router
 from xymphony_api.routes.health import router as health_router
 from xymphony_api.routes.jobs import router as jobs_router
 from xymphony_api.routes.knowledge_bases import router as knowledge_bases_router
+from xymphony_api.routes.local_customer_access import router as local_customer_access_router
 from xymphony_api.routes.memberships import router as memberships_router
 from xymphony_api.routes.memory import router as memory_router
 from xymphony_api.routes.messaging_webhooks import router as messaging_webhooks_router
@@ -156,6 +157,7 @@ def create_app() -> FastAPI:
     app.include_router(staff)
     app.include_router(public)
     app.include_router(claim_notifications_router)
+    app.include_router(local_customer_access_router)
     app.include_router(claim_events_router)
     app.include_router(messaging_webhooks_router)
     app.include_router(claim_calls_router)

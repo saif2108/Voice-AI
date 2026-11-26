@@ -27,6 +27,7 @@ registerHooks({
 const { default: CustomerConversation } = await import("../claims/components/customer-conversation.tsx");
 const { default: ClaimForm } = await import("../claims/components/claim-form.tsx");
 const { default: ClaimAccess } = await import("../claims/access/page.tsx");
+const { default: LinkManagement } = await import("../claim-management/[claimId]/link-management.tsx");
 const claim = "11111111-1111-4111-8111-111111111111";
 
 test("customer panel waits for authenticated voice status and has no render-time microphone or request side effects", () => {
@@ -36,6 +37,8 @@ test("customer panel waits for authenticated voice status and has no render-time
   try {
     const html = renderToStaticMarkup(React.createElement(CustomerConversation, { claimId: claim, eligible: true, onReview() {}, onActiveChanged() {} }));
     assert.match(html, /Loading saved conversation/);
+    assert.match(html, /Human assistance is not available through browser voice/);
+    assert.match(html, /continue using the claim form/);
     assert.doesNotMatch(html, /Start Claim|Resume conversation|voice-token|synthetic detail|listening —/i);
     assert.equal(requests, 0);
   } finally { globalThis.fetch = previous; }
@@ -55,6 +58,12 @@ test("link entry cannot navigate to an unauthenticated claim before reading its 
   assert.match(html, /aria-busy="true"/);
   assert.match(html, /Checking your secure link/);
   assert.doesNotMatch(html, /href="\/claims\/current"|Resume my saved claim|How to request a new link/);
+});
+test("local customer test-link control remains hidden until the authenticated API capability check succeeds", () => {
+  for (const canIssueLocalLink of [false, true]) {
+    const html = renderToStaticMarkup(React.createElement(LinkManagement, { claimId: claim, canManage: true, canIssueLocalLink }));
+    assert.doesNotMatch(html, /Create local customer test link|LOCAL TEST LINK/);
+  }
 });
 test("a read-only customer claim is clearly labelled before voice status resolves", () => {
   const html = renderToStaticMarkup(React.createElement(CustomerConversation, { claimId: claim, eligible: false, onReview() {}, onActiveChanged() {} }));

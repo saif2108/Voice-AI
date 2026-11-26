@@ -27,7 +27,8 @@ def test_m9_upgrade_preserves_prior_data_and_handoff_scope(test_engine):
         "sqlalchemy.url",
         source.set(database=name).render_as_string(hide_password=False).replace("%", "%%"),
     )
-    assert ScriptDirectory.from_config(config).get_heads() == ["0037_claim_handoffs"]
+    expected_head = ScriptDirectory.from_config(config).get_current_head()
+    assert expected_head is not None
     command.upgrade(config, "0036_claim_call_media")
     engine = create_engine(source.set(database=name), hide_parameters=True)
     identifier = uuid4()
@@ -44,7 +45,7 @@ def test_m9_upgrade_preserves_prior_data_and_handoff_scope(test_engine):
             sql.scalar(text("SELECT name FROM organizations WHERE id=:id"), {"id": identifier})
             == "M9 retained baseline"
         )
-        assert sql.scalar(text("SELECT version_num FROM alembic_version")) == "0037_claim_handoffs"
+        assert sql.scalar(text("SELECT version_num FROM alembic_version")) == expected_head
     metadata = inspect(engine)
     assert metadata.has_table("claim_handoffs") and metadata.has_table("claim_handoff_audit")
     assert any(

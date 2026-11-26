@@ -9,6 +9,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
+from xymphony_api.claim_tool_policy import validate_claim_tool_policy
 from xymphony_api.errors import AppError, ConflictError, NotFoundError
 from xymphony_api.logging import get_logger
 from xymphony_api.mapping import (
@@ -75,6 +76,10 @@ logger = get_logger(__name__)
 
 
 class AgentService:
+    @staticmethod
+    def _validate_claim_tool_policy(version: AgentVersion) -> None:
+        validate_claim_tool_policy(version)
+
     def __init__(self, session: Session) -> None:
         self._session = session
         self._tenants = TenantRepository(session)
@@ -209,6 +214,7 @@ class AgentService:
             tools=tuple(body.tools),
             created_at=now,
         ).with_config_hash()
+        self._validate_claim_tool_policy(snapshot)
         assert snapshot.config_hash is not None
         row = AgentVersionRow(
             id=snapshot.id,
@@ -323,6 +329,7 @@ class AgentService:
                 if value is not None
             }
         ).with_config_hash()
+        self._validate_claim_tool_policy(updated)
         assert updated.config_hash is not None
         if updated.tts.provider_key == "sarvam":
             try:
@@ -359,9 +366,10 @@ class AgentService:
         )
         if row is None:
             raise NotFoundError("Agent version not found")
-        if row.status == AgentVersionStatus.PUBLISHED.value:
-            return version_to_contract(row)
         snapshot = version_to_contract(row)
+        self._validate_claim_tool_policy(snapshot)
+        if row.status == AgentVersionStatus.PUBLISHED.value:
+            return snapshot
         if (
             snapshot.intelligence
             and snapshot.intelligence.execution.budget.estimated_cost_microunits is not None

@@ -4,9 +4,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { claimBase, claimRequest } from "../../lib/claims";
 import { currentClaimRequest } from "../../lib/claim-request-guard";
 import { grantAvailability, maskedClaimRecipient } from "../../lib/claim-workflow";
-import { customerLinkStorage, pendingCustomerLink, notificationPresentation, requestCustomerLink, type PendingCustomerLink, type AccessGrant as Grant, type LinkNotification as Delivery, type LinkChannel } from "../../lib/claim-links";
+import { customerLinkStorage, pendingCustomerLink, notificationPresentation, requestCustomerLink, localCustomerLinkCapability, requestLocalCustomerLink, copyLocalCustomerLink, localCustomerLinkFailure, type PendingCustomerLink, type AccessGrant as Grant, type LinkNotification as Delivery, type LinkChannel } from "../../lib/claim-links";
 
-export default function LinkManagement({ claimId, canManage = false, recipient }: { claimId: string; canManage?: boolean; recipient?: string }) {
+export default function LinkManagement({ claimId, canManage = false, canIssueLocalLink = false, recipient }: { claimId: string; canManage?: boolean; canIssueLocalLink?: boolean; recipient?: string }) {
   const submitting = useRef(false);
   const sequence = useRef(0);
   const mounted = useRef(true);
@@ -15,6 +15,12 @@ export default function LinkManagement({ claimId, canManage = false, recipient }
   const [grants, setGrants] = useState<Grant[]>([]), [deliveries, setDeliveries] = useState<Delivery[]>([]);
   const [channel, setChannel] = useState<LinkChannel | "">(""), [error, setError] = useState(""), [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
+  const [localLinkEnabled, setLocalLinkEnabled] = useState(false);
+  const [localLink, setLocalLink] = useState("");
+  const [localBusy, setLocalBusy] = useState(false);
+  const [localNotice, setLocalNotice] = useState("");
+  const [localError, setLocalError] = useState("");
+  const localLinkRef = useRef("");
   const [loaded, setLoaded] = useState(false);
   const [pending, setPending] = useState<PendingCustomerLink | null>(null);
   const [recoveryError, setRecoveryError] = useState("");
@@ -24,6 +30,14 @@ export default function LinkManagement({ claimId, canManage = false, recipient }
     catch (caught) { setRecoveryError((caught as Error).message); }
   }, [claimId]);
   const [expiryCheck, setExpiryCheck] = useState(() => Date.now());
+  useEffect(() => {
+    if (!canIssueLocalLink) return;
+    const abort = new AbortController();
+    void localCustomerLinkCapability(claimId, abort.signal)
+      .then((enabled) => { if (!abort.signal.aborted) setLocalLinkEnabled(enabled); })
+      .catch(() => { if (!abort.signal.aborted) setLocalLinkEnabled(false); });
+    return () => { abort.abort(); localLinkRef.current = ""; };
+  }, [canIssueLocalLink, claimId]);
   useEffect(() => {
     const now = Date.now();
     const nextExpiry = Math.min(...grants.filter((grant) => !grant.revoked).map((grant) => Date.parse(grant.expires_at)).filter((expiry) => expiry > now));
@@ -65,7 +79,34 @@ export default function LinkManagement({ claimId, canManage = false, recipient }
       if (mounted.current && !abort.signal.aborted) setError(`${(e as Error).message} If the result is uncertain, retrying this operation reuses its original request; do not create another request from a different tab.`);
     } finally { submitting.current = false; mutation.current = null; if (mounted.current) { setBusy(false); refreshRecovery(); } }
   }
+  async function createLocalLink() {
+    if (!canIssueLocalLink || !localLinkEnabled || localBusy || busy || pending || recoveryError) return;
+    setLocalBusy(true); setLocalError(""); setLocalNotice(""); localLinkRef.current = ""; setLocalLink("");
+    const abort = new AbortController(); mutation.current = abort;
+    try {
+      const url = await requestLocalCustomerLink(claimId, abort.signal);
+      if (!mounted.current || abort.signal.aborted) return;
+      localLinkRef.current = url; setLocalLink(url); setLocalNotice("Link created once. Copy it into a separate private browser window; it will not be saved by this dashboard.");
+      void load().catch(() => {});
+    } catch (caught) {
+      if (mounted.current && !abort.signal.aborted) setLocalError(localCustomerLinkFailure(caught));
+    } finally {
+      if (mutation.current === abort) mutation.current = null;
+      if (mounted.current) setLocalBusy(false);
+    }
+  }
+  async function copyLocalLink() {
+    const url = localLinkRef.current;
+    if (!url) return;
+    try {
+      await copyLocalCustomerLink(url, navigator.clipboard);
+      localLinkRef.current = ""; setLocalLink(""); setLocalError(""); setLocalNotice("Copied. The link was cleared from this page; paste it into the private customer test browser now.");
+    } catch {
+      setLocalError("Clipboard access was unavailable. Select and copy the one-time link manually, then leave this page to clear it.");
+    }
+  }
   return <section className="mx-auto w-full min-w-0 max-w-4xl space-y-5 break-words p-4 sm:p-6"><h2 className="text-xl font-semibold">Request customer information</h2><p className="text-sm">Send a secure link to the claim’s registered recipient so they can save information, upload documents and review their intake on a phone. Edited form contact details do not change the delivery recipient.</p><p className="text-sm text-neutral-600">The configured service delivers the private link directly; it is not returned here for copying. WhatsApp requires an approved template. A queued or accepted request is not proof of delivery.</p>{error && <p role="alert" className="text-sm text-red-700">{error}</p>}{notice && <p role="status" className="rounded border p-3 text-sm">{notice}</p>}
+    {canIssueLocalLink && localLinkEnabled && <section className="space-y-3 rounded border border-amber-400 bg-amber-50 p-3" aria-label="Local customer test link"><h3 className="font-semibold">LOCAL TEST LINK</h3><p className="text-sm">Creates a claim-specific test grant without sending SMS or WhatsApp. Only use this on the local development server. Any existing unexpired grant must be revoked first.</p>{localError && <p role="alert" className="text-sm text-red-700">{localError}</p>}{localNotice && <p role="status" className="text-sm">{localNotice}</p>}{localLink ? <><label className="block text-sm">One-time private link<input aria-label="One-time local customer test link" readOnly value={localLink} className="mt-1 block min-h-11 w-full rounded border bg-white p-2" onFocus={(event) => event.currentTarget.select()} /></label><button type="button" className="min-h-11 rounded bg-neutral-950 px-4 py-2 text-white" onClick={() => void copyLocalLink()}>Copy one-time link</button></> : <button type="button" disabled={localBusy || busy || !!pending || !!recoveryError} className="min-h-11 rounded border border-amber-700 px-3 py-2 disabled:opacity-50" onClick={() => void createLocalLink()}>{localBusy ? "Creating local test link…" : "Create local customer test link"}</button>}</section>}
     {!loaded && !error && <p role="status">Loading access and delivery history…</p>}
     {maskedClaimRecipient(recipient) && <p className="text-sm">Registered recipient: {maskedClaimRecipient(recipient)}</p>}
     {recoveryError && <p role="alert" className="rounded border border-red-200 p-3 text-sm text-red-700">{recoveryError} New requests are blocked. Refresh access history after resolving this issue.</p>}

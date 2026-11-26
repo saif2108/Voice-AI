@@ -626,11 +626,25 @@ def build_voice_worker_from_db(
         ScopedSummaryRepository(get_session_factory(get_settings()), guard),
     )
     catalog = tool_registry
-    from xymphony_api.claims.runtime_adapter import bound_adapter, register_claim_tool
+    from xymphony_api.claims.runtime_adapter import (
+        bound_adapter,
+        customer_browser_tool_bindings,
+        register_claim_tool,
+    )
 
     claim_adapter = bound_adapter(
         sql, get_session_factory(get_settings()), session.project_id, session.id, guard
     )
+    if claim_adapter is not None and claim_adapter.customer_session_id is not None:
+        # The published version remains immutable; telephone-only assistance is
+        # omitted from this ephemeral customer-browser runtime configuration.
+        agent_version = agent_version.model_copy(
+            update={
+                "tools": customer_browser_tool_bindings(
+                    agent_version.tools, customer_browser=True
+                )
+            }
+        )
     if catalog is None and any(b.enabled for b in agent_version.tools):
         catalog = create_default_tool_registry()
         from xymphony_api.dataset_tool import register_dataset_tool

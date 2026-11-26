@@ -129,7 +129,7 @@ verify code paths, not account permission or successful remote cleanup.
 
 | Provider | Configuration / credential presence | Application implementation | External request needed | Bounded usage / blocker |
 | --- | --- | --- | --- | --- |
-| AssemblyAI | API key missing; no published STT binding | `assemblyai_stt.py`, PostgreSQL provider admission | Yes, streaming connect after approval | One connection per utterance; proposed four utterances per pilot; account quota unknown |
+| AssemblyAI | API key missing; no published STT binding | `assemblyai_stt.py`, PostgreSQL provider admission | Yes, streaming connect after approval | Reuses one healthy connection across turns in a runtime; a new connection/start reservation is needed after failure or binding change. Vendor account capacity remains unknown. |
 | Groq | API key missing; no configured agent model | `groq_llm.py`, provider concurrency/cooldown | Yes; publishing also performs model-list request | One model-list request and bounded conversation completions; exact model approval missing |
 | Sarvam | API key missing; no published model/speaker profile | `sarvam_tts.py`, shared `sarvam.py` validator | Yes, synthesis after approval | At most four response turns in pilot; dictionary experiment excluded |
 | LiveKit | URL, API key and secret missing | server-owned room/token, transport, voice dispatcher | Yes, room/control and WebRTC traffic | One browser connection campaign plus explicit resume/recovery; deployment unselected |

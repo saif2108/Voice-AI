@@ -27,6 +27,20 @@ try {
         '--env-file', $environmentPath, '-f', (Join-Path $repository 'docker-compose.production.yml'))
     & docker @compose config --quiet
     if ($LASTEXITCODE -ne 0) { throw 'Compose configuration is invalid; no services changed.' }
+    # When the local customer-link issuer is enabled, prove the API is reachable
+    # from the host only through loopback. Keep resolved config in memory; it
+    # contains secrets and must never be written to stdout or logs.
+    $resolvedCompose = & docker @compose config --format json | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $null -eq $resolvedCompose) {
+        throw 'Resolved Compose configuration could not be inspected; no services changed.'
+    }
+    $localIssuanceEnabled = [string]$resolvedCompose.services.api.environment.LOCAL_CUSTOMER_LINK_ISSUANCE_ENABLED
+    if ($localIssuanceEnabled -match '^(?i:true)$') {
+        $apiPorts = @($resolvedCompose.services.api.ports)
+        if ($apiPorts.Count -ne 1 -or $apiPorts[0].host_ip -ne '127.0.0.1') {
+            throw 'Local customer-link issuance requires exactly one API port binding on 127.0.0.1; no services changed.'
+        }
+    }
     Write-Output "Using environment file: $environmentPath"
     if ($Action -eq 'start') {
         & docker @compose build migrate dashboard

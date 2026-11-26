@@ -79,6 +79,30 @@ export function scheduledInstant(localDateTime: string, timezone: string, now = 
 export type ModelBinding = { provider_key?: string; model?: string; params?: Record<string, unknown> };
 export type ClaimAgentConfig = { require_knowledge?: boolean; llm?: ModelBinding; intelligence?: Record<string, unknown> & { models?: Record<string, unknown> & { primary?: ModelBinding } }; tools?: Array<{ tool_name: string; enabled: boolean; [key: string]: unknown }> };
 
+/** Keep runtime binding and any intelligence primary override in sync. */
+export function applyContextTokenLimits(
+  binding: ModelBinding,
+  models: Record<string, unknown>,
+  maxInputTokens: number,
+  maxOutputTokens: number,
+) {
+  if (!Number.isInteger(maxInputTokens) || maxInputTokens < 128 || maxInputTokens > 64000) {
+    throw new Error("Maximum input estimate must be an integer from 128 to 64000.");
+  }
+  if (!Number.isInteger(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > 8192) {
+    throw new Error("Maximum output tokens must be an integer from 1 to 8192.");
+  }
+  const withLimits = (model: ModelBinding): ModelBinding => ({
+    ...model,
+    params: { ...(model.params ?? {}), max_input_tokens: maxInputTokens, max_output_tokens: maxOutputTokens },
+  });
+  const primary = models.primary;
+  const nextModels = primary && typeof primary === "object" && !Array.isArray(primary)
+    ? { ...models, primary: withLimits(primary as ModelBinding) }
+    : models;
+  return { binding: withLimits(binding), models: nextModels };
+}
+
 /** Mirrors CallService.create; this filters choices, never assigns an agent. */
 export function claimCallVersionEligible(version: ClaimAgentConfig & { status: string }): boolean {
   return version.status === "published" && !!version.tools?.some((tool) => tool.tool_name === "propose_claim_fields" && tool.enabled !== false);

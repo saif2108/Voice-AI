@@ -4,6 +4,7 @@ import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { projectPagedRequest, projectRequest } from "../../../lib/api";
+import { applyContextTokenLimits } from "../../../lib/claim-workflow";
 import { useProjectWriteAccess } from "../../../lib/m3";
 import PlanInspector from "../../../components/plan-inspector";
 import FeedbackInspector from "../../../components/feedback-inspector";
@@ -11,7 +12,7 @@ import GroundingInspector from "../../../components/grounding-inspector";
 
 type Version = {
   id: string; version_n: number; status: string; instructions: string; personality: string;
-  locale: string; require_knowledge: boolean; llm: unknown; stt: unknown; tts: unknown;
+  locale: string; require_knowledge: boolean; llm: { provider_key: string; model: string; params?: Record<string, unknown> }; stt: unknown; tts: unknown;
   tools: unknown[]; intelligence: Record<string, unknown> | null;
 };
 type Session = { id: string; agent_id: string; agent_version_id: string; subject_id: string | null; identity_authority: string };
@@ -38,6 +39,8 @@ export default function IntelligencePage() {
   const [versions, setVersions] = useState<Version[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [context, setContext] = useState<ContextPolicy>(DEFAULT_CONTEXT);
+  const [bindingMaxInputTokens, setBindingMaxInputTokens] = useState(8192);
+  const [bindingMaxOutputTokens, setBindingMaxOutputTokens] = useState(4096);
   const [memory, setMemory] = useState<MemoryPolicy>(DEFAULT_MEMORY);
   const [executionJson, setExecutionJson] = useState(JSON.stringify(DEFAULT_EXECUTION, null, 2));
   const [planningMode, setPlanningMode] = useState<"direct" | "explicit">("direct");
@@ -61,6 +64,12 @@ export default function IntelligencePage() {
     setSelectedId(version.id);
     setModelJson(JSON.stringify(version.intelligence?.models ?? {}, null, 2));
     setContext({ ...DEFAULT_CONTEXT, ...(version.intelligence?.context as Partial<ContextPolicy> | undefined) });
+    const primary = (version.intelligence?.models as { primary?: Version["llm"] } | undefined)?.primary;
+    const effectiveParams = primary?.params ?? version.llm.params ?? {};
+    const inputLimit = effectiveParams.max_input_tokens;
+    const outputLimit = effectiveParams.max_output_tokens ?? effectiveParams.max_completion_tokens ?? effectiveParams.max_tokens;
+    setBindingMaxInputTokens(typeof inputLimit === "number" && Number.isInteger(inputLimit) ? inputLimit : 8192);
+    setBindingMaxOutputTokens(typeof outputLimit === "number" && Number.isInteger(outputLimit) ? outputLimit : 4096);
     setMemory({ ...DEFAULT_MEMORY, ...(version.intelligence?.memory as Partial<MemoryPolicy> | undefined) });
     setExecutionJson(JSON.stringify(version.intelligence?.execution ?? DEFAULT_EXECUTION, null, 2));
     setPlanningMode((version.intelligence?.planning as { mode?: "direct" | "explicit" } | undefined)?.mode ?? "direct");
@@ -88,17 +97,23 @@ export default function IntelligencePage() {
     setSaving(true); setError(""); setNotice("");
     try {
       const parsedModels: unknown = JSON.parse(modelJson);
-      if (!parsedModels || typeof parsedModels !== "object" || Array.isArray(parsedModels)) throw new Error("Model strategy must be a JSON object.");
       const parsedExecution: unknown = JSON.parse(executionJson);
       const parsedGrounding: unknown = JSON.parse(groundingJson);
       if (!parsedGrounding || typeof parsedGrounding !== "object" || Array.isArray(parsedGrounding)) throw new Error("Grounding policy must be a JSON object.");
       if (!parsedExecution || typeof parsedExecution !== "object" || Array.isArray(parsedExecution)) throw new Error("Execution policy must be a JSON object.");
+      if (!parsedModels || typeof parsedModels !== "object" || Array.isArray(parsedModels)) throw new Error("Model strategy must be a JSON object.");
+      const tokenLimits = applyContextTokenLimits(
+        selected.llm,
+        parsedModels as Record<string, unknown>,
+        bindingMaxInputTokens,
+        bindingMaxOutputTokens,
+      );
       const intelligence = { ...(selected.intelligence ?? {}), schema_version: 1, context,
         memory: { ...(selected.intelligence?.memory as Record<string, unknown> | undefined), ...memory }, execution: parsedExecution,
-        planning: { ...(selected.intelligence?.planning as Record<string, unknown> | undefined), mode: planningMode }, grounding: parsedGrounding, models: parsedModels };
-      const body = selected.status === "draft" ? { intelligence } : {
+        planning: { ...(selected.intelligence?.planning as Record<string, unknown> | undefined), mode: planningMode }, grounding: parsedGrounding, models: tokenLimits.models };
+      const body = selected.status === "draft" ? { intelligence, llm: tokenLimits.binding } : {
         instructions: selected.instructions, personality: selected.personality, locale: selected.locale,
-        require_knowledge: selected.require_knowledge, llm: selected.llm, stt: selected.stt, tts: selected.tts,
+        require_knowledge: selected.require_knowledge, llm: tokenLimits.binding, stt: selected.stt, tts: selected.tts,
         tools: selected.tools, intelligence,
       };
       const result = await projectRequest<Version>(`/agents/${agentId}/versions${selected.status === "draft" ? `/${selected.id}` : ""}`, {
@@ -141,6 +156,12 @@ export default function IntelligencePage() {
       <label className="block text-sm font-medium">Version<select className={inputClass} value={selectedId} disabled={saving} onChange={e => { const v = versions.find(item => item.id === e.target.value); if (v) choose(v); }}>{versions.map(v => <option key={v.id} value={v.id}>v{v.version_n} — {v.status}</option>)}</select></label>
       {!selected.intelligence && <p className="text-sm text-neutral-600">This version uses legacy budgeting. Saving a policy opts the draft into conservative budgeting.</p>}
       <div className="grid gap-4 sm:grid-cols-2">{(Object.keys(LABELS) as (keyof ContextPolicy)[]).map(key => <label key={key} className="text-sm">{LABELS[key]}<input type="number" step="1" required className={inputClass} value={context[key]} disabled={!canWrite || saving} onChange={e => setContext(current => ({ ...current, [key]: Number(e.target.value) }))} /></label>)}</div>
+      <fieldset className="grid gap-4 rounded-md border p-4 sm:grid-cols-2" disabled={!canWrite || saving}>
+        <legend className="px-1 text-sm font-semibold">LLM binding token limits</legend>
+        <label className="text-sm">Binding maximum input tokens<input type="number" min="128" max="64000" step="1" required className={inputClass} value={bindingMaxInputTokens} onChange={e => setBindingMaxInputTokens(Number(e.target.value))} /></label>
+        <label className="text-sm">Binding maximum output tokens<input type="number" min="1" max="8192" step="1" required className={inputClass} value={bindingMaxOutputTokens} onChange={e => setBindingMaxOutputTokens(Number(e.target.value))} /></label>
+        <p className="text-xs text-neutral-600 sm:col-span-2">Saved to both the version LLM binding and any intelligence primary-model override. The effective input limit is the smallest of the binding limit, policy maximum input, and context window minus the output reserve.</p>
+      </fieldset>
       <p className="text-xs text-neutral-600">Required knowledge and complete tool exchanges cannot be silently dropped. Published versions are immutable.</p>
       <p className="text-xs text-neutral-600">Effective output reserve is the larger of this policy reserve and the model output limit.</p>
       <fieldset className="space-y-3 rounded-md border p-4" disabled={!canWrite || saving}>

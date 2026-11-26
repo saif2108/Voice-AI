@@ -235,7 +235,7 @@ def customer_voice_messages(
 ) -> dict[str, Any]:
     from sqlalchemy import select
 
-    from xymphony_api.claims.intake import CustomerIntake
+    from xymphony_api.claims.intake import CustomerIntake, customer_voice_runtime_ids
     from xymphony_api.claims.models import ClaimSessionRow
     from xymphony_api.mapping import message_to_contract
     from xymphony_api.models import ConversationMessageRow, SessionRow
@@ -251,8 +251,16 @@ def customer_voice_messages(
     runtime = intake.runtime()
     if runtime is None:
         return {"items": []}
-    # A safe version cutover creates a new immutable runtime; claim-scoped access
-    # still includes the preserved conversation from its previous attempts.
+    # Keep visible transcript history aligned with the model context: only runtime
+    # sessions explicitly issued to this authenticated customer session are shown.
+    runtime_ids = customer_voice_runtime_ids(
+        sql,
+        claims.repo.customer.id,
+        claims.repo.customer.claim_id,
+        claims.repo.project_id,
+    )
+    if not runtime_ids:
+        return {"items": []}
     rows = sql.scalars(
         select(ConversationMessageRow)
         .join(
@@ -260,6 +268,7 @@ def customer_voice_messages(
         )
         .join(SessionRow, SessionRow.id == ConversationMessageRow.session_id)
         .where(
+            ConversationMessageRow.session_id.in_(runtime_ids),
             ClaimSessionRow.claim_id == claims.repo.customer.claim_id,
             ClaimSessionRow.project_id == claims.repo.project_id,
             SessionRow.project_id == claims.repo.project_id,

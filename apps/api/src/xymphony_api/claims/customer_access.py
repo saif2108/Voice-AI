@@ -2,6 +2,8 @@
 
 import hashlib
 import hmac
+import logging
+import math
 import secrets
 from datetime import timedelta
 from typing import Any
@@ -28,6 +30,8 @@ from xymphony_api.claims.service import ClaimService, digest
 from xymphony_api.errors import AppError
 from xymphony_api.models import OrganizationRow, ProjectRow
 
+logger = logging.getLogger(__name__)
+
 
 def secret_digest(secret: str) -> str:
     return hashlib.sha256(secret.encode()).hexdigest()
@@ -43,7 +47,9 @@ def denied() -> AppError:
 
 def admit(sql: Session, purpose: str, subject: str, limit: int) -> None:
     bucket = secret_digest(purpose + ":" + subject)
-    window = sql.execute(select(func.date_trunc("minute", func.clock_timestamp()))).scalar_one()
+    window, now = sql.execute(
+        select(func.date_trunc("minute", func.clock_timestamp()), func.clock_timestamp())
+    ).one()
     count = sql.scalar(
         insert(CustomerRateRow)
         .values(bucket=bucket, window=window, count=1)
@@ -59,8 +65,20 @@ def admit(sql: Session, purpose: str, subject: str, limit: int) -> None:
         .returning(CustomerRateRow.count)
     )
     if (count or 0) > limit:
+        retry_after = max(1, math.ceil((window + timedelta(minutes=1) - now).total_seconds()))
+        logger.warning(
+            "customer_rate_limit_rejected",
+            extra={
+                "purpose": purpose,
+                "limit": limit,
+                "count": count,
+                "retry_after_seconds": retry_after,
+            },
+        )
         raise AppError(
-            code="customer_rate_limited", message="Too many requests; try later", status_code=429
+            code="customer_rate_limited",
+            message=f"Too many requests; wait up to {retry_after} seconds before retrying.",
+            status_code=429,
         )
 
 

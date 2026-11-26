@@ -2,6 +2,7 @@ from uuid import uuid4
 
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 
@@ -88,12 +89,14 @@ def test_fresh_and_baseline_schema_upgrade(test_engine):
                 finally:
                     seed.dispose()
             command.upgrade(config, "head")
+            expected_head = ScriptDirectory.from_config(config).get_current_head()
+            assert expected_head is not None
             engine = create_engine(url, hide_parameters=True)
             try:
                 with engine.connect() as sql:
                     assert (
                         sql.scalar(text("SELECT version_num FROM alembic_version"))
-                        == "0037_claim_handoffs"
+                        == expected_head
                     )
                     assert (
                         sql.scalar(

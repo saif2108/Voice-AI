@@ -95,6 +95,20 @@ def test_invalid_field_values(field, value):
     assert failure.value.code == "claim_invalid_value"
 
 
+@pytest.mark.parametrize("value", ["2026-11-20", "2024-02-29"])
+def test_incident_date_accepts_canonical_iso_and_leap_day(value):
+    spec = next(f for f in motor_schema().fields if f.id == "incidentDate")
+    validate_value(spec, value)
+
+
+@pytest.mark.parametrize("value", ["20th November 2026", "2026-11", "11/20/2026", "2026-02-30"])
+def test_incident_date_rejects_noncanonical_approximate_or_invalid_dates(value):
+    spec = next(f for f in motor_schema().fields if f.id == "incidentDate")
+    with pytest.raises(AppError) as failure:
+        validate_value(spec, value)
+    assert failure.value.code == "claim_invalid_value"
+
+
 @pytest.mark.parametrize("amount", ["0", "0.10", "2450.00", "999999999999.99"])
 def test_money_remains_exact_decimal_text(amount):
     schema = motor_schema()

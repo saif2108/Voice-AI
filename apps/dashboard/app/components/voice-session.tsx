@@ -50,8 +50,9 @@ function runtimeError(code: string | undefined, retryable?: boolean, retryAfter?
   if (code === "connection_replaced") return "This conversation moved to another connection. This microphone has stopped.";
   if (code === "access_revoked") return "Customer access ended. Request a fresh secure link from your claims operator.";
   if (code === "ended" || code === "disabled") return "This voice session has ended. Your saved claim remains available.";
-  if (code === "tool_use_failed" || code === "invalid_tool_call") return "The agent could not generate a valid claim update. Voice has stopped; your saved claim and conversation remain available.";
   const category = code?.replace(/^(llm|stt|tts|turn)_/, "");
+  if (category === "tool_use_failed") return "The language model could not complete its tool request. Voice has stopped; your saved claim and conversation remain available. No claim update was applied for this turn.";
+  if (category === "invalid_tool_call") return "The language model returned an incomplete tool request. Voice has stopped; your saved claim and conversation remain available. No claim update was applied for this turn.";
   if (category === "output_limit") return "The agent reached its response limit before completing an answer. Voice has stopped. Ask your claims operator to review the agent's output budget; your saved information is unchanged.";
   if (category === "empty_response" || category === "incomplete_stream") return "The agent did not return a complete answer. Voice has stopped; your saved claim and conversation remain available. Ask your claims operator to review the session.";
   if (category === "session_start_rate") return `Speech session start limit reached. That input was not transcribed. Wait ${typeof retryAfter === "number" && Number.isFinite(retryAfter) ? Math.max(1, Math.ceil(retryAfter)) + " seconds" : "at least a minute"} before speaking again.`;

@@ -13,6 +13,7 @@ from xymphony_api import (
 )
 from xymphony_api.claims import (  # noqa: F401
     access_models,
+    local_access_models,
     media_models,
     notification_models,
     review_models,  # noqa: F401

@@ -29,6 +29,13 @@ $env:XYMPHONY_ENV_FILE = 'parent-value'
 function global:docker {
     $args | ConvertTo-Json -Compress | Add-Content -LiteralPath 'CALLS'
     $global:LASTEXITCODE = if ('FAIL' -and $args -contains 'FAIL') { 1 } else { 0 }
+    if ($args -contains '--format' -and $args -contains 'json') {
+        Write-Output (
+            '{"services":{"api":{"environment":' +
+            '{"LOCAL_CUSTOMER_LINK_ISSUANCE_ENABLED":"false"},' +
+            '"ports":[{"host_ip":"127.0.0.1"}]}}}'
+        )
+    }
 }
 try {
     & 'SCRIPT' ACTION EXPLICIT
@@ -79,6 +86,7 @@ def test_start_validates_after_build_and_never_rebuilds_during_up(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     assert [next(x for x in call if x in {"config", "build", "run", "up"}) for call in calls] == [
         "config",
+        "config",
         "build",
         "run",
         "up",
@@ -123,6 +131,12 @@ from dotenv import dotenv_values
 args = sys.argv[1:]
 with Path(__file__).with_name("calls.jsonl").open("a", encoding="utf8") as log:
     log.write(json.dumps(args) + "\\n")
+if "config" in args and "--format" in args and "json" in args:
+    print(json.dumps({"services": {"api": {
+        "environment": {"LOCAL_CUSTOMER_LINK_ISSUANCE_ENABLED": "false"},
+        "ports": [{"host_ip": "127.0.0.1"}],
+    }}}))
+    sys.exit(0)
 if "run" in args:
     from xymphony_api.config import Settings
     env = os.environ.copy()

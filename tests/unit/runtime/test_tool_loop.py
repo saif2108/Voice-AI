@@ -10,13 +10,20 @@ import aiohttp
 import pytest
 from tests.helpers import make_session
 
-from xymphony_contracts import CreateSessionRequest, EventType, MessageRole, TurnStatus
+from xymphony_contracts import (
+    CreateSessionRequest,
+    EventType,
+    MessageRole,
+    TurnStatus,
+    UsageUnit,
+)
 from xymphony_contracts.events import ErrorPayload, LLMResponsePayload
 from xymphony_contracts.llm import (
     LLMMessage,
     LLMRole,
     LLMToolCall,
 )
+from xymphony_contracts.usage import Usage
 from xymphony_providers.fake_llm import FakeLLMProvider, FakeLLMResponse
 from xymphony_providers.fake_tts import FakeTTSProvider
 from xymphony_runtime import (
@@ -109,7 +116,7 @@ def _build_test_runtime(
 
 
 @pytest.mark.asyncio
-async def test_one_tool_call_followed_by_final_text() -> None:
+async def test_one_tool_call_followed_by_final_text(caplog: pytest.LogCaptureFixture) -> None:
     registry = ToolRegistry()
 
     def get_weather(city: str) -> dict[str, Any]:
@@ -132,6 +139,7 @@ async def test_one_tool_call_followed_by_final_text() -> None:
         responses=[
             FakeLLMResponse(
                 chunks=[],
+                usage=Usage(input_units=10, output_units=3, unit=UsageUnit.TOKENS),
                 tool_calls=(
                     LLMToolCall(
                         id="call_weather_1",
@@ -140,7 +148,10 @@ async def test_one_tool_call_followed_by_final_text() -> None:
                     ),
                 ),
             ),
-            FakeLLMResponse(chunks=["Tokyo ", "is sunny."]),
+            FakeLLMResponse(
+                chunks=["Tokyo ", "is sunny."],
+                usage=Usage(input_units=20, output_units=5, unit=UsageUnit.TOKENS),
+            ),
         ]
     )
 
@@ -149,7 +160,8 @@ async def test_one_tool_call_followed_by_final_text() -> None:
         tool_registry=registry,
     )
     await runtime.start()
-    await runtime.handle_input(RuntimeInput.text_input("What is the weather in Tokyo?"))
+    with caplog.at_level("INFO"):
+        await runtime.handle_input(RuntimeInput.text_input("What is the weather in Tokyo?"))
 
     assert len(runtime.turns) == 1
     turn = runtime.turns[0]
@@ -157,6 +169,15 @@ async def test_one_tool_call_followed_by_final_text() -> None:
     assert turn.to_contract().status == TurnStatus.COMMITTED
 
     assert len(llm.requests) == 2
+    usage = next(record for record in caplog.records if record.message == "llm_turn_usage")
+    assert usage.requests == 2
+    assert usage.tool_followup_requests == 1
+    assert usage.tool_iterations == 1
+    assert usage.usage_available_requests == 2
+    assert usage.usage_unavailable_requests == 0
+    assert usage.input_tokens == 30
+    assert usage.output_tokens == 8
+    assert usage.total_reported_tokens == 38
     # TTS received final text only
     assert len(tts.requests) == 1
     assert tts.requests[0].text == "Tokyo is sunny."
@@ -174,6 +195,43 @@ async def test_one_tool_call_followed_by_final_text() -> None:
     assert message_text(persisted[0]) == "What is the weather in Tokyo?"
     assert persisted[1].role == MessageRole.ASSISTANT
     assert message_text(persisted[1]) == "Tokyo is sunny."
+
+
+@pytest.mark.asyncio
+async def test_identical_tool_calls_in_one_response_execute_once_and_report_duplicate() -> None:
+    executions: list[dict[str, int]] = []
+    registry = ToolRegistry()
+    registry.register(
+        Tool(
+            name="record",
+            parameters={"type": "object", "properties": {"a": {}, "b": {}}},
+            handler=lambda a, b: executions.append({"a": a, "b": b}) or {"ok": True},
+        )
+    )
+    llm = FakeLLMProvider(
+        responses=[
+            FakeLLMResponse(
+                chunks=[],
+                tool_calls=(
+                    LLMToolCall(id="first", name="record", arguments='{"a":1,"b":2}'),
+                    LLMToolCall(id="second", name="record", arguments='{"b":2,"a":1}'),
+                ),
+            ),
+            FakeLLMResponse(chunks=["Handled safely."]),
+        ]
+    )
+    runtime, _, _, _ = _build_test_runtime(llm_provider=llm, tool_registry=registry)
+    await runtime.start()
+    await runtime.handle_input(RuntimeInput.text_input("Record values"))
+
+    assert executions == [{"a": 1, "b": 2}]
+    assert len(llm.requests) == 2
+    tool_messages = [
+        message for message in llm.requests[1].messages if message.role == LLMRole.TOOL
+    ]
+    assert [message.tool_call_id for message in tool_messages] == ["first", "second"]
+    assert "duplicate_tool_call_in_response" in tool_messages[1].content
+    await runtime.stop()
 
 
 @pytest.mark.asyncio

@@ -28,7 +28,8 @@ say when this document does not contain the requested fact.
 
 For voice sessions, browser microphone audio travels through LiveKit to the
 runtime worker. Voice activity detection identifies speech boundaries,
-AssemblyAI transcribes each utterance, and the same AgentRuntime handles the
+AssemblyAI transcribes each utterance over the runtime conversation's reused
+healthy streaming connection, and the same AgentRuntime handles the
 transcript, including retrieval. Groq generates the response, ElevenLabs
 synthesizes speech, and LiveKit returns the audio to the browser.
 

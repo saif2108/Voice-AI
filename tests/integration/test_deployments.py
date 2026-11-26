@@ -6,7 +6,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from tests.integration.conftest import BINDING
-from xymphony_api.models import ProjectRow, WorkerAssignmentRow, WorkerRow
+from xymphony_api.models import AgentVersionRow, ProjectRow, WorkerAssignmentRow, WorkerRow
 from xymphony_api.worker_coordination import WorkerCoordinator
 
 
@@ -63,6 +63,46 @@ def test_deployment_lifecycle_pins_sessions(
     assert third.json()["agent_version_id"] == v1
     assert client.get(f"{path}/history").json()["items"][0]["action"] == "rollback"
     assert client.get(f"{path}/status").json()["pinned_sessions"] == 3
+
+
+def test_legacy_claim_tool_version_cannot_be_deployed_or_activated(
+    client: TestClient, project_id: str, test_engine: Engine
+) -> None:
+    agent = client.post(f"/v1/projects/{project_id}/agents", json={"name": "Legacy policy"})
+    agent_id = agent.json()["id"]
+    version_id = _version(client, project_id, agent_id)
+    deployment = client.post(
+        f"/v1/projects/{project_id}/deployments",
+        json={"agent_id": agent_id, "agent_version_id": version_id},
+    )
+    assert deployment.status_code == 201
+
+    # Simulate an immutable version published before the explicit-policy guard existed.
+    with sessionmaker(bind=test_engine).begin() as sql:
+        row = sql.get(AgentVersionRow, UUID(version_id))
+        assert row is not None
+        row.tools = [{"tool_name": "propose_claim_fields", "enabled": True, "params": {}}]
+        row.intelligence = None
+
+    rejected_republish = client.post(
+        f"/v1/projects/{project_id}/agents/{agent_id}/versions/{version_id}/publish"
+    )
+    assert rejected_republish.status_code == 409
+    assert rejected_republish.json()["code"] == "tool_policy_mismatch"
+    assert client.get(
+        f"/v1/projects/{project_id}/agents/{agent_id}/versions/{version_id}"
+    ).json()["status"] == "published"
+
+    base = f"/v1/projects/{project_id}/deployments"
+    rejected_create = client.post(
+        base, json={"agent_id": agent_id, "agent_version_id": version_id}
+    )
+    assert rejected_create.status_code == 409
+    assert rejected_create.json()["code"] == "tool_policy_mismatch"
+    rejected_activate = client.post(f"{base}/{deployment.json()['id']}/activate")
+    assert rejected_activate.status_code == 409
+    assert rejected_activate.json()["code"] == "tool_policy_mismatch"
+    assert client.get(f"{base}/{deployment.json()['id']}").json()["status"] == "draft"
 
 
 def test_worker_claim_heartbeat_expiry_and_project_isolation(

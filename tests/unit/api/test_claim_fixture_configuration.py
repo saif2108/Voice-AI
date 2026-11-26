@@ -38,6 +38,9 @@ def test_acceptance_link_policy_is_synthetic_only_and_never_enables_sends(
     monkeypatch.setattr(fixture, "load_dotenv", lambda *args, **kwargs: False)
     monkeypatch.setenv("XYMPHONY_ENV", "test")
     monkeypatch.setenv("XYMPHONY_ACCEPTANCE_UNTIL_STOPPED", "1")
+    # The manual fixture writes this mapping directly to os.environ. Seed it
+    # through monkeypatch so its synthetic project scope is restored at teardown.
+    monkeypatch.setenv("CUSTOMER_VOICE_VERSIONS", "{}")
     monkeypatch.setenv(
         "DATABASE_URL", "postgresql+psycopg://localhost:5433/xymphony_test_claims_88f97a4087264903"
     )

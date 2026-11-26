@@ -83,9 +83,8 @@ def test_claim_access_delivery_backup_restore(delivery, test_engine):  # noqa: F
             )
         restored = create_engine(source.set(database=target), hide_parameters=True)
         with test_engine.connect() as before, restored.connect() as after:
-            assert (
-                after.scalar(text("SELECT version_num FROM alembic_version"))
-                == "0037_claim_handoffs"
+            assert after.scalar(text("SELECT version_num FROM alembic_version")) == before.scalar(
+                text("SELECT version_num FROM alembic_version")
             )
             for table in [
                 "claim_requests",

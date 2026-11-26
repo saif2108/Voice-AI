@@ -8,7 +8,7 @@ from sqlalchemy.orm import sessionmaker
 from tests.integration.conftest import BINDING
 from xymphony_api.execution_control import PostgresExecutionControl
 from xymphony_api.execution_models import ExecutionBudgetRow, ToolInvocationRow
-from xymphony_api.models import TurnReceiptRow
+from xymphony_api.models import AgentVersionRow, TurnReceiptRow
 from xymphony_api.turn_receipts import PostgresTurnBoundary
 from xymphony_contracts.intelligence import IntelligencePolicy
 from xymphony_contracts.llm import LLMToolCall
@@ -260,3 +260,80 @@ def test_unavailable_cost_pricing_cannot_publish_a_non_runnable_version(client, 
     response = client.post(f"{base}/versions/{version['id']}/publish")
     assert response.status_code == 409 and "pricing_unavailable" in response.text
     assert client.get(f"{base}/versions/{version['id']}").json()["status"] == "draft"
+
+
+@pytest.mark.parametrize(
+    "execution_tools",
+    [
+        [],
+        [{"tool_name": "propose_claim_fields", "risk": "read"}],
+        [{"tool_name": "propose_claim_fields", "risk": "write", "approval_required": True}],
+    ],
+)
+def test_claim_proposal_tool_requires_explicit_write_policy_at_draft_create(
+    client, project_id, execution_tools
+):
+    agent = client.post(f"/v1/projects/{project_id}/agents", json={"name": "Claim policy"}).json()
+    base = f"/v1/projects/{project_id}/agents/{agent['id']}"
+    rejected = client.post(
+        f"{base}/versions",
+        json={
+            "instructions": "Collect claim answers",
+            **BINDING,
+            "tools": [{"tool_name": "propose_claim_fields", "enabled": True}],
+            "intelligence": {"execution": {"tools": execution_tools}},
+        },
+    )
+    assert rejected.status_code == 409 and "tool_policy_mismatch" in rejected.text
+    assert client.get(f"{base}/versions").json()["items"] == []
+
+
+def test_claim_policy_validation_is_consistent_across_create_update_and_publish(
+    client, project_id, db_session
+):
+    agent = client.post(f"/v1/projects/{project_id}/agents", json={"name": "Claim policy"}).json()
+    base = f"/v1/projects/{project_id}/agents/{agent['id']}"
+
+    disabled = client.post(
+        f"{base}/versions",
+        json={
+            "instructions": "Collect claim answers",
+            **BINDING,
+            "tools": [{"tool_name": "propose_claim_fields", "enabled": False}],
+        },
+    )
+    assert disabled.status_code == 201
+
+    enabled = client.post(
+        f"{base}/versions",
+        json={
+            "instructions": "Collect claim answers",
+            **BINDING,
+            "tools": [{"tool_name": "propose_claim_fields", "enabled": True}],
+            "intelligence": {
+                "execution": {
+                    "tools": [{"tool_name": "propose_claim_fields", "risk": "write"}]
+                }
+            },
+        },
+    )
+    assert enabled.status_code == 201
+    version_id = enabled.json()["id"]
+
+    rejected_update = client.patch(
+        f"{base}/versions/{version_id}",
+        json={"intelligence": {"execution": {"tools": []}}},
+    )
+    assert rejected_update.status_code == 409
+    assert "tool_policy_mismatch" in rejected_update.text
+    saved = client.get(f"{base}/versions/{version_id}").json()
+    assert saved["intelligence"]["execution"]["tools"][0]["risk"] == "write"
+
+    row = db_session.get(AgentVersionRow, version_id)
+    row.intelligence = {"execution": {"tools": []}}
+    row.tools = [{"tool_name": "propose_claim_fields", "enabled": True}]
+    db_session.commit()
+    rejected_publish = client.post(f"{base}/versions/{version_id}/publish")
+    assert rejected_publish.status_code == 409
+    assert "tool_policy_mismatch" in rejected_publish.text
+    assert client.get(f"{base}/versions/{version_id}").json()["status"] == "draft"

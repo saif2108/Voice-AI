@@ -2,15 +2,17 @@
 
 import hashlib
 import json
+from datetime import datetime
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session
 
 from xymphony_api.claims.contracts import (
     AttemptCreate,
+    AttemptRecoveryEvidence,
     AttemptStatus,
     AttemptTransition,
     AttemptView,
@@ -29,6 +31,7 @@ from xymphony_api.claims.contracts import (
     FormView,
     MutationResult,
     OperationView,
+    RecoverStaleAttempt,
     Registration,
     RuntimeProposalBatch,
     utcnow,
@@ -53,7 +56,13 @@ from xymphony_api.claims.models import (
 )
 from xymphony_api.claims.repository import ClaimRepository
 from xymphony_api.errors import AppError, ConflictError, NotFoundError
-from xymphony_api.models import SessionRow
+from xymphony_api.models import (
+    ConversationMessageRow,
+    SessionRow,
+    TurnReceiptRow,
+    WorkerAssignmentRow,
+)
+from xymphony_contracts.enums import SessionEndReason, SessionStatus
 
 
 def digest(value: Any) -> str:
@@ -192,6 +201,7 @@ class ClaimService:
         changed: tuple[str, ...] = (),
         attempt: ClaimSessionRow | None = None,
         turn_id: UUID | None = None,
+        recovery: AttemptRecoveryEvidence | None = None,
     ) -> MutationResult:
         self.sql.flush()
         snapshot = self._snapshot(claim)
@@ -213,6 +223,7 @@ class ClaimService:
             schema_version=snapshot.form.schema_version,
             form_revision=snapshot.form.form_revision,
             action=action,
+            recovery=recovery,
             at=utcnow(),
             fields=tuple(
                 FieldChange(
@@ -244,7 +255,17 @@ class ClaimService:
         from xymphony_api.claims.events import append_change
 
         append_change(
-            self.sql, claim.id, claim.project_id, changed, category="fields" if changed else "claim"
+            self.sql,
+            claim.id,
+            claim.project_id,
+            changed,
+            category=(
+                "attempt_recovery"
+                if recovery is not None
+                else "fields"
+                if changed
+                else "claim"
+            ),
         )
         return result
 
@@ -654,6 +675,193 @@ class ClaimService:
         claim.revision += 1
         claim.updated_at = now
         return self._receipt(claim, key, fingerprint, "attempt_transition", attempt=attempt)
+
+    def recover_stale_failed_attempt(
+        self,
+        claim_id: UUID,
+        attempt_id: UUID,
+        body: RecoverStaleAttempt,
+        key: str,
+    ) -> MutationResult:
+        """Atomically fail a narrowly evidenced stale runtime and its claim attempt.
+
+        The voice worker's session advisory lock and assignment row are fenced before
+        acquiring organization/claim locks. Failure details are derived only from the
+        durable uncertain turn receipt; callers cannot provide or replace them.
+        """
+        self.repo.authorize()
+        action = "attempt_failure_recovered"
+        target = f"{claim_id}:{attempt_id}"
+        fingerprint, replay = self._replay(key, action, body, target)
+        if replay is not None:
+            return replay
+
+        # Read without a row lock first: runtime writers lock assignment ownership
+        # before they lock the claim aggregate.
+        runtime_id = self.sql.scalar(
+            select(ClaimSessionRow.runtime_session_id).where(
+                ClaimSessionRow.id == attempt_id,
+                ClaimSessionRow.claim_id == claim_id,
+                ClaimSessionRow.project_id == self.repo.project_id,
+            )
+        )
+        if runtime_id is None or runtime_id != body.expected_runtime_session_id:
+            raise ConflictError("claim_recovery_scope_mismatch", "Attempt runtime does not match")
+
+        self.sql.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": str(runtime_id)},
+        )
+        assignment = self.sql.get(
+            WorkerAssignmentRow, runtime_id, with_for_update=True, populate_existing=True
+        )
+        now = cast(
+            datetime, self.sql.execute(select(func.clock_timestamp())).scalar_one()
+        )
+        if assignment is not None and assignment.lease_expires_at > now:
+            raise ConflictError(
+                "claim_recovery_worker_active", "A valid worker lease still owns this runtime"
+            )
+
+        organization_id, _ = self.repo.authorize(write=True)
+        # Identical concurrent requests can reach the fence together. Recheck the
+        # operation ledger after serialization so the second request replays safely.
+        fingerprint, replay = self._replay(key, action, body, target)
+        if replay is not None:
+            return replay
+
+        claim = self.repo.claim(claim_id, lock=True)
+        self._editable(claim)
+        if claim.status != ClaimStatus.IN_PROGRESS:
+            raise ConflictError("claim_recovery_state_conflict", "Claim is not in progress")
+        if claim.revision != body.expected_claim_revision:
+            self._conflict(claim)
+
+        attempt = self.repo.attempt(claim_id, attempt_id)
+        if (
+            attempt.revision != body.expected_attempt_revision
+            or attempt.runtime_session_id != runtime_id
+            or attempt.status != AttemptStatus.PENDING.value
+            or attempt.started_at is not None
+            or attempt.ended_at is not None
+        ):
+            raise ConflictError("claim_recovery_state_conflict", "Attempt is no longer recoverable")
+
+        active_attempts = self.sql.scalars(
+            select(ClaimSessionRow.id).where(
+                ClaimSessionRow.claim_id == claim_id,
+                ClaimSessionRow.project_id == self.repo.project_id,
+                ClaimSessionRow.status.in_(
+                    [AttemptStatus.PENDING.value, AttemptStatus.IN_PROGRESS.value]
+                ),
+            )
+        ).all()
+        if list(active_attempts) != [attempt_id]:
+            raise ConflictError(
+                "claim_recovery_state_conflict", "Other active claim attempts exist"
+            )
+
+        runtime = self.sql.scalar(
+            select(SessionRow)
+            .where(
+                SessionRow.id == runtime_id,
+                SessionRow.project_id == self.repo.project_id,
+                SessionRow.organization_id == organization_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if (
+            runtime is None
+            or runtime.status != SessionStatus.PAUSED.value
+            or runtime.ended_at is not None
+            or runtime.livekit_room is not None
+            or runtime.end_reason is not None
+            or runtime.error_code not in {None, "context_budget_exceeded"}
+        ):
+            raise ConflictError(
+                "claim_recovery_state_conflict", "Runtime is not a stale failed turn"
+            )
+
+        receipts = self.sql.scalars(
+            select(TurnReceiptRow)
+            .where(
+                TurnReceiptRow.session_id == runtime_id,
+                TurnReceiptRow.project_id == self.repo.project_id,
+            )
+            .with_for_update()
+        ).all()
+        if (
+            len(receipts) != 1
+            or receipts[0].status != "uncertain"
+            or receipts[0].error_category != "context_budget_exceeded"
+            or receipts[0].response is not None
+            or receipts[0].lease_expires_at > now
+        ):
+            raise ConflictError(
+                "claim_recovery_evidence_missing", "Persisted failure evidence is insufficient"
+            )
+        receipt = receipts[0]
+        assistant_message = self.sql.scalar(
+            select(ConversationMessageRow.id)
+            .where(
+                ConversationMessageRow.session_id == runtime_id,
+                ConversationMessageRow.organization_id == organization_id,
+                ConversationMessageRow.role == "assistant",
+            )
+            .limit(1)
+        )
+        if assistant_message is not None:
+            raise ConflictError(
+                "claim_recovery_outcome_conflict",
+                "An assistant outcome already exists for this runtime",
+            )
+
+        form = self.repo.form(claim_id, lock=True)
+        generation_before = assignment.generation if assignment is not None else None
+        lease_expired = assignment is not None and assignment.lease_expires_at <= now
+        if assignment is not None:
+            assignment.generation += 1
+            assignment.lease_expires_at = now
+
+        attempt.status = AttemptStatus.FAILED.value
+        attempt.revision += 1
+        attempt.ended_at = now
+        runtime.status = SessionStatus.FAILED.value
+        runtime.ended_at = now
+        runtime.end_reason = SessionEndReason.ERROR.value
+        runtime.error_code = receipt.error_category
+        runtime.livekit_room = None
+        runtime.updated_at = now
+        claim.revision += 1
+        claim.updated_at = now
+
+        evidence = AttemptRecoveryEvidence(
+            failure_code="context_budget_exceeded",
+            previous_attempt_status="pending",
+            resulting_attempt_status="failed",
+            previous_runtime_status="paused",
+            resulting_runtime_status="failed",
+            turn_receipt_id=receipt.id,
+            turn_outcome="uncertain",
+            turn_error_category="context_budget_exceeded",
+            worker_assignment_present=assignment is not None,
+            worker_lease_expired=lease_expired,
+            worker_lease_revoked=assignment is not None,
+            worker_assignment_generation_before=generation_before,
+            worker_assignment_generation_after=(
+                assignment.generation if assignment is not None else None
+            ),
+            form_revision=form.revision,
+        )
+        return self._receipt(
+            claim,
+            key,
+            fingerprint,
+            action,
+            attempt=attempt,
+            recovery=evidence,
+        )
 
     def operation(self, claim_id: UUID, operation_id: UUID) -> MutationResult:
         self.repo.authorize()

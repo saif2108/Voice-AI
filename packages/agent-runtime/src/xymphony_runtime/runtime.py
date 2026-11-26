@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
 import json
 import logging
@@ -120,6 +121,21 @@ _STT_STREAM_TIMEOUT_SECONDS = 60.0
 _STT_FINALIZE_TIMEOUT_SECONDS = 15.0
 
 EventListener = Callable[[Event], None]
+
+
+def _tool_call_fingerprint(call: LLMToolCall) -> str:
+    """Fingerprint a normalized tool name and canonical JSON arguments."""
+    try:
+        arguments = json.loads(call.arguments)
+        normalized_arguments = json.dumps(
+            arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+    except (TypeError, ValueError):
+        # Invalid arguments are handled by ToolExecutor; still identify bytewise
+        # identical malformed calls without logging their contents.
+        normalized_arguments = call.arguments
+    normalized = call.name.strip().casefold() + "\0" + normalized_arguments
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
 @contextlib.asynccontextmanager
@@ -282,6 +298,7 @@ class AgentRuntime:
         self._finalizing_turns: set[UUID] = set()
         self._speech_ended_turn_ids: set[UUID] = set()
         self._tool_exchanges: dict[UUID, list[dict[str, JsonValue]]] = {}
+        self._llm_usage_by_turn: dict[UUID, dict[str, Any]] = {}
         self._llm_context_assembler = LLMContextAssembler()
         self._summarizer: ConversationSummarizer | None = None
         if llm_provider is not None and llm_config is not None and summary_repository is not None:
@@ -296,11 +313,46 @@ class AgentRuntime:
                 manifest_recorder=context_manifest_recorder,
                 operation_recorder=operation_recorder,
                 summary_repository=summary_repository,
+                usage_recorder=self._record_auxiliary_llm_usage,
             )
 
     @property
     def context(self) -> RuntimeContext:
         return self._context
+
+    def _record_auxiliary_llm_usage(
+        self,
+        turn_id: UUID | None,
+        usage: Any,
+        latency_ms: float,
+        finish_reason: str | None,
+        error_category: str | None,
+    ) -> None:
+        """Add summary-model requests to the owning turn without sharing state."""
+        if turn_id is None:
+            return
+        summary = self._llm_usage_by_turn.get(turn_id)
+        if summary is None:
+            return
+        summary["requests"] += 1
+        summary["auxiliary_requests"] = summary.get("auxiliary_requests", 0) + 1
+        rounded_latency = round(latency_ms, 3)
+        summary["llm_latency_ms"] += rounded_latency
+        summary.setdefault("request_latencies_ms", []).append(rounded_latency)
+        if usage is None:
+            summary["usage_unavailable_requests"] += 1
+        else:
+            summary["input_tokens"] += usage.input_units
+            summary["output_tokens"] += usage.output_units
+            summary["usage_available_requests"] += 1
+        if finish_reason:
+            summary["finish_categories"].append(f"summary:{finish_reason}")
+        if error_category:
+            summary["provider_error_category"] = error_category
+            summary["failed_requests"] = summary.get("failed_requests", 0) + 1
+            summary["rate_limited"] = summary.get("rate_limited", False) or (
+                "rate_limit" in error_category
+            )
 
     async def assert_execution_owner(self) -> None:
         if self._execution_guard is not None:
@@ -541,6 +593,24 @@ class AgentRuntime:
         await self._run_assistant_pipeline(turn, runtime_input.text.strip())
 
     async def _run_assistant_pipeline(self, turn: RuntimeTurn, user_text: str) -> None:
+        self._llm_usage_by_turn[turn.id] = {
+            "requests": 0,
+            "auxiliary_requests": 0,
+            "failed_requests": 0,
+            "tool_call_requests": 0,
+            "rate_limited": False,
+            "effective_cooldown_seconds": None,
+            "tool_followup_requests": 0,
+            "tool_iterations": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "usage_available_requests": 0,
+            "usage_unavailable_requests": 0,
+            "request_latencies_ms": [],
+            "llm_latency_ms": 0.0,
+            "finish_categories": [],
+            "provider_error_category": None,
+        }
         task = asyncio.current_task()
         if task is not None:
             self._pipeline_tasks[turn.id] = task
@@ -601,6 +671,29 @@ class AgentRuntime:
                             error_code=turn.error_code,
                         )
                 finally:
+                    usage = self._llm_usage_by_turn.pop(turn.id, None)
+                    if usage is not None and usage["requests"]:
+                        logger.info(
+                            "llm_turn_usage",
+                            extra={
+                                "session_id": str(self._context.session_id),
+                                "turn_id": str(turn.id),
+                                "provider_key": self._llm_config.provider_key
+                                if self._llm_config
+                                else None,
+                                "model": self._llm_config.model if self._llm_config else None,
+                                **usage,
+                                "total_reported_tokens": usage["input_tokens"]
+                                + usage["output_tokens"]
+                                if usage["usage_unavailable_requests"] == 0
+                                else None,
+                                "state": "failed"
+                                if turn.error_code
+                                else "cancelled"
+                                if self._context.is_turn_cancelled(turn.id)
+                                else "completed",
+                            },
+                        )
                     self._pipeline_tasks.pop(turn.id, None)
 
     async def _run_assistant_pipeline_impl(self, turn: RuntimeTurn, user_text: str) -> None:
@@ -666,6 +759,15 @@ class AgentRuntime:
         except ContextBudgetExceededError as exc:
             cancel_token.cancel()
             turn.fail(error_code="context_budget_exceeded")
+            logger.info(
+                "context_budget_exceeded",
+                extra={
+                    "session_id": str(self._context.session_id),
+                    "turn_id": str(turn.id),
+                    "error_message": str(exc),
+                    "budget_diagnostics": exc.diagnostics,
+                },
+            )
             self.admit_event(
                 error_event(
                     self._context,
@@ -1888,6 +1990,7 @@ class AgentRuntime:
                         "session_id": str(self._context.session_id),
                         "turn_id": str(turn.id),
                         "error_message": str(exc),
+                        "budget_diagnostics": exc.diagnostics,
                     },
                 )
                 return None
@@ -1901,6 +2004,14 @@ class AgentRuntime:
                     turn.id,
                     assembly.manifest,
                 )
+            request = request.model_copy(update={"correlation_id": model_request_id.hex})
+            turn_usage = self._llm_usage_by_turn.get(turn.id)
+            request_usage_seen = False
+            request_started = perf_counter()
+            if turn_usage is not None:
+                turn_usage["requests"] += 1
+                if iteration > 0:
+                    turn_usage["tool_followup_requests"] += 1
             full_text_parts: list[str] = []
             if self._grounding_repository is not None:
                 selected_ids = {
@@ -1927,6 +2038,7 @@ class AgentRuntime:
                 extra={
                     "session_id": str(self._context.session_id),
                     "turn_id": str(turn.id),
+                    "correlation_id": model_request_id.hex,
                     "provider_key": self._llm_config.provider_key,
                     "iteration": iteration,
                 },
@@ -1966,9 +2078,37 @@ class AgentRuntime:
                                     if len(accumulated_tool_calls) + len(chunk.tool_calls) > 16:
                                         raise RuntimeError("Tool call limit exceeded")
                                     accumulated_tool_calls.extend(chunk.tool_calls)
+                                if chunk.usage is not None and turn_usage is not None:
+                                    # One usage snapshot per provider request, even if an
+                                    # adapter repeats terminal metadata in multiple chunks.
+                                    if not request_usage_seen:
+                                        turn_usage["input_tokens"] += chunk.usage.input_units
+                                        turn_usage["output_tokens"] += chunk.usage.output_units
+                                        turn_usage["usage_available_requests"] += 1
+                                        request_usage_seen = True
                 finally:
                     self._context.provider_call_id = None
+                    if turn_usage is not None:
+                        request_latency_ms = round((perf_counter() - request_started) * 1000, 3)
+                        turn_usage["llm_latency_ms"] += request_latency_ms
+                        turn_usage["request_latencies_ms"].append(request_latency_ms)
+                        if not request_usage_seen:
+                            turn_usage["usage_unavailable_requests"] += 1
+                        if finish_reason:
+                            turn_usage["finish_categories"].append(finish_reason)
             except ProviderError as exc:
+                if turn_usage is not None:
+                    turn_usage["provider_error_category"] = exc.category or exc.code.value
+                    turn_usage["failed_requests"] += 1
+                    limited = exc.code == ProviderErrorCode.RATE_LIMIT or (
+                        exc.category is not None and "rate_limit" in exc.category
+                    )
+                    turn_usage["rate_limited"] = turn_usage["rate_limited"] or limited
+                    if limited and exc.retry_after_seconds is not None:
+                        turn_usage["effective_cooldown_seconds"] = max(
+                            turn_usage["effective_cooldown_seconds"] or 0,
+                            exc.retry_after_seconds,
+                        )
                 if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
                     return None
                 turn.fail(error_code=f"llm_{exc.category}" if exc.category else exc.code.value)
@@ -1992,6 +2132,7 @@ class AgentRuntime:
                     extra={
                         "session_id": str(self._context.session_id),
                         "turn_id": str(turn.id),
+                        "correlation_id": model_request_id.hex,
                         "error_code": exc.code.value,
                         "provider_key": exc.provider_key,
                         "failure_category": exc.category,
@@ -2069,6 +2210,10 @@ class AgentRuntime:
                 )
                 return full_text
 
+            if turn_usage is not None:
+                turn_usage["tool_iterations"] += 1
+                turn_usage["tool_call_requests"] += 1
+
             if not expose_tools:
                 turn.fail(error_code="unexpected_tool_call")
                 self.admit_event(
@@ -2083,13 +2228,34 @@ class AgentRuntime:
                 return None
 
             tool_results: list[ToolResult] = []
+            response_tool_fingerprints: set[str] = set()
             for tool_call in accumulated_tool_calls:
                 if cancel.cancelled or self._context.is_turn_cancelled(turn.id):
                     return None
 
-                if self._tool_executor is not None:
+                fingerprint = _tool_call_fingerprint(tool_call)
+                if fingerprint in response_tool_fingerprints:
+                    logger.info(
+                        "duplicate_tool_call_suppressed",
+                        extra={
+                            "session_id": str(self._context.session_id),
+                            "turn_id": str(turn.id),
+                            "tool_name": tool_call.name,
+                            "fingerprint": fingerprint,
+                            "scope": "same_model_response",
+                        },
+                    )
+                    res = ToolResult.failure_result(
+                        tool_call_id=tool_call.id,
+                        tool_name=tool_call.name,
+                        error="duplicate_tool_call_in_response",
+                        error_code=ToolErrorCode.EXECUTION_FAILED,
+                    )
+                elif self._tool_executor is not None:
+                    response_tool_fingerprints.add(fingerprint)
                     res = await self._execute_tool_call(tool_call, cancel=cancel, turn_id=turn.id)
                 else:
+                    response_tool_fingerprints.add(fingerprint)
                     res = ToolResult.failure_result(
                         tool_call_id=tool_call.id,
                         tool_name=tool_call.name,

@@ -235,8 +235,14 @@ def test_assembler_budget_is_deterministic() -> None:
 
 
 @pytest.mark.asyncio
-async def test_runtime_oversized_user_fails_turn_without_llm() -> None:
-    runtime = make_pipeline_runtime()
+async def test_runtime_oversized_user_fails_turn_without_llm(caplog) -> None:
+    import logging
+
+    from xymphony_providers.fake_llm import FakeLLMProvider
+
+    provider = FakeLLMProvider()
+    runtime = make_pipeline_runtime(llm_provider=provider)
+    private_text = "private-synthetic-customer-utterance" * 20
     runtime._llm_config = LLMRuntimeConfig(  # noqa: SLF001
         provider_key="fake",
         model="fake-model",
@@ -244,11 +250,32 @@ async def test_runtime_oversized_user_fails_turn_without_llm() -> None:
         max_input_tokens=2,
     )
     await runtime.start()
-    await runtime.handle_input(RuntimeInput.text_input("x" * 100))
+    with caplog.at_level(logging.INFO, logger="xymphony_runtime.runtime"):
+        await runtime.handle_input(RuntimeInput.text_input(private_text))
     turn = runtime.turns[0]
     assert turn.state == RuntimeTurnLifecycleState.FAILED
     assert any(event.type == EventType.ERROR for event in runtime.admitted_events)
     assert not any(event.type == EventType.LLM_RESPONSE for event in runtime.admitted_events)
+    assert provider.requests == []
+    record = next(
+        record for record in caplog.records if record.message == "context_budget_exceeded"
+    )
+    assert record.budget_diagnostics["input_limit_tokens"] == 2
+    assert record.budget_diagnostics["estimated_required_input_tokens"] > 2
+    assert private_text not in str(record.__dict__)
+    await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_valid_context_reaches_mock_provider_dispatch() -> None:
+    from xymphony_providers.fake_llm import FakeLLMProvider
+
+    provider = FakeLLMProvider(chunks=["synthetic reply"])
+    runtime = make_pipeline_runtime(llm_provider=provider)
+    await runtime.start()
+    await runtime.handle_input(RuntimeInput.text_input("hello"))
+    assert len(provider.requests) == 1
+    assert provider.requests[0].messages[-1].content == "hello"
     await runtime.stop()
 
 

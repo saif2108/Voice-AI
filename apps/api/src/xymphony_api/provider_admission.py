@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import math
 import os
 from collections.abc import AsyncIterator, Callable
 from hashlib import sha256
@@ -93,26 +94,49 @@ class ProviderAdmission:
                 ),
                 {"key": self.account},
             )
-            blocked = sql.scalar(
+            cooldown_remaining = sql.scalar(
                 text(
-                    "SELECT expires_at > clock_timestamp() "
+                    "SELECT GREATEST(0, EXTRACT(EPOCH FROM expires_at - clock_timestamp())) "
                     "FROM provider_cooldowns WHERE account = :key"
                 ),
                 {"key": self.account},
             )
-            count = sql.scalar(
-                text("SELECT count(*) FROM provider_slots WHERE account = :key"),
+            count, slot_remaining = sql.execute(
+                text(
+                    "SELECT count(*), EXTRACT(EPOCH FROM min(expires_at) - clock_timestamp()) "
+                    "FROM provider_slots WHERE account = :key"
+                ),
                 {"key": self.account},
-            )
-            if blocked or int(count or 0) >= self.limit:
+            ).one()
+            reason: str | None = None
+            retry_after: float | None = None
+            if cooldown_remaining is not None and float(cooldown_remaining) > 0:
+                reason = "rate_limit"
+                retry_after = max(1, math.ceil(float(cooldown_remaining)))
+            elif int(count or 0) >= self.limit:
+                reason = "concurrent_capacity"
+                if slot_remaining is not None:
+                    retry_after = max(1, math.ceil(float(slot_remaining)))
+            if reason is not None:
                 from xymphony_api.metrics_state import rejection
 
                 rejection("provider_busy")
+                logger.info(
+                    "provider_admission_denied",
+                    extra={
+                        "provider_key": self.provider_key,
+                        "failure_category": reason,
+                        "retry_after_seconds": retry_after,
+                    },
+                )
                 raise ProviderError(
                     code=ProviderErrorCode.RATE_LIMIT,
                     message="Provider account is busy; try again later",
                     provider_key=self.provider_key,
                     retryable=True,
+                    category=reason,
+                    status=429,
+                    retry_after_seconds=retry_after,
                 )
             # Lease exceeds the strictly bounded coroutine lifetime. A killed
             # process leaks only this finite lease, never a permanent slot.
@@ -175,6 +199,24 @@ class ProviderAdmission:
                 from xymphony_api.metrics_state import rejection
 
                 rejection("provider_rate_limit")
+            if limited and acquired:
+                # The account-wide cooldown is the effective retry boundary, even
+                # when the provider's Retry-After header is shorter. Do not tell
+                # the customer to retry while this process-wide admission gate
+                # will still reject the request.
+                effective_delay = max(
+                    float(self.cooldown), float(exc.retry_after_seconds or 0)
+                )
+                if effective_delay > (exc.retry_after_seconds or 0):
+                    raise ProviderError(
+                        code=exc.code,
+                        message=exc.message,
+                        provider_key=exc.provider_key,
+                        retryable=exc.retryable,
+                        category=exc.category,
+                        status=exc.status,
+                        retry_after_seconds=effective_delay,
+                    ) from exc
             raise
         except TimeoutError as exc:
             raise ProviderError(

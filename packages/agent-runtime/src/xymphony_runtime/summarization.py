@@ -15,6 +15,7 @@ from xymphony_contracts.persistence import ConversationSummaryRepository
 from xymphony_contracts.provider import CancellationToken, ProviderError
 from xymphony_contracts.session import Message
 from xymphony_contracts.summary import ConversationSummary
+from xymphony_contracts.usage import Usage
 from xymphony_runtime.context import RuntimeContext
 from xymphony_runtime.context_budget import ContextBudgetPolicy
 from xymphony_runtime.context_manifest import ContextManifestRecorder
@@ -94,12 +95,15 @@ class ConversationSummarizer:
         current_turn: Callable[[], UUID | None] | None = None,
         manifest_recorder: ContextManifestRecorder | None = None,
         operation_recorder: OperationRecorder | None = None,
+        usage_recorder: Callable[[UUID | None, Usage | None, float, str | None, str | None], None]
+        | None = None,
     ) -> None:
         self._llm_provider = llm_provider
         self._llm_config = llm_config
         self._generation_config = generation_config or llm_config
         self._context, self._current_turn = context, current_turn
         self._manifest_recorder, self._operation_recorder = manifest_recorder, operation_recorder
+        self._usage_recorder = usage_recorder
         self._summary_repository = summary_repository
         self._budget_policy = budget_policy or ContextBudgetPolicy()
 
@@ -466,6 +470,10 @@ class ConversationSummarizer:
             context.provider_call_id = request_id.hex
         parts: list[str] = []
         iterator = self._llm_provider.stream(request, cancel=cancel)
+        started = asyncio.get_running_loop().time()
+        usage: Usage | None = None
+        finish_reason: str | None = None
+        error_category: str | None = None
         try:
             if context and turn_id:
                 with observe(
@@ -481,6 +489,8 @@ class ConversationSummarizer:
                         if chunk.tool_calls:
                             raise ValueError("Summary model must not call tools")
                         parts.append(chunk.delta)
+                        usage = usage or chunk.usage
+                        finish_reason = chunk.finish_reason or finish_reason
             else:
                 async for chunk in iterator:
                     if cancel.cancelled:
@@ -488,10 +498,23 @@ class ConversationSummarizer:
                     if chunk.tool_calls:
                         raise ValueError("Summary model must not call tools")
                     parts.append(chunk.delta)
+                    usage = usage or chunk.usage
+                    finish_reason = chunk.finish_reason or finish_reason
+        except ProviderError as exc:
+            error_category = exc.category or exc.code.value
+            raise
         finally:
             close = getattr(iterator, "aclose", None)
             if close is not None:
                 await close()
             if context:
                 context.provider_call_id = previous_call
+            if self._usage_recorder:
+                self._usage_recorder(
+                    turn_id,
+                    usage,
+                    (asyncio.get_running_loop().time() - started) * 1000,
+                    finish_reason,
+                    error_category,
+                )
         return "".join(parts)

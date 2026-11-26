@@ -4,6 +4,7 @@ from threading import Event
 import pytest
 
 from xymphony_api.provider_admission import ProviderAdmission
+from xymphony_contracts.provider import ProviderError, ProviderErrorCode
 
 
 async def test_cancelled_sql_acquisition_is_released_after_late_commit():
@@ -62,3 +63,62 @@ async def test_unknown_stream_cleanup_does_not_refund_concurrency_lease():
     wrapped.release = lambda *args, **kwargs: released.append(True)
     assert [item async for item in wrapped._call("stream")] == ["synthetic"]
     assert not released
+
+
+async def test_provider_retry_after_includes_effective_account_cooldown():
+    class RateLimitedProvider:
+        async def stream(self, *_args, **_kwargs):
+            raise ProviderError(
+                code=ProviderErrorCode.RATE_LIMIT,
+                message="Temporarily rate limited",
+                provider_key="groq",
+                retryable=True,
+                status=429,
+                retry_after_seconds=2,
+            )
+            yield None
+
+    wrapped = object.__new__(ProviderAdmission)
+    wrapped.provider_key, wrapped.deadline, wrapped.cooldown = "groq", 1, 30
+    wrapped.provider, wrapped.policy = RateLimitedProvider(), None
+    wrapped.acquire = lambda _token: None
+    released = []
+    wrapped.release = lambda _token, *, rate_limited: released.append(rate_limited)
+
+    with pytest.raises(ProviderError) as failure:
+        async for _ in wrapped._call("stream"):
+            pass
+
+    assert failure.value.category == "rate_limit"
+    assert failure.value.retry_after_seconds == 30
+    assert released == [True]
+
+
+async def test_local_cooldown_reports_remaining_delay_without_provider_call():
+    from types import SimpleNamespace
+
+    wrapped = object.__new__(ProviderAdmission)
+    wrapped.provider_key, wrapped.deadline, wrapped.cooldown = "groq", 1, 30
+    def provider_called(*_args, **_kwargs):
+        pytest.fail("provider called")
+
+    wrapped.provider = SimpleNamespace(stream=provider_called)
+    wrapped.policy = None
+
+    def denied(_token):
+        raise ProviderError(
+            code=ProviderErrorCode.RATE_LIMIT,
+            message="Provider cooldown active",
+            provider_key="groq",
+            retryable=True,
+            status=429,
+            retry_after_seconds=17,
+        )
+
+    wrapped.acquire = denied
+
+    with pytest.raises(ProviderError) as failure:
+        async for _ in wrapped._call("stream"):
+            pass
+
+    assert failure.value.retry_after_seconds == 17

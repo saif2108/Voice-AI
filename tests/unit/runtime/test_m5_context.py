@@ -43,6 +43,46 @@ def test_tool_schema_is_mandatory_budget() -> None:
         )
 
 
+def test_over_budget_error_has_actionable_content_free_diagnostics() -> None:
+    private_claim_value = "Synthetic claimant private value"
+    with pytest.raises(ContextBudgetExceededError) as caught:
+        LLMContextAssembler().assemble(
+            history=(),
+            current_user_text="Hello",
+            config=config(),
+            extra_messages=(LLMMessage(role=LLMRole.SYSTEM, content=private_claim_value * 80),),
+            tools=(LLMToolDefinition(name="propose_claim_fields", description="Allowed fields"),),
+        )
+
+    diagnostics = caught.value.diagnostics
+    assert diagnostics["input_limit_tokens"] == 512
+    assert diagnostics["output_reserve_tokens"] == 128
+    assert diagnostics["context_window_tokens"] == 1024
+    assert diagnostics["estimated_required_input_tokens"] > diagnostics["input_limit_tokens"]
+    assert diagnostics["over_by_tokens"] == (
+        diagnostics["estimated_required_input_tokens"] - diagnostics["input_limit_tokens"]
+    )
+    accounted = sum(
+        diagnostics[key]
+        for key in (
+            "system_instructions_tokens",
+            "claim_context_and_other_required_messages_tokens",
+            "tool_schema_tokens",
+            "tool_exchange_tokens",
+            "current_user_tokens",
+            "knowledge_context_tokens",
+            "memory_context_tokens",
+            "summary_context_tokens",
+            "protocol_overhead_tokens",
+        )
+    )
+    assert accounted == diagnostics["estimated_required_input_tokens"]
+    assert diagnostics["claim_context_and_other_required_messages_tokens"] > 0
+    assert diagnostics["tool_schema_tokens"] > 0
+    assert diagnostics["conversation_history_messages_included"] == 0
+    assert private_claim_value not in str(diagnostics)
+
+
 def test_accumulated_exchanges_count_arguments_and_results() -> None:
     messages = (
         LLMMessage(

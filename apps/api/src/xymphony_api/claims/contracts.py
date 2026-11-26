@@ -252,6 +252,13 @@ class AttemptTransition(ExpectedClaim):
     target: AttemptStatus
 
 
+class RecoverStaleAttempt(ExpectedClaim):
+    """Optimistic guard for recovery; the failure reason is server-derived."""
+
+    expected_attempt_revision: int = Field(strict=True, ge=1)
+    expected_runtime_session_id: UUID
+
+
 class FieldMutation(Contract):
     expected_form_revision: int = Field(strict=True, ge=1)
     expected_field_revision: int = Field(strict=True, ge=1)
@@ -344,6 +351,26 @@ class FieldChange(Contract):
     status: FieldStatus
 
 
+class AttemptRecoveryEvidence(Contract):
+    """Sanitized immutable evidence for a failed runtime/attempt recovery."""
+
+    failure_code: Literal["context_budget_exceeded"]
+    previous_attempt_status: Literal["pending"]
+    resulting_attempt_status: Literal["failed"]
+    previous_runtime_status: Literal["paused"]
+    resulting_runtime_status: Literal["failed"]
+    turn_receipt_id: UUID
+    turn_outcome: Literal["uncertain"]
+    turn_error_category: Literal["context_budget_exceeded"]
+    worker_assignment_present: bool
+    worker_lease_expired: bool
+    worker_lease_revoked: bool
+    worker_assignment_generation_before: int | None
+    worker_assignment_generation_after: int | None
+    form_revision: int
+    form_revision_unchanged: Literal[True] = True
+
+
 class ClaimChange(Contract):
     """Private committed-state metadata. Not published; contains no field/contact values."""
 
@@ -362,6 +389,7 @@ class ClaimChange(Contract):
     form_revision: int
     action: str
     fields: tuple[FieldChange, ...] = ()
+    recovery: AttemptRecoveryEvidence | None = None
     at: AwareDatetime
 
 

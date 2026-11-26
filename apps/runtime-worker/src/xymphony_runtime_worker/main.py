@@ -544,6 +544,7 @@ def mark_worker_failed(session_id: UUID, room: str) -> None:
             and row.status
             not in {
                 SessionStatus.COMPLETED.value,
+                SessionStatus.FAILED.value,
                 SessionStatus.TERMINATED.value,
             }
         ):

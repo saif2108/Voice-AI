@@ -19,6 +19,7 @@ from xymphony_api.claims.access_models import (
 )
 from xymphony_api.claims.contracts import (
     AttemptCreate,
+    AttemptStatus,
     ClaimStatus,
     ClaimTransition,
     Contract,
@@ -26,14 +27,21 @@ from xymphony_api.claims.contracts import (
 )
 from xymphony_api.claims.customer_access import CustomerClaimService, denied
 from xymphony_api.claims.events import append_change
-from xymphony_api.claims.models import ClaimRequestRow, ClaimSessionRow
+from xymphony_api.claims.models import ClaimOperationRow, ClaimRequestRow, ClaimSessionRow
 from xymphony_api.claims.review import ConfirmReview, ReviewService
 from xymphony_api.claims.review_models import ReviewOperationRow
 from xymphony_api.claims.service import digest
 from xymphony_api.errors import AppError, ConflictError
-from xymphony_api.models import AgentVersionRow, MembershipRow, SessionRow, WorkerAssignmentRow
+from xymphony_api.models import (
+    AgentVersionRow,
+    MembershipRow,
+    SessionRow,
+    TurnReceiptRow,
+    WorkerAssignmentRow,
+)
 from xymphony_api.schemas import SessionCreateRequest
 from xymphony_api.services import SessionService
+from xymphony_contracts.enums import SessionStatus
 
 
 class SubmitIntake(ConfirmReview):
@@ -70,6 +78,35 @@ def voice_receipt(sql: Session, runtime_id: UUID) -> CustomerOperationRow | None
         .order_by(CustomerOperationRow.created_at.desc())
         .limit(1)
     )
+
+
+def customer_voice_runtime_ids(
+    sql: Session, customer_session_id: UUID, claim_id: UUID, project_id: UUID
+) -> list[UUID]:
+    """Return only runtimes explicitly issued to this customer session and claim."""
+    receipts = sql.scalars(
+        select(CustomerOperationRow)
+        .where(
+            CustomerOperationRow.customer_session_id == customer_session_id,
+            CustomerOperationRow.claim_id == claim_id,
+            CustomerOperationRow.project_id == project_id,
+            CustomerOperationRow.result["kind"].as_string() == "browser_intake",
+            ~CustomerOperationRow.request_key.like("browser-recover:%"),
+        )
+        .order_by(CustomerOperationRow.created_at.desc())
+        .limit(128)
+    ).all()
+    result: list[UUID] = []
+    seen: set[UUID] = set()
+    for receipt in receipts:
+        try:
+            runtime_id = UUID(receipt.result["runtime_session_id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if runtime_id not in seen:
+            result.append(runtime_id)
+            seen.add(runtime_id)
+    return result
 
 
 def customer_voice_valid(sql: Session, runtime_id: UUID) -> bool:
@@ -123,6 +160,102 @@ def voice_settling(sql: Session, claim_id: UUID) -> bool:
         )
         is not None
     )
+
+
+def recovered_attempt_failure(
+    sql: Session, claim_id: UUID, project_id: UUID, runtime_session_id: UUID
+) -> bool:
+    """Return true only for an attempt with the durable recovery audit receipt."""
+    attempt = sql.scalar(
+        select(ClaimSessionRow).where(
+            ClaimSessionRow.claim_id == claim_id,
+            ClaimSessionRow.project_id == project_id,
+            ClaimSessionRow.runtime_session_id == runtime_session_id,
+            ClaimSessionRow.status == AttemptStatus.FAILED.value,
+        )
+    )
+    if attempt is None:
+        return False
+    operations = sql.scalars(
+        select(ClaimOperationRow).where(
+            ClaimOperationRow.claim_id == claim_id,
+            ClaimOperationRow.project_id == project_id,
+            ClaimOperationRow.action == "attempt_failure_recovered",
+        )
+    ).all()
+    return any(
+        (change := row.result.get("operation", {}).get("change", {})).get(
+            "claim_session_id"
+        )
+        == str(attempt.id)
+        and change.get("runtime_session_id") == str(runtime_session_id)
+        and change.get("recovery", {}).get("failure_code") == "context_budget_exceeded"
+        for row in operations
+    )
+
+
+def assert_claim_runtime_idle(sql: Session, claim_id: UUID, project_id: UUID) -> None:
+    """Keep intake closed while any attempt, resumable runtime, or lease is live."""
+    active_attempt = sql.scalar(
+        select(ClaimSessionRow.id)
+        .where(
+            ClaimSessionRow.claim_id == claim_id,
+            ClaimSessionRow.project_id == project_id,
+            ClaimSessionRow.status.in_(
+                [AttemptStatus.PENDING.value, AttemptStatus.IN_PROGRESS.value]
+            ),
+        )
+        .limit(1)
+    )
+    if active_attempt is not None:
+        raise ConflictError("claim_attempt_active", "Another claim conversation is active")
+
+    resumable_runtime = sql.scalar(
+        select(SessionRow.id)
+        .join(ClaimSessionRow, ClaimSessionRow.runtime_session_id == SessionRow.id)
+        .where(
+            ClaimSessionRow.claim_id == claim_id,
+            ClaimSessionRow.project_id == project_id,
+            SessionRow.project_id == project_id,
+            SessionRow.status.not_in(
+                [
+                    SessionStatus.COMPLETED.value,
+                    SessionStatus.FAILED.value,
+                    SessionStatus.TERMINATED.value,
+                ]
+            ),
+        )
+        .limit(1)
+    )
+    if resumable_runtime is not None:
+        raise ConflictError("claim_attempt_active", "A prior runtime is still resumable")
+
+    active_assignment = sql.scalar(
+        select(WorkerAssignmentRow.session_id)
+        .join(ClaimSessionRow, ClaimSessionRow.runtime_session_id == WorkerAssignmentRow.session_id)
+        .where(
+            ClaimSessionRow.claim_id == claim_id,
+            ClaimSessionRow.project_id == project_id,
+            WorkerAssignmentRow.lease_expires_at > func.clock_timestamp(),
+        )
+        .limit(1)
+    )
+    if active_assignment is not None:
+        raise ConflictError("claim_voice_settling", "A worker still owns a claim runtime")
+
+    active_turn = sql.scalar(
+        select(TurnReceiptRow.id)
+        .join(ClaimSessionRow, ClaimSessionRow.runtime_session_id == TurnReceiptRow.session_id)
+        .where(
+            ClaimSessionRow.claim_id == claim_id,
+            ClaimSessionRow.project_id == project_id,
+            TurnReceiptRow.project_id == project_id,
+            TurnReceiptRow.status.in_(["accepted", "running"]),
+        )
+        .limit(1)
+    )
+    if active_turn is not None:
+        raise ConflictError("claim_voice_settling", "A claim turn is still active")
 
 
 class CustomerIntake:
@@ -199,6 +332,18 @@ class CustomerIntake:
         claim = self.claims.repo.claim(self.claim_id, lock=True)
         self.claims._editable(claim)
         existing = self.runtime(recover=True, request_id=request_id)
+        if existing is not None and existing.status == SessionStatus.FAILED.value:
+            if not recovered_attempt_failure(
+                self.sql, self.claim_id, self.project, existing.id
+            ):
+                raise ConflictError(
+                    "intake_ended", "The failed conversation requires operator review"
+                )
+            if existing.livekit_room or voice_settling(self.sql, self.claim_id):
+                raise ConflictError(
+                    "claim_voice_settling", "Wait for the previous voice worker to stop"
+                )
+            existing = None
         # A staff-selected new immutable version applies only at a safe pause.
         # Never rewrite a runtime's pinned version or migrate an active room.
         selected_id = AccessSettings().customer_voice_versions.get(str(self.project))
@@ -270,7 +415,12 @@ class CustomerIntake:
         existing = self.runtime(recover=True, request_id=body.request_id)
         if existing is None or existing.id != body.previous_session_id:
             raise ConflictError("stale_intake", "Reload the current conversation before continuing")
-        if existing.status != "completed":
+        if existing.status != "completed" and not (
+            existing.status == SessionStatus.FAILED.value
+            and recovered_attempt_failure(
+                self.sql, self.claim_id, self.project, existing.id
+            )
+        ):
             raise ConflictError("intake_not_completed", "Complete the current conversation first")
         if existing.livekit_room or voice_settling(self.sql, self.claim_id):
             raise ConflictError(
@@ -297,15 +447,8 @@ class CustomerIntake:
         return result
 
     def _create(self, request_id: UUID, claim: ClaimRequestRow) -> SessionRow:
-        if self.sql.scalar(
-            select(ClaimSessionRow.id)
-            .where(
-                ClaimSessionRow.claim_id == self.claim_id,
-                ClaimSessionRow.status.in_(["pending", "in_progress"]),
-            )
-            .limit(1)
-        ):
-            raise ConflictError("claim_attempt_active", "Another claim conversation is active")
+        self.claims._editable(claim)
+        assert_claim_runtime_idle(self.sql, self.claim_id, self.project)
         version_id = AccessSettings().customer_voice_versions.get(str(self.project))
         version = self.sql.get(AgentVersionRow, version_id) if version_id else None
         if not (

@@ -23,6 +23,17 @@ def test_local_draft_preparation_never_publishes_or_probes(test_engine, identity
         assert version.llm.params["reasoning_effort"] == "low"
         assert version.tts.provider_key == "sarvam"
         assert any(t.tool_name == "propose_claim_fields" and t.enabled for t in version.tools)
+        assert version.intelligence.context.context_window_tokens == 32768
+        assert version.intelligence.context.max_input_tokens == 24576
+        assert version.intelligence.context.output_reserve_tokens == 4096
+        policy = next(
+            item
+            for item in version.intelligence.execution.tools
+            if item.tool_name == "propose_claim_fields"
+        )
+        assert policy.risk == "write" and policy.approval_required is False
+        assert "YYYY-MM-DD" in version.instructions
+        assert "ordinal dates" in version.instructions
         sql.commit()
     with Session(test_engine) as sql:
         saved = sql.scalar(select(AgentVersionRow).where(AgentVersionRow.agent_id == agent.id))

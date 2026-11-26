@@ -30,6 +30,8 @@ class LLMContextAssembler:
     policy uses a conservative UTF-8 byte bound plus an explicit safety margin.
     This is an estimate, never actual/billed usage. Schemas and current tool
     exchanges always count; tools/results are never truncated into invalid JSON.
+    A provider-specific tokenizer is intentionally not bundled: the UTF-8 bound
+    is deterministic and errs high for non-ASCII text, but is not billed usage.
     """
 
     def __init__(self, budget_policy: ContextBudgetPolicy | None = None) -> None:
@@ -208,6 +210,14 @@ class LLMContextAssembler:
                 if content and kind not in omitted
             )
 
+        def evidence_token_cost(kind: str, content: str) -> int:
+            return estimate(
+                dumps(
+                    {"untrusted_evidence": kind, "content": content},
+                    ensure_ascii=False,
+                )
+            )
+
         fixed = 0
 
         def evidence_count() -> int:
@@ -220,8 +230,34 @@ class LLMContextAssembler:
             )
 
         while True:
-            fixed = estimate(system()) + overhead + estimate(current_user_text) + overhead
-            fixed += schema_cost + exchange_cost + sum(cost(m) for m in evidence_messages())
+            system_tokens = estimate(system())
+            current_user_tokens = estimate(current_user_text)
+            evidence_token_costs = {
+                kind: evidence_token_cost(kind, content)
+                for kind, content in evidence.items()
+                if policy and content and kind not in omitted
+            }
+            evidence_message_count = len(evidence_token_costs)
+            protocol_overhead = overhead * (2 + len(extra_messages) + evidence_message_count)
+            required_context_tokens = sum(
+                estimate(message.content)
+                for message in extra_messages
+                if not message.tool_calls and not message.tool_call_id
+            )
+            tool_exchange_tokens = sum(
+                cost(message) - overhead
+                for message in extra_messages
+                if message.tool_calls or message.tool_call_id
+            )
+            fixed = (
+                system_tokens
+                + current_user_tokens
+                + schema_cost
+                + required_context_tokens
+                + tool_exchange_tokens
+                + sum(evidence_token_costs.values())
+                + protocol_overhead
+            )
             if (limit is None or fixed <= limit) and (
                 policy is None or evidence_count() <= policy.max_sources
             ):
@@ -237,8 +273,27 @@ class LLMContextAssembler:
                 None,
             )
             if removable is None:
+                diagnostics = {
+                    "context_window_tokens": policy.context_window_tokens if policy else 0,
+                    "input_limit_tokens": limit or 0,
+                    "output_reserve_tokens": reserve,
+                    "estimated_required_input_tokens": fixed,
+                    "over_by_tokens": max(0, fixed - (limit or fixed)),
+                    "system_instructions_tokens": system_tokens,
+                    "claim_context_and_other_required_messages_tokens": required_context_tokens,
+                    "tool_schema_tokens": schema_cost,
+                    "tool_exchange_tokens": tool_exchange_tokens,
+                    "current_user_tokens": current_user_tokens,
+                    "knowledge_context_tokens": evidence_token_costs.get("knowledge", 0),
+                    "memory_context_tokens": evidence_token_costs.get("memory", 0),
+                    "summary_context_tokens": evidence_token_costs.get("summary", 0),
+                    "protocol_overhead_tokens": protocol_overhead,
+                    "conversation_history_messages_available": len(base_history),
+                    "conversation_history_messages_included": 0,
+                }
                 raise ContextBudgetExceededError(
-                    "Required context, tools and output reserve exceed budget"
+                    "Required context, tools and output reserve exceed budget",
+                    diagnostics=diagnostics,
                 )
             omitted.add(removable)
 

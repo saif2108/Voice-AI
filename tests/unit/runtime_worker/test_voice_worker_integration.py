@@ -10,6 +10,7 @@ from tests.unit.runtime.bridge_helpers import bridge_transport_config
 from tests.unit.runtime.voice_helpers import make_voice_bridge
 
 from xymphony_contracts import CreateSessionRequest, EventType, MessageRole
+from xymphony_contracts.intelligence import ContextPolicy, IntelligencePolicy
 from xymphony_contracts.provider import ProviderError, ProviderErrorCode
 from xymphony_contracts.stt import STTTranscriptChunk
 from xymphony_providers.fake_llm import FakeLLMProvider
@@ -168,6 +169,37 @@ def test_runtime_configs_populates_max_input_tokens() -> None:
     version = make_agent_version(llm=llm_binding(params={"max_input_tokens": 500}))
     llm_config, _, _ = runtime_configs_from_version(version)
     assert llm_config.max_input_tokens == 500
+
+
+def test_runtime_config_resolves_explicit_claim_context_and_binding_budgets() -> None:
+    target_policy = ContextPolicy(
+        context_window_tokens=32768,
+        max_input_tokens=24576,
+        output_reserve_tokens=4096,
+    )
+    primary = llm_binding(
+        provider_key="groq",
+        model="openai/gpt-oss-20b",
+        params={"max_input_tokens": 24576, "max_output_tokens": 4096},
+    )
+    version = make_agent_version(
+        llm=primary,
+        intelligence=IntelligencePolicy.model_validate(
+            {
+                "context": target_policy.model_dump(),
+                "models": {"primary": primary.model_dump()},
+            }
+        ),
+    )
+
+    llm_config, _, _ = runtime_configs_from_version(version)
+
+    assert llm_config.max_input_tokens == 24576
+    assert llm_config.max_output_tokens == 4096
+    assert llm_config.context_policy is not None
+    assert llm_config.context_policy.context_window_tokens == 32768
+    assert llm_config.context_policy.max_input_tokens == 24576
+    assert llm_config.context_policy.output_reserve_tokens == 4096
 
 
 def test_runtime_configs_rejects_invalid_max_input_tokens() -> None:

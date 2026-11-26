@@ -15,6 +15,7 @@ from openai import (
     RateLimitError,
 )
 
+from xymphony_api.logging import JsonFormatter
 from xymphony_contracts.llm import (
     LLMMessage,
     LLMRequest,
@@ -351,6 +352,34 @@ def test_interleaved_fragmented_function_names_and_arguments_preserve_call_ident
         ("call-a", "tool_a", '{"y":1}'),
         ("call-b", "tool_b", '{"x":2}'),
     ]
+    assert collector.delta_count == 4
+
+
+@pytest.mark.parametrize(
+    "deltas",
+    [
+        [
+            SimpleNamespace(
+                index=0,
+                id="same",
+                function=SimpleNamespace(name="tool", arguments='{"a":1}'),
+            ),
+            SimpleNamespace(
+                index=1,
+                id="same",
+                function=SimpleNamespace(name="tool", arguments='{"b":2}'),
+            ),
+        ],
+        [SimpleNamespace(id="call", function=SimpleNamespace(name="tool", arguments="{}"))],
+    ],
+)
+def test_duplicate_ids_and_missing_indices_are_not_dispatchable(deltas):
+    collector = _ToolCallCollector()
+    with pytest.raises(ProviderError) as failure:
+        for delta in deltas:
+            collector.feed_delta(delta)
+        collector.to_tool_calls()
+    assert failure.value.category == "invalid_tool_call"
 
 
 def _tool_delta(arguments, *, name="propose_claim_fields", call_id="synthetic-call", index=0):
@@ -432,7 +461,14 @@ async def test_incomplete_calls_never_become_dispatchable(arguments, call_id, fi
             cancel=EventCancellationToken(),
         ):
             emitted.append(chunk)
-    assert failure.value.category == ("output_limit" if finish == "length" else "invalid_tool_call")
+    expected = (
+        "output_limit"
+        if finish == "length"
+        else "incomplete_stream"
+        if finish is None
+        else "invalid_tool_call"
+    )
+    assert failure.value.category == expected
     assert not any(chunk.tool_calls for chunk in emitted)
 
 
@@ -507,6 +543,80 @@ async def test_stream_cleanup_failure_preserves_tool_rejection_category(caplog):
     assert failure.value.category == "tool_use_failed"
     assert "private-provider-diagnostic" not in caplog.text
     assert "private-cleanup-detail" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_tool_rejection_logs_redacted_provider_diagnostics(caplog):
+    import json
+    import logging
+
+    class ProviderRejected(Exception):
+        code = "tool_use_failed"
+        type = "invalid_request_error"
+        status_code = 400
+        request_id = "req_safe-123"
+        body = {
+            "failed_generation": json.dumps(
+                {
+                    "tool_calls": [
+                        {
+                            "id": "private-call-id",
+                            "function": {
+                                "name": "propose_claim_fields",
+                                "arguments": json.dumps(
+                                    {
+                                        "proposals": [
+                                            {"field_id": "incidentDate", "value": "PRIVATE-DATE"}
+                                        ]
+                                    }
+                                ),
+                            },
+                        }
+                    ]
+                }
+            )
+        }
+
+    class RejectedStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise ProviderRejected("private provider body")
+
+    from xymphony_api.claims.contracts import ProposalBatch
+
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock(return_value=RejectedStream())
+    provider = GroqLLMProvider(model="openai/gpt-oss-20b", api_key=_SECRET, client=client)
+    request = _simple_request(
+        model="openai/gpt-oss-20b",
+        correlation_id="corr-0123456789abcdef",
+        tools=(
+            LLMToolDefinition(
+                name="propose_claim_fields", parameters=ProposalBatch.model_json_schema()
+            ),
+        ),
+    )
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(ProviderError) as failure:
+            _ = [c async for c in provider.stream(request, cancel=EventCancellationToken())]
+    assert failure.value.category == "tool_use_failed"
+    record = next(r for r in caplog.records if r.message == "groq_stream_failed")
+    rendered = JsonFormatter().format(record)
+    assert record.provider_key == "groq"
+    assert record.model == "openai/gpt-oss-20b"
+    assert record.correlation_id == "corr-0123456789abcdef"
+    assert record.status == 400 and record.cause_code == "tool_use_failed"
+    assert record.provider_request_id == "req_safe-123"
+    assert record.provider_error_type == "invalid_request_error"
+    assert record.tool_calls_present is True
+    assert record.argument_parsing_completed is True
+    assert record.runtime_dispatch_began is False
+    assert "correlation_id" not in client.chat.completions.create.call_args.kwargs
+    for sensitive in (_SECRET, "PRIVATE-DATE", "private-call-id", "private provider body"):
+        assert sensitive not in rendered
+    assert '"field_id": "str"' in rendered
 
 
 @pytest.mark.asyncio
@@ -833,7 +943,10 @@ async def test_reasoning_is_not_spoken_and_usage_tail_preserves_finish():
                         )
                     ]
                 ),
-                SimpleNamespace(choices=[], usage=SimpleNamespace(completion_tokens=123)),
+                SimpleNamespace(
+                    choices=[],
+                    usage=SimpleNamespace(prompt_tokens=41, completion_tokens=123),
+                ),
             ]
         )
     )
@@ -846,8 +959,19 @@ async def test_reasoning_is_not_spoken_and_usage_tail_preserves_finish():
         )
     ]
     assert "".join(c.delta for c in result) == "Usable answer"
-    assert result[-1].finish_reason == "stop"
+    assert next(chunk for chunk in result if chunk.finish_reason).finish_reason == "stop"
+    assert result[-1].usage is not None
+    assert (result[-1].usage.input_units, result[-1].usage.output_units) == (41, 123)
     assert client.chat.completions.create.call_args.kwargs["reasoning_effort"] == "low"
+
+
+def test_groq_usage_requires_actual_nonnegative_integer_metadata():
+    from xymphony_providers.groq_llm import usage_from_groq
+
+    assert usage_from_groq({"prompt_tokens": 7, "completion_tokens": 3}).input_units == 7
+    assert usage_from_groq({"prompt_tokens": 7}) is None
+    assert usage_from_groq({"prompt_tokens": True, "completion_tokens": 3}) is None
+    assert usage_from_groq({"prompt_tokens": -1, "completion_tokens": 3}) is None
 
 
 @pytest.mark.asyncio

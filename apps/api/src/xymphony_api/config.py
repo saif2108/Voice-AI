@@ -1,4 +1,5 @@
 from functools import lru_cache
+from ipaddress import IPv4Address
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -38,6 +39,8 @@ class Settings(BaseSettings):
     elevenlabs_api_key: str | None = Field(default=None, repr=False)
     sarvam_api_key: str | None = Field(default=None, repr=False)
     dev_routes_enabled: bool | None = None
+    local_customer_link_issuance_enabled: bool = False
+    local_customer_link_issuance_trusted_host_peer: IPv4Address | None = None
     db_pool_size: int = Field(default=5, ge=1, le=100)
     db_max_overflow: int = Field(default=5, ge=0, le=100)
     db_pool_timeout: float = Field(default=5, gt=0, le=60)
@@ -103,8 +106,18 @@ class Settings(BaseSettings):
             c not in "0123456789abcdef" for c in self.embedding_revision
         ):
             raise ValueError("embedding revision must be a pinned commit")
+        host_peer = self.local_customer_link_issuance_trusted_host_peer
+        if host_peer is not None:
+            if self.xymphony_env == "production" or not self.local_customer_link_issuance_enabled:
+                raise ValueError(
+                    "local customer link host peer requires enabled non-production local issuance"
+                )
+            if not host_peer.is_private or host_peer.is_loopback or host_peer.is_link_local:
+                raise ValueError("local customer link host peer must be a private IPv4 address")
         if self.xymphony_env != "production":
             return self
+        if self.local_customer_link_issuance_enabled:
+            raise ValueError("local customer link issuance cannot be enabled in production")
         if self.dev_routes_enabled:
             raise ValueError("development routes cannot be enabled in production")
         if len(self.auth_jwt_secret) < 32:

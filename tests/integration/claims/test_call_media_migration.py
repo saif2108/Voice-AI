@@ -27,7 +27,8 @@ def test_m7_upgrade_preserves_source_and_has_private_scoped_artifact_tables(test
         "sqlalchemy.url",
         source.set(database=name).render_as_string(hide_password=False).replace("%", "%%"),
     )
-    assert ScriptDirectory.from_config(config).get_heads() == ["0037_claim_handoffs"]
+    expected_head = ScriptDirectory.from_config(config).get_current_head()
+    assert expected_head is not None
     command.upgrade(config, "0035_claim_review_evidence")
     engine = create_engine(source.set(database=name), hide_parameters=True)
     identifier = uuid4()
@@ -43,7 +44,7 @@ def test_m7_upgrade_preserves_source_and_has_private_scoped_artifact_tables(test
             == "M7 baseline"
         )
         assert (
-            sql.scalar(text("SELECT version_num FROM alembic_version")) == "0037_claim_handoffs"
+            sql.scalar(text("SELECT version_num FROM alembic_version")) == expected_head
         )
     metadata = inspect(engine)
     for table in (

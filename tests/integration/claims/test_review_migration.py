@@ -27,7 +27,8 @@ def test_previous_head_upgrade_preserves_baseline_and_registers_private_tables(t
         "sqlalchemy.url",
         source.set(database=name).render_as_string(hide_password=False).replace("%", "%%"),
     )
-    assert ScriptDirectory.from_config(config).get_heads() == ["0037_claim_handoffs"]
+    expected_head = ScriptDirectory.from_config(config).get_current_head()
+    assert expected_head is not None
     command.upgrade(config, "0034_claim_notifications")
     engine = create_engine(source.set(database=name), hide_parameters=True)
     identifier = uuid4()
@@ -47,7 +48,7 @@ def test_previous_head_upgrade_preserves_baseline_and_registers_private_tables(t
         )
         assert (
             sql.scalar(text("SELECT version_num FROM alembic_version"))
-            == "0037_claim_handoffs"
+            == expected_head
         )
     metadata = inspect(engine)
     for table in (

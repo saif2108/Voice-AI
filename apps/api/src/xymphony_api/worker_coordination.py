@@ -17,6 +17,7 @@ from xymphony_api.models import (
     WorkerProcessRow,
     WorkerRow,
 )
+from xymphony_contracts.enums import SessionStatus
 
 LEASE_SECONDS = 15
 
@@ -79,6 +80,18 @@ class WorkerCoordinator:
             or row.lease_expires_at <= now
         ):
             raise RuntimeError("assignment ownership lost")
+        session = sql.get(SessionRow, session_id, with_for_update=True, populate_existing=True)
+        if (
+            session is None
+            or session.project_id != row.project_id
+            or session.status
+            in {
+                SessionStatus.COMPLETED.value,
+                SessionStatus.FAILED.value,
+                SessionStatus.TERMINATED.value,
+            }
+        ):
+            raise RuntimeError("session is terminal or outside the assignment scope")
         worker = sql.get(WorkerRow, worker_id, populate_existing=True)
         if worker is None or worker.status != "active" or worker.lease_expires_at <= now:
             raise RuntimeError("worker ownership lost")
@@ -154,11 +167,43 @@ class WorkerCoordinator:
                 )
                 if int(occupied_process or 0) >= process.capacity:
                     return False
-            session = sql.get(SessionRow, session_id)
+            # Serialize with terminalization/recovery before inspecting runtime
+            # eligibility. A queued or replayed identifier must not resurrect a
+            # terminal session, even if its old room/event is delivered late.
+            sql.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": str(session_id)},
+            )
+            now = sql.execute(select(func.clock_timestamp())).scalar_one()
+            expires = now + timedelta(seconds=LEASE_SECONDS)
+            if worker.lease_expires_at <= now:
+                return False
+            if worker.process_id is not None:
+                process = sql.get(
+                    WorkerProcessRow,
+                    worker.process_id,
+                    with_for_update=True,
+                    populate_existing=True,
+                )
+                if (
+                    process is None
+                    or process.status != "active"
+                    or process.lease_expires_at <= now
+                ):
+                    return False
+            session = sql.get(
+                SessionRow, session_id, with_for_update=True, populate_existing=True
+            )
             if (
                 session is None
                 or session.project_id != worker.project_id
                 or session.organization_id != worker.organization_id
+                or session.status
+                in {
+                    SessionStatus.COMPLETED.value,
+                    SessionStatus.FAILED.value,
+                    SessionStatus.TERMINATED.value,
+                }
             ):
                 return False
             occupied = sql.scalar(
@@ -171,10 +216,6 @@ class WorkerCoordinator:
             )
             if int(occupied or 0) >= worker.capacity:
                 return False
-            sql.execute(
-                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-                {"key": str(session_id)},
-            )
             statement = insert(WorkerAssignmentRow).values(
                 session_id=session_id,
                 worker_id=worker_id,

@@ -172,6 +172,7 @@ async def test_sdk_capacity_failure_activates_admission_cooldown_without_retry()
     admission.provider = Provider()
     admission.provider_key = "assemblyai"
     admission.deadline = 10
+    admission.cooldown = 30
     admission.acquire = acquire
     admission.release = release
     for _ in range(2):

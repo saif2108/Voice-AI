@@ -9,7 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session as SqlSession
 
+from xymphony_api.claim_tool_policy import validate_claim_tool_policy
 from xymphony_api.errors import ConflictError, NotFoundError
+from xymphony_api.mapping import version_to_contract
 from xymphony_api.models import (
     AgentRow,
     AgentVersionRow,
@@ -79,6 +81,7 @@ class DeploymentService:
             raise NotFoundError("Agent version not found")
         if row.status != "published":
             raise ConflictError("version_not_published", "Deployment requires a published version")
+        validate_claim_tool_policy(version_to_contract(row))
         return row
 
     def create(

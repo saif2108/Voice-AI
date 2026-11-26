@@ -158,7 +158,9 @@ recipient restrictions must be checked for this account. No route is confirmed.
 
 AssemblyAI: supported local alias `universal-streaming` maps to SDK
 `universal_3_5_pro`; explicit binding still needed. Shared five-start/minute
-ledger, separate concurrency leases, one streaming connection per utterance,
+ledger, separate concurrency leases, one healthy streaming connection reused
+across turns within a runtime (new starts are reserved only after failure or a
+binding change),
 zero SDK reconnect retries, cancellation quarantine/close evidence remain in
 place. Offline tests cover admission, expiry, stale ownership and cleanup.
 Groq SDK: 30s timeout, zero automatic retries; publish availability request 8s.

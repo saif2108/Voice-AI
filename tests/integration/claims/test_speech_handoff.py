@@ -253,7 +253,7 @@ async def test_vendor_final_handoff_commits_claim_conversation_and_turn_receipt(
             json.loads(claim_context.split("\n", 1)[1])["reference_time_utc"]
         )
         assert reference.tzinfo == UTC
-        assert "If the local calendar date is ambiguous" in claim_context
+        assert "If the date is approximate or ambiguous" in claim_context
         assert "Save usable facts from the current answer" in claim_context
         if not any(message["role"] == "tool" for message in kwargs["messages"]):
             from datetime import timedelta

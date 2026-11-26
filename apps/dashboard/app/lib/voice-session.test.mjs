@@ -443,12 +443,23 @@ test("a terminal streamed tool failure stops capture and leaves the saved claim 
   await h.notice({ type: "UserSpeechEnded", turn_id: "speech", sequence: "3" });
   await h.notice({ type: "Error", turn_id: "speech", code: "provider_error", failure_category: "tool_use_failed", stage: "llm", retryable: false, sequence: "4" });
   assert.equal(h.phase(), "error");
-  assert.match(h.error(), /valid claim update/i);
+  assert.match(h.error(), /language model could not complete its tool request/i);
+  assert.match(h.error(), /no claim update was applied/i);
   assert.equal(h.rooms[0].microphone, false);
   assert.equal(h.rooms[0].connected, false);
   assert.equal(h.calls.filter(call => call.url.endsWith("voice-stop")).length, 1);
   assert.equal(h.buttons()[0].props.disabled, true);
   assert.equal(h.calls.some(call => call.url.endsWith("submit")), false);
+  await h.unmount();
+});
+
+test("prefixed LLM tool-use failures are not mislabeled as claim validation", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const h = harness({ customer: true }); await h.start();
+  await h.notice({ type: "UserSpeechStarted", turn_id: "speech", sequence: "1" });
+  await h.notice({ type: "Error", turn_id: "speech", code: "llm_tool_use_failed", retryable: false, sequence: "2" });
+  assert.match(h.error(), /language model could not complete its tool request/i);
+  assert.doesNotMatch(h.error(), /claim update.*invalid/i);
   await h.unmount();
 });
 

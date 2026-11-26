@@ -92,6 +92,43 @@ export function customerLinkToken(fragment: string): string | null {
   return tokens.length === 1 && /^[A-Za-z0-9_-]{40,128}$/.test(tokens[0]) ? tokens[0] : null;
 }
 
+/** Local-only link operations never persist their idempotency key or URL. */
+export function canIssueLocalCustomerLink(role: string | undefined): boolean {
+  return role === "owner" || role === "admin";
+}
+
+export async function localCustomerLinkCapability(claimId: string, signal?: AbortSignal): Promise<boolean> {
+  const result = await claimRequest<{ enabled: boolean }>(`${claimBase(claimId)}/local-access-link-capability`, { signal });
+  return result.enabled === true;
+}
+
+export async function requestLocalCustomerLink(claimId: string, signal?: AbortSignal): Promise<string> {
+  const key = crypto.randomUUID();
+  const result = await claimRequest<{ url: string }>(`${claimBase(claimId)}/local-access-link`, {
+    method: "POST", headers: { "Idempotency-Key": key }, signal,
+  });
+  if (typeof result.url !== "string") throw new Error("The local test link could not be verified.");
+  let parsed: URL;
+  try { parsed = new URL(result.url); } catch { throw new Error("The local test link could not be verified."); }
+  if (!(["localhost", "127.0.0.1"].includes(parsed.hostname) && parsed.pathname === "/claims/access" && !parsed.search && !parsed.username && !parsed.password && !!customerLinkToken(parsed.hash))) {
+    throw new Error("The local test link could not be verified.");
+  }
+  return result.url;
+}
+
+export async function copyLocalCustomerLink(url: string, clipboard: Pick<Clipboard, "writeText">): Promise<void> {
+  if (!url) throw new Error("There is no local test link to copy.");
+  await clipboard.writeText(url);
+}
+
+export function localCustomerLinkFailure(caught: unknown): string {
+  if (caught instanceof ClaimError && caught.code === "local_customer_active_grant_exists") return "Revoke the existing customer access grant before creating a local test link.";
+  if (caught instanceof ClaimError && caught.code === "local_customer_issuance_uncertain") return "This request may already have created a grant. Refresh access history and revoke it before requesting another link.";
+  if (caught instanceof ClaimError && caught.status === 403) return "Local link issuance is limited to authorized project owners and admins using the approved local browser origin.";
+  if (caught instanceof ClaimError && caught.code === "local_customer_access_unavailable") return "Local customer link issuance is disabled on this server.";
+  return "The local test link could not be created. Refresh access history and inspect existing grants before trying again.";
+}
+
 export async function exchangeCustomerLink(token: string, signal?: AbortSignal): Promise<void> {
   if (!/^[A-Za-z0-9_-]{40,128}$/.test(token)) throw new ClaimError(422, "customer_link_invalid", "This access link is invalid.");
   const result = await claimRequest<{ authenticated: boolean }>("/v1/customer/access/exchange", { method: "POST", body: JSON.stringify({ token }), signal }, true);

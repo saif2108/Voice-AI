@@ -94,9 +94,15 @@ revoked customer execution authority; it cannot clean up a newer worker's room.
   delay; it does not queue speech indefinitely or retry the provider.
 - Standalone adapter fallback is process-local only. It is not a substitute for the
   shared production admission wrapper.
-- Current architecture opens one SDK streaming connection per utterance. It does
-  not reuse an SDK client across turns. Five starts/minute can therefore constrain
-  conversational cadence. Persistent STT across utterances is not implemented here.
+- The current adapter reuses one healthy SDK streaming connection for successive
+  turns in the same runtime conversation when runtime, model and language match.
+  Reuse occurs only after the prior finalized turn is drained and the SDK session
+  remains healthy. A new connection is required after an error/cancellation/close,
+  shutdown, or runtime/model/language binding change. The shared five-starts/minute
+  admission applies to new connections, not each utterance. Cancellation cleanup
+  is awaited; an unconfirmed close is quarantined and blocks a same-account
+  reconnect until cleanup is resolved. Offline tests cover these paths; a fresh
+  connection still consumes a start reservation.
 - Five starts/minute is not asserted to be the simultaneous-connection allowance.
   External clients sharing the vendor account are outside the local ledger.
 
@@ -118,6 +124,11 @@ No transcript, audio, credential, vendor payload or message body is logged by th
 Prometheus counters and process-local managed-operation/pending-cleanup gauges use the
 existing metrics surface. Recent start reservations are separated from concurrency
 leases. None of these metrics is a vendor account active-connection counter.
+AssemblyAI lifecycle counters are process-local too: connection attempts/reuse,
+provider session establishment, termination acknowledgement, locally confirmed
+close, cleanup failure/uncertainty and pending cleanup can be correlated by the
+sanitized runtime/turn/connection identifiers. They cannot prove remote account
+capacity or closure when the provider did not confirm it.
 
 Existing echo/noise settings, VAD thresholds, ordered playout, Sarvam speaker, pace and
 pronunciation behavior were preserved. Acoustic echo, intelligibility and interruption
@@ -160,6 +171,24 @@ the existing runtime turn cancellation/output fence. End stops local tracks, end
 the runtime/claim attempt, and waits for worker settlement before opening review.
 Waiting is bounded; a failed end retains the connection operation for recovery.
 Ending never submits or confirms a claim.
+
+The runtime may persist one validated atomic batch of extracted customer answers
+through `propose_claim_fields` before asking for the next answer. These values are
+proposals only: they remain unconfirmed, create no customer attestation or operator
+confirmation, and cannot submit the claim. The normal customer form remains the
+correction and attestation path. Browser runtimes do not expose the telephone-only
+`request_human_assistance` tool; the page states that browser voice cannot connect a
+human and offers the claim form as the alternative. Telephone handoff behavior is
+unchanged.
+
+When an authorized customer starts a subsequent runtime, its server-built context
+contains at most the latest 12 committed user/assistant messages (800 characters per
+message and 6,000 historical characters total) from up to 8 earlier runtime sessions
+issued to that exact customer session, claim and project. The persisted form snapshot
+is always current and authoritative; history is JSON-encoded untrusted conversation
+data. A recovery receipt from a different customer session does not transfer the old
+transcript. The customer-facing transcript endpoint uses the same customer-session
+scope. No schema migration or customer-supplied claim/project selector is involved.
 
 The existing live form consumes typed ClaimChanged metadata then refetches canonical
 state; it never parses prose into authoritative fields. Existing field revisions,
@@ -364,10 +393,10 @@ replaced with staff membership or a new unauthenticated customer account system.
 1. Live provider readiness is NOT VERIFIED. The historical AssemblyAI capacity error
    is not proven to be a leak; account/vendor traces are still needed. Groq capacity,
    token/day limits and Sarvam live pronunciation/availability were not probed.
-2. Current per-utterance STT means five new sessions/minute can interrupt rapid
-   conversational cadence. Exhaustion is now explicit and safe, not an invisible
-   retry loop. A persistent-stream design or separately verified account allowance
-   is future coordinated work, not silently implemented here.
+2. A healthy AssemblyAI stream is reused across turns within one runtime. The
+   shared five-new-starts/minute limit applies only when a new connection is needed;
+   it can still block reconnects after failures. Local lifecycle metrics do not
+   establish vendor-side concurrent capacity or prove remote closure.
 3. RMS activity detection cannot guarantee separation of sustained speaker echo
    from intentional speech. No VAD threshold/voice-profile change was made. Speakers,
    headphones, real interruption timing and pronunciation remain live acceptance.
