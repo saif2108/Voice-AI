@@ -1,7 +1,7 @@
 [project]
 name = "xymphony-runtime-worker"
 version = "0.1.0"
-description = "Xymphony Voice minimal realtime transport worker"
+description = "Voice AI minimal realtime transport worker"
 requires-python = ">=3.12"
 dependencies = [
     "xymphony-agent-runtime",

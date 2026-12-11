@@ -1,4 +1,4 @@
-"""Built-in deterministic tools for Xymphony Voice."""
+"""Built-in deterministic tools for Voice AI."""
 
 from __future__ import annotations
 

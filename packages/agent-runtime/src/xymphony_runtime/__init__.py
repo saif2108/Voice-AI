@@ -1,4 +1,4 @@
-"""Xymphony agent runtime (session orchestration). Not LiveKit Agents."""
+"""Voice AI agent runtime (session orchestration). Not LiveKit Agents."""
 
 from xymphony_runtime.bridge import RuntimeMediaBridge
 from xymphony_runtime.context import RuntimeContext

@@ -1,4 +1,4 @@
-"""Xymphony provider adapters."""
+"""Voice AI provider adapters."""
 
 from xymphony_providers.assemblyai_stt import AssemblyAISTTProvider
 from xymphony_providers.elevenlabs_tts import ElevenLabsTTSProvider

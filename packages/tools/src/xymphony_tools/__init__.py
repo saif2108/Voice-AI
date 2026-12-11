@@ -1,4 +1,4 @@
-"""Provider-neutral tool domain, registry, and execution subsystem for Xymphony Voice."""
+"""Provider-neutral tool domain, registry, and execution subsystem for Voice AI."""
 
 from xymphony_contracts.tools import ToolErrorCode, ToolResult
 from xymphony_tools.builtins import (

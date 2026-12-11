@@ -1,4 +1,4 @@
-"""Xymphony runtime worker CLI."""
+"""Voice AI runtime worker CLI."""
 
 from xymphony_runtime_worker.main import main
 

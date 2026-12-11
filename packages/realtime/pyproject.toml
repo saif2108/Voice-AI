@@ -1,7 +1,7 @@
 [project]
 name = "xymphony-realtime"
 version = "0.1.0"
-description = "Media transport adapters for Xymphony Voice (LiveKit)"
+description = "Media transport adapters for Voice AI (LiveKit)"
 requires-python = ">=3.12"
 dependencies = [
     "xymphony-contracts",

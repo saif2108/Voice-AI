@@ -1,4 +1,4 @@
-"""Built-in deterministic tool handlers for Xymphony Voice."""
+"""Built-in deterministic tool handlers for Voice AI."""
 
 from xymphony_tools.handlers.calculator import (
     calculate,

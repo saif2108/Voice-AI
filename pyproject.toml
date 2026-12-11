@@ -1,7 +1,7 @@
 [project]
 name = "xymphony-voice"
 version = "0.1.0"
-description = "Xymphony Voice — platform for realtime AI agents (monorepo)"
+description = "Voice AI — platform for realtime AI agents (monorepo)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

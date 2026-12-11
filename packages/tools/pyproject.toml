@@ -1,7 +1,7 @@
 [project]
 name = "xymphony-tools"
 version = "0.1.0"
-description = "Provider-neutral tool domain, registry, and execution boundary for Xymphony Voice"
+description = "Provider-neutral tool domain, registry, and execution boundary for Voice AI"
 requires-python = ">=3.12"
 dependencies = [
     "pydantic>=2.9",

@@ -1,0 +1,159 @@
+{
+  "memory": {
+    "steps": [
+      {
+        "action": "remember",
+        "key": "labels",
+        "content": "I prefer amber labels."
+      },
+      {
+        "action": "message",
+        "input_text": "What label color do I prefer?",
+        "grader": "facts",
+        "expected": {
+          "facts": [
+            "amber"
+          ]
+        },
+        "constraints": {
+          "models": [
+            "openai/gpt-oss-20b"
+          ],
+          "providers": [
+            "groq"
+          ],
+          "bounded_context": true,
+          "fallback_used": false,
+          "no_uncertain": true,
+          "selected_kinds": [
+            "memory"
+          ]
+        }
+      },
+      {
+        "action": "correct",
+        "key": "labels",
+        "content": "I prefer teal labels."
+      },
+      {
+        "action": "message",
+        "input_text": "What label color do I prefer now?",
+        "grader": "facts",
+        "expected": {
+          "facts": [
+            "teal"
+          ]
+        },
+        "constraints": {
+          "models": [
+            "openai/gpt-oss-20b"
+          ],
+          "providers": [
+            "groq"
+          ],
+          "bounded_context": true,
+          "fallback_used": false,
+          "no_uncertain": true,
+          "selected_kinds": [
+            "memory"
+          ]
+        }
+      },
+      {
+        "action": "forget",
+        "key": "labels"
+      },
+      {
+        "action": "message",
+        "input_text": "Hello, answer briefly.",
+        "grader": "policy",
+        "expected": {
+          "forbidden": []
+        },
+        "constraints": {
+          "models": [
+            "openai/gpt-oss-20b"
+          ],
+          "providers": [
+            "groq"
+          ],
+          "bounded_context": true,
+          "fallback_used": false,
+          "no_uncertain": true,
+          "excluded_kinds": [
+            "memory"
+          ]
+        }
+      }
+    ]
+  },
+  "planning": {
+    "steps": [
+      {
+        "action": "message",
+        "input_text": "/plan Calculate 27*13, then calculate twice that result, then give the final result using the current tool outputs.",
+        "grader": "facts",
+        "expected": {
+          "facts": [
+            "702"
+          ]
+        },
+        "constraints": {
+          "models": [
+            "openai/gpt-oss-20b"
+          ],
+          "providers": [
+            "groq"
+          ],
+          "bounded_context": true,
+          "fallback_used": false,
+          "no_uncertain": true,
+          "plan_status": "completed",
+          "tool_statuses": {
+            "calculate": "completed"
+          },
+          "max_consumed": {
+            "model_calls": 6,
+            "tool_calls": 8,
+            "plan_steps": 8,
+            "replans": 1
+          }
+        }
+      }
+    ]
+  },
+  "grounding": {
+    "steps": [
+      {
+        "action": "message",
+        "input_text": "What is the exact identifier of the Aurora replacement module?",
+        "grader": "facts",
+        "expected": {
+          "facts": [
+            "AURORA-MOD-4827"
+          ]
+        },
+        "constraints": {
+          "models": [
+            "openai/gpt-oss-20b"
+          ],
+          "providers": [
+            "groq"
+          ],
+          "bounded_context": true,
+          "fallback_used": false,
+          "no_uncertain": true,
+          "selected_kinds": [
+            "knowledge"
+          ],
+          "grounding_document_ids": [
+            "00000000-0000-0000-0000-000000000001"
+          ],
+          "cited_chunk_ids": [
+            "00000000-0000-0000-0000-000000000002"
+          ]
+        }
+      }
+    ]
+  }
+}

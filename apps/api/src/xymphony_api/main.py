@@ -32,7 +32,7 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
 def create_app() -> FastAPI:
     settings = get_settings()
     configure_logging(settings.log_level)
-    app = FastAPI(title="Xymphony Voice API", version="0.1.0")
+    app = FastAPI(title="Voice AI API", version="0.1.0")
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[

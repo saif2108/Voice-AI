@@ -1,7 +1,7 @@
 [project]
 name = "xymphony-providers"
 version = "0.1.0"
-description = "Provider adapters for Xymphony Voice"
+description = "Provider adapters for Voice AI"
 requires-python = ">=3.12"
 dependencies = [
     "xymphony-contracts",

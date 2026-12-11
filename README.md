@@ -1,4 +1,4 @@
-# Xymphony Voice
+# Voice AI
 
 **A platform for building, deploying, testing, and operating intelligent realtime AI agents.**
 
@@ -65,7 +65,7 @@ ASCII diagrams and failure behavior: [docs/architecture.md](docs/architecture.md
 | API | Python, FastAPI, Pydantic |
 | Dashboard | Next.js, React, TypeScript, Tailwind, shadcn/ui |
 | Realtime media | LiveKit |
-| Agent orchestration | Xymphony Agent Runtime; LangGraph only inside workflows later ([ADR-008](docs/decisions/ADR-008-langgraph-scope.md)) |
+| Agent orchestration | Voice AI Agent Runtime; LangGraph only inside workflows later ([ADR-008](docs/decisions/ADR-008-langgraph-scope.md)) |
 | DB | PostgreSQL + pgvector ([ADR-003](docs/decisions/ADR-003-postgres-pgvector.md)) |
 | Cache / jobs | Redis; ARQ ([ADR-007](docs/decisions/ADR-007-async-jobs.md)) |
 | Objects | S3-compatible / MinIO |

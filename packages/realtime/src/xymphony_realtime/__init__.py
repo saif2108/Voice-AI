@@ -1,4 +1,4 @@
-"""Xymphony realtime transport adapters. LiveKit is media transport only."""
+"""Voice AI realtime transport adapters. LiveKit is media transport only."""
 
 from xymphony_contracts.media_transport import (
     MediaTransport,

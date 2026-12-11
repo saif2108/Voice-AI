@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Xymphony realtime voice worker")
+    parser = argparse.ArgumentParser(description="Voice AI realtime voice worker")
     parser.add_argument("--room", default=os.getenv("LIVEKIT_ROOM"))
     parser.add_argument(
         "--identity",

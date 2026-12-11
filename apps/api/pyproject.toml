@@ -1,11 +1,12 @@
 [project]
 name = "xymphony-api"
 version = "0.1.0"
-description = "Xymphony Voice control-plane API"
+description = "Voice AI control-plane API"
 requires-python = ">=3.12"
 dependencies = [
     "xymphony-contracts",
     "xymphony-realtime",
+    "xymphony-rag",
     "fastapi>=0.115",
     "uvicorn[standard]>=0.32",
     "sqlalchemy>=2.0.36",
@@ -20,6 +21,7 @@ dependencies = [
 [tool.uv.sources]
 xymphony-contracts = { workspace = true }
 xymphony-realtime = { workspace = true }
+xymphony-rag = { workspace = true }
 
 [tool.hatch.metadata]
 allow-direct-references = true

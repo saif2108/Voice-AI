@@ -1,0 +1,213 @@
+{
+  "calculate": {
+    "type": "object",
+    "properties": {
+      "expression": {
+        "type": "string",
+        "description": "Mathematical expression to evaluate, e.g. '(15 * 4) + 2'."
+      }
+    },
+    "required": [
+      "expression"
+    ],
+    "additionalProperties": false
+  },
+  "get_current_time": {
+    "type": "object",
+    "properties": {
+      "timezone": {
+        "type": "string",
+        "description": "Optional IANA timezone name (e.g. 'UTC', 'America/New_York'). Defaults to 'UTC'."
+      }
+    },
+    "additionalProperties": false
+  },
+  "text_stats": {
+    "type": "object",
+    "properties": {
+      "text": {
+        "type": "string",
+        "description": "Text to analyze for statistics."
+      }
+    },
+    "required": [
+      "text"
+    ],
+    "additionalProperties": false
+  },
+  "query_dataset": {
+    "type": "object",
+    "additionalProperties": false,
+    "$defs": {
+      "DataFilter": {
+        "additionalProperties": false,
+        "properties": {
+          "column": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Column",
+            "type": "string"
+          },
+          "operator": {
+            "default": "eq",
+            "enum": [
+              "eq",
+              "ne",
+              "lt",
+              "lte",
+              "gt",
+              "gte"
+            ],
+            "title": "Operator",
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          }
+        },
+        "required": [
+          "column",
+          "value"
+        ],
+        "title": "DataFilter",
+        "type": "object"
+      }
+    },
+    "required": [
+      "document_id",
+      "query"
+    ],
+    "properties": {
+      "document_id": {
+        "type": "string",
+        "format": "uuid"
+      },
+      "query": {
+        "additionalProperties": false,
+        "properties": {
+          "filters": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/DataFilter"
+            },
+            "maxItems": 8,
+            "title": "Filters",
+            "type": "array"
+          },
+          "columns": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32,
+            "title": "Columns",
+            "type": "array"
+          },
+          "operation": {
+            "default": "select",
+            "enum": [
+              "select",
+              "count",
+              "sum",
+              "average",
+              "minimum",
+              "maximum"
+            ],
+            "title": "Operation",
+            "type": "string"
+          },
+          "aggregate_column": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Aggregate Column"
+          },
+          "group_by": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Group By"
+          },
+          "sort_by": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sort By"
+          },
+          "descending": {
+            "default": false,
+            "title": "Descending",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 100,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "maximum": 10000,
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer"
+          }
+        },
+        "title": "DatasetQuery",
+        "type": "object"
+      }
+    }
+  },
+  "calculator": {
+    "type": "object",
+    "properties": {
+      "expression": {
+        "type": "string",
+        "description": "The arithmetic expression to evaluate (e.g., '14 * 6 + 5')."
+      }
+    },
+    "required": [
+      "expression"
+    ],
+    "additionalProperties": false
+  }
+}

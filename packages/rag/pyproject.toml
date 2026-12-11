@@ -1,7 +1,7 @@
 [project]
 name = "xymphony-rag"
 version = "0.1.0"
-description = "Knowledge retrieval and RAG components for Xymphony Voice"
+description = "Knowledge retrieval and RAG components for Voice AI"
 requires-python = ">=3.12"
 dependencies = [
     "sentence-transformers>=6.0.1",

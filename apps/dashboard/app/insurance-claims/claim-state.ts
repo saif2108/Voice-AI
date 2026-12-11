@@ -23,6 +23,29 @@ export type ClaimFieldUpdate = {
   field_revision: number;
 };
 
+// Scripted, fictional events used only by the local demo. This is not a
+// runtime event source or a contract for persisted claim sessions.
+const demoSessionId = "33333333-3333-4333-8333-333333333333";
+const demoAgentUpdateFixtures = [
+  {
+    turn_id: "44444444-4444-4444-8444-444444444441",
+    field_id: "contactNumber",
+    value: "+1 202-555-0147",
+  },
+  {
+    turn_id: "44444444-4444-4444-8444-444444444442",
+    field_id: "incidentDate",
+    value: "2026-10-14",
+  },
+  {
+    turn_id: "44444444-4444-4444-8444-444444444443",
+    field_id: "incidentLocation",
+    value: "Fictional Oak Street & 2nd Avenue",
+  },
+] as const;
+
+export const demoAgentUpdateCount = demoAgentUpdateFixtures.length;
+
 export type ClaimFieldState = {
   id: FieldKey;
   value: string;
@@ -36,6 +59,10 @@ export type RequirementSpec =
   | { id: string; fields: readonly FieldKey[]; documentId?: never }
   | { id: string; documentId: string; fields?: never };
 export type RequirementStatus = "completed" | "pending" | "awaiting_confirmation";
+export type ClaimReviewReadiness = {
+  ready: boolean;
+  incomplete: Array<{ id: string; status: RequirementStatus }>;
+};
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const statuses: readonly FieldStatus[] = ["pending", "awaiting_confirmation", "confirmed", "needs_correction", "not_applicable"];
@@ -110,6 +137,33 @@ export function applyClaimFieldUpdate(
   });
 }
 
+export function applyNextDemoAgentUpdate(
+  fields: ClaimFieldState[],
+  step: number,
+  claimId: string,
+): { fields: ClaimFieldState[]; handled: boolean; update: ClaimFieldUpdate | null } {
+  const fixture = demoAgentUpdateFixtures[step];
+  if (!fixture) return { fields, handled: false, update: null };
+
+  const update = parseClaimFieldUpdate({
+    type: "ClaimFieldUpdated",
+    claim_schema_version: 1,
+    session_id: demoSessionId,
+    claim_id: claimId,
+    turn_id: fixture.turn_id,
+    sequence: step + 1,
+    field_id: fixture.field_id,
+    value: fixture.value,
+    status: "awaiting_confirmation",
+    action: "proposed",
+    field_revision: 1,
+  });
+  if (!update) return { fields, handled: false, update: null };
+
+  const nextFields = applyClaimFieldUpdate(fields, update, demoSessionId, claimId);
+  return { fields: nextFields, handled: nextFields !== fields, update };
+}
+
 export function resolveClaimSuggestion(fields: ClaimFieldState[], id: FieldKey, accept: boolean): ClaimFieldState[] {
   return fields.map((field) => {
     if (field.id !== id || !field.suggestion) return field;
@@ -129,8 +183,22 @@ export function deriveRequirementStatus(
   }
   const requiredFields = requirement.fields ?? [];
   if (requiredFields.length === 0) return "pending";
-  const statuses = requiredFields.map((id) => fields.find((field) => field.id === id)?.status ?? "pending");
-  if (statuses.every((status) => status === "confirmed" || status === "not_applicable")) return "completed";
-  if (statuses.some((status) => status === "pending" || status === "needs_correction")) return "pending";
+  const requiredStates = requiredFields.map((id) => fields.find((field) => field.id === id));
+  if (requiredStates.every((field) => field && (field.status === "not_applicable" || (field.status === "confirmed" && field.value.trim())))) return "completed";
+  if (requiredStates.some((field) => !field || field.status === "pending" || field.status === "needs_correction"
+    || (field.status === "confirmed" && !field.value.trim()))) return "pending";
   return "awaiting_confirmation";
+}
+
+export function deriveClaimReviewReadiness(
+  requirements: readonly RequirementSpec[],
+  fields: readonly ClaimFieldState[],
+  documents: readonly { id: string; status: "confirmed" | "pending" }[],
+): ClaimReviewReadiness {
+  const statuses = requirements.map((requirement) => ({
+    id: requirement.id,
+    status: deriveRequirementStatus(requirement, fields, documents),
+  }));
+  const incomplete = statuses.filter((requirement) => requirement.status !== "completed");
+  return { ready: incomplete.length === 0, incomplete };
 }

@@ -5,10 +5,13 @@ import ClaimSession from "./claim-session";
 
 export default async function ClaimSessionPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ sessionId: string }>;
+  searchParams?: Promise<{ view?: string }>;
 }) {
   const { sessionId } = await params;
+  const { view } = await searchParams ?? {};
   const claim = demoClaims.find((item) => item.id === sessionId);
 
   if (!claim) {
@@ -25,5 +28,5 @@ export default async function ClaimSessionPage({
     );
   }
 
-  return <ClaimSession key={claim.id} claim={claim} />;
+  return <ClaimSession key={claim.id} claim={claim} isDemo initialTab={view === "review" ? "review" : "form"} />;
 }

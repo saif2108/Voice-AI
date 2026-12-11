@@ -21,7 +21,7 @@ import {
 import { usePathname, useRouter } from "next/navigation";
 
 const navigation = [
-  { label: "Overview", href: "/", icon: LayoutDashboard },
+  { label: "Overview", href: "/overview", icon: LayoutDashboard },
   { label: "Agents", href: "/agents", icon: Sparkles },
   { label: "Sessions", href: "/sessions", icon: MessageSquare },
   { label: "Insurance Claims", href: "/insurance-claims", icon: ClipboardCheck },
@@ -62,7 +62,7 @@ export default function DashboardShell({
       <div className="flex min-h-screen flex-col md:flex-row">
         <div className="flex h-14 items-center justify-between border-b border-neutral-200 px-4 md:hidden">
           <Link href="/" className="text-[15px] font-semibold tracking-[-0.02em] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950">
-            Xymphony
+            Voice AI
           </Link>
           <details className="relative">
             <summary className="flex cursor-pointer list-none items-center gap-2 rounded-md border border-neutral-200 px-3 py-2 text-xs font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-950">
@@ -92,14 +92,14 @@ export default function DashboardShell({
               href="/"
               className="text-[15px] font-semibold tracking-[-0.02em]"
             >
-              Xymphony
+              Voice AI
             </Link>
           </div>
 
           <div className="px-3 py-4">
             <div className="flex w-full items-center gap-3 rounded-md px-2.5 py-2 text-left" title="Workspace switching is not available yet">
               <div className="flex h-7 w-7 items-center justify-center rounded-md border border-neutral-200 text-[11px] font-semibold">
-                X
+                V
               </div>
 
               <div className="min-w-0">

@@ -1,1 +1,1 @@
-"""Xymphony Voice control-plane API."""
+"""Voice AI control-plane API."""

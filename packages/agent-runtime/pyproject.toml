@@ -1,7 +1,7 @@
 [project]
 name = "xymphony-agent-runtime"
 version = "0.1.0"
-description = "Xymphony Voice agent runtime session orchestration"
+description = "Voice AI agent runtime session orchestration"
 requires-python = ">=3.12"
 dependencies = [
     "xymphony-contracts",

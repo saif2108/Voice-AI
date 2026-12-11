@@ -1,4 +1,4 @@
-"""Xymphony Voice shared domain contracts (Pydantic). No vendor SDKs."""
+"""Voice AI shared domain contracts (Pydantic). No vendor SDKs."""
 
 from xymphony_contracts.agent import Agent, AgentVersion
 from xymphony_contracts.content import ContentPart
