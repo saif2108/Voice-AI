@@ -1,4 +1,4 @@
-# Xymphony Voice
+# Voice AI
 
 **A platform for building, deploying, testing, and operating intelligent realtime AI agents.**
 
